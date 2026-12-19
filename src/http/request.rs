@@ -106,7 +106,12 @@ impl Request {
     }
 
     pub fn with_header(mut self, name: &str, value: impl Into<String>) -> Self {
-        self.headers.push((name.to_ascii_lowercase(), value.into()));
+        let name = name.to_ascii_lowercase();
+        let value = value.into();
+        if name == "host" {
+            self.host = value.clone();
+        }
+        self.headers.push((name, value));
         self
     }
 

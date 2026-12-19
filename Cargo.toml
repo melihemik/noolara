@@ -1,5 +1,6 @@
 [workspace]
 members = [".", "noolara-macros"]
+exclude = ["examples/blog"]
 
 [package]
 name = "noolara"

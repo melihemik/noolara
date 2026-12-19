@@ -10,6 +10,9 @@ db = "noolara"
 [cors]
 allow_origin = "*"
 
+[database]
+url = ""
+
 [security]
 max_payload_bytes = 1048576
 allowed_hosts = ["127.0.0.1", "localhost"]

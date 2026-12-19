@@ -453,7 +453,7 @@ fn label_from_type_name<H>() -> (String, String) {
     }
     let parts: Vec<&str> = full.split("::").collect();
     let action = parts.last().copied().unwrap_or("-").to_string();
-    let controller = if parts.len() >= 2 { parts[parts.len() - 2].to_string() } else { "-".into() };
+    let controller = if parts.len() >= 2 { parts[parts.len() - 2].trim_end_matches("_controller").to_string() } else { "-".into() };
     (controller, action)
 }
 
@@ -646,7 +646,7 @@ impl Router {
             }
             Ok(Response::html("<!DOCTYPE html><html><body style=\"background-color: green\"></body></html>"))
         });
-        self.add("GET", path, h, "rails/health".into(), "show".into(), Some("health_check".into()))
+        self.add("GET", path, h, "noolara/health".into(), "show".into(), Some("health_check".into()))
     }
 
     /// Group routes under a path and name prefix (`namespace :admin`).

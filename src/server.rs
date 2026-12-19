@@ -124,6 +124,10 @@ pub(crate) fn safe_join(dir: &Path, request_path: &str) -> Option<PathBuf> {
         return None;
     }
     let full = dir.join(rel);
+    if full.is_dir() {
+        let index = full.join("index.html");
+        return index.is_file().then_some(index);
+    }
     full.is_file().then_some(full)
 }
 
@@ -143,20 +147,20 @@ fn static_file(app: &App, path: &str) -> Option<PathBuf> {
 }
 
 async fn dispatch(req: HttpRequest, body: web::Bytes, app: web::Data<App>) -> HttpResponse {
-    if matches!(req.method().as_str(), "GET" | "HEAD")
-        && let Some(file) = static_file(&app, req.path())
-        && let Ok(named) = actix_files::NamedFile::open_async(&file).await
-    {
-        let mut res = named.use_etag(true).use_last_modified(true).into_response(&req);
-        if req.path().starts_with("/assets/") && req.query_string().starts_with("v=") {
-            res.headers_mut().insert(
-                actix_web::http::header::CACHE_CONTROL,
-                actix_web::http::header::HeaderValue::from_static("public, max-age=31536000, immutable"),
-            );
-        }
-        return res;
-    }
     let request = to_request(&req, body);
+    // Host authorization comes first, as in Rails' middleware stack.
+    if matches!(req.method().as_str(), "GET" | "HEAD") && app.is_host_allowed(&request.host)
+        && let Some(file) = static_file(&app, req.path())
+            && let Ok(named) = actix_files::NamedFile::open_async(&file).await {
+                let mut res = named.use_etag(true).use_last_modified(true).into_response(&req);
+                if req.path().starts_with("/assets/") && req.query_string().starts_with("v=") {
+                    res.headers_mut().insert(
+                        actix_web::http::header::CACHE_CONTROL,
+                        actix_web::http::header::HeaderValue::from_static("public, max-age=31536000, immutable"),
+                    );
+                }
+                return res;
+            }
     to_actix(app.handle(request).await)
 }
 

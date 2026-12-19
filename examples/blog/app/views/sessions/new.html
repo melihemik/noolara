@@ -1,0 +1,22 @@
+{{ provide('title', 'Sign in') }}
+
+<h1>Sign in</h1>
+
+{% set f = form_with(url=session_path()) %}
+{{ f.start() }}
+  <div>
+    {{ f.label('email_address') }}
+    {{ f.email_field('email_address', required=true, autofocus=true, autocomplete='username', placeholder='Enter your email address') }}
+  </div>
+
+  <div>
+    {{ f.label('password') }}
+    {{ f.password_field('password', required=true, autocomplete='current-password', placeholder='Enter your password', maxlength=72) }}
+  </div>
+
+  <div>
+    {{ f.submit('Sign in') }}
+  </div>
+{{ f.end() }}
+
+<p>{{ link_to('Sign up', new_registration_path()) }}</p>

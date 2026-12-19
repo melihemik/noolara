@@ -1,0 +1,14 @@
+{{ provide('title', 'Comments') }}
+
+<h1>Comments</h1>
+
+<div id="comments">
+  {% for comment in comments %}
+    {{ render('comment', comment=comment) }}
+    <p>{{ link_to('Show this comment', comment_path(comment)) }}</p>
+  {% else %}
+    <p>No comments yet.</p>
+  {% endfor %}
+</div>
+
+{{ link_to('New comment', new_comment_path()) }}

@@ -3,6 +3,7 @@
 *.sqlite3
 *.sqlite3-*
 /tmp
+**/tmp/
 /log
 /storage
 config/master.key

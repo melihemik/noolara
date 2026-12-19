@@ -333,6 +333,12 @@ impl App {
         &self.0.cookie_encryptor
     }
 
+    /// Host authorization (`config.hosts`): empty `allowed_hosts` allows every host.
+    pub fn is_host_allowed(&self, host: &str) -> bool {
+        let allowed = &self.config().security.allowed_hosts;
+        allowed.is_empty() || host_allowed(host, allowed)
+    }
+
     /// A value registered with [`Application::manage`].
     pub fn state<T: Any + Send + Sync>(&self) -> Option<&T> {
         self.0.extensions.get(&TypeId::of::<T>()).and_then(|b| b.downcast_ref::<T>())
@@ -367,7 +373,7 @@ impl App {
         let config = self.config();
 
         // Host authorization (ActionDispatch::HostAuthorization).
-        if !config.security.allowed_hosts.is_empty() && !host_allowed(&request.host, &config.security.allowed_hosts) {
+        if !self.is_host_allowed(&request.host) {
             log::warn!("Blocked host: {}", request.host);
             return finish_headers(config, Response::text(format!("Blocked host: {}", request.host)).with_status(403), "", started);
         }
@@ -376,14 +382,6 @@ impl App {
             let target = format!("https://{}{}", request.host, request.fullpath());
             return Response::redirect(target).with_status(301);
         }
-
-        log::info!(
-            "Started {} \"{}\" for {} at {}",
-            request.method,
-            request.fullpath(),
-            request.remote_ip.as_deref().unwrap_or("-"),
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S %z")
-        );
 
         let (mut params, files) = match request.parse_params().await {
             Ok(p) => p,
@@ -399,6 +397,14 @@ impl App {
                 request.method = m;
             }
         }
+
+        log::info!(
+            "Started {} \"{}\" for {} at {}",
+            request.method,
+            request.fullpath(),
+            request.remote_ip.as_deref().unwrap_or("-"),
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S %z")
+        );
 
         // Active Storage blob downloads.
         if request.is_get()

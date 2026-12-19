@@ -60,7 +60,9 @@ pub mod prelude {
     pub use crate::http::{CookieOptions, Format, Params, Permit, Request, Response, SetCookie, UploadedFile};
     pub use crate::jobs::Job;
     pub use crate::mailer::Mail;
-    pub use crate::record::{Db, Errors, FromValue, Migration, Model, ModelSchema, Page, Query, Record, Schema, ToValue, Value};
+    pub use crate::record::{
+        ColumnType, Db, Errors, FromValue, HasSecurePassword, Migration, Model, ModelSchema, Page, Query, Record, Schema, ToValue, Value,
+    };
     pub use crate::routing::{ResourceOptions, Router};
     pub use crate::support::time::{DurationExt, NumericDuration, TimeExt};
     pub use crate::support::{Blank, StringExt};
