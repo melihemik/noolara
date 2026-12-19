@@ -1,0 +1,272 @@
+//! Cryptographic building blocks: `MessageVerifier` (signed messages),
+//! `MessageEncryptor` (authenticated encryption), `KeyGenerator`, password hashing
+//! (`has_secure_password`), secure token comparison and CSRF tokens.
+
+use crate::error::{Error, Result};
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use hmac::{Hmac, Mac};
+use rand::RngCore;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Derives purpose-specific keys from `secret_key_base` with PBKDF2-HMAC-SHA256,
+/// like `ActiveSupport::KeyGenerator`. Derived keys are cached.
+pub struct KeyGenerator {
+    secret: Vec<u8>,
+    iterations: u32,
+    cache: Mutex<HashMap<String, [u8; 32]>>,
+}
+
+impl KeyGenerator {
+    pub fn new(secret: impl AsRef<[u8]>) -> Self {
+        KeyGenerator { secret: secret.as_ref().to_vec(), iterations: 1000, cache: Mutex::new(HashMap::new()) }
+    }
+
+    /// Derive a 32-byte key for the given salt (e.g. `"encrypted cookie"`).
+    pub fn generate_key(&self, salt: &str) -> [u8; 32] {
+        if let Some(k) = self.cache.lock().unwrap().get(salt) {
+            return *k;
+        }
+        let mut key = [0u8; 32];
+        pbkdf2::pbkdf2_hmac::<Sha256>(&self.secret, salt.as_bytes(), self.iterations, &mut key);
+        self.cache.lock().unwrap().insert(salt.to_string(), key);
+        key
+    }
+}
+
+/// Signs messages so they can't be tampered with (but can be read): `ActiveSupport::MessageVerifier`.
+///
+/// ```
+/// use noolara::security::MessageVerifier;
+/// let v = MessageVerifier::new(b"secret");
+/// let token = v.generate(&42u32).unwrap();
+/// assert_eq!(v.verify::<u32>(&token), Some(42));
+/// assert_eq!(v.verify::<u32>(&format!("{token}x")), None);
+/// ```
+#[derive(Clone)]
+pub struct MessageVerifier {
+    key: Vec<u8>,
+}
+
+impl MessageVerifier {
+    pub fn new(key: impl AsRef<[u8]>) -> Self {
+        MessageVerifier { key: key.as_ref().to_vec() }
+    }
+
+    fn sign(&self, data: &str) -> String {
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.key).expect("hmac accepts any key length");
+        mac.update(data.as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    }
+
+    /// Serialize and sign a value: `"<base64 json>--<hex hmac>"`.
+    pub fn generate<T: Serialize>(&self, value: &T) -> Result<String> {
+        let json = serde_json::to_vec(value)?;
+        let data = URL_SAFE_NO_PAD.encode(json);
+        let sig = self.sign(&data);
+        Ok(format!("{data}--{sig}"))
+    }
+
+    /// Sign a value that expires at the given unix timestamp.
+    pub fn generate_expiring<T: Serialize>(&self, value: &T, expires_at: chrono::DateTime<chrono::Utc>) -> Result<String> {
+        self.generate(&serde_json::json!({ "v": value, "exp": expires_at.timestamp() }))
+    }
+
+    /// Verify and decode a signed message; `None` if tampered or malformed.
+    pub fn verify<T: DeserializeOwned>(&self, message: &str) -> Option<T> {
+        let (data, sig) = message.rsplit_once("--")?;
+        let expected = self.sign(data);
+        if !secure_compare(expected.as_bytes(), sig.as_bytes()) {
+            return None;
+        }
+        let json = URL_SAFE_NO_PAD.decode(data).ok()?;
+        serde_json::from_slice(&json).ok()
+    }
+
+    /// Verify a message produced by [`MessageVerifier::generate_expiring`].
+    pub fn verify_expiring<T: DeserializeOwned>(&self, message: &str) -> Option<T> {
+        let v: serde_json::Value = self.verify(message)?;
+        let exp = v.get("exp")?.as_i64()?;
+        if chrono::Utc::now().timestamp() > exp {
+            return None;
+        }
+        serde_json::from_value(v.get("v")?.clone()).ok()
+    }
+}
+
+/// Encrypts and authenticates messages with AES-256-GCM: `ActiveSupport::MessageEncryptor`.
+///
+/// ```
+/// use noolara::security::MessageEncryptor;
+/// let e = MessageEncryptor::new([7u8; 32]);
+/// let token = e.encrypt_and_sign(&"secret data").unwrap();
+/// assert_eq!(e.decrypt_and_verify::<String>(&token).as_deref(), Some("secret data"));
+/// ```
+#[derive(Clone)]
+pub struct MessageEncryptor {
+    cipher: Aes256Gcm,
+}
+
+impl MessageEncryptor {
+    pub fn new(key: [u8; 32]) -> Self {
+        MessageEncryptor { cipher: Aes256Gcm::new(&key.into()) }
+    }
+
+    /// Build from a hex-encoded 32-byte key (as stored in `config/master.key`).
+    pub fn from_hex_key(hex_key: &str) -> Result<Self> {
+        let bytes = hex::decode(hex_key.trim()).map_err(|e| Error::Config(format!("invalid key: {e}")))?;
+        let key: [u8; 32] = bytes.try_into().map_err(|_| Error::Config("key must be 32 bytes (64 hex chars)".into()))?;
+        Ok(Self::new(key))
+    }
+
+    pub fn encrypt_bytes(&self, plaintext: &[u8]) -> Result<String> {
+        let mut nonce = [0u8; 12];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let ct = self
+            .cipher
+            .encrypt(Nonce::from_slice(&nonce), plaintext)
+            .map_err(|_| Error::msg("encryption failed"))?;
+        Ok(format!("{}--{}", STANDARD.encode(ct), STANDARD.encode(nonce)))
+    }
+
+    pub fn decrypt_bytes(&self, message: &str) -> Option<Vec<u8>> {
+        let (ct, nonce) = message.trim().split_once("--")?;
+        let ct = STANDARD.decode(ct).ok()?;
+        let nonce = STANDARD.decode(nonce).ok()?;
+        if nonce.len() != 12 {
+            return None;
+        }
+        self.cipher.decrypt(Nonce::from_slice(&nonce), ct.as_ref()).ok()
+    }
+
+    pub fn encrypt_and_sign<T: Serialize>(&self, value: &T) -> Result<String> {
+        self.encrypt_bytes(&serde_json::to_vec(value)?)
+    }
+
+    pub fn decrypt_and_verify<T: DeserializeOwned>(&self, message: &str) -> Option<T> {
+        serde_json::from_slice(&self.decrypt_bytes(message)?).ok()
+    }
+}
+
+/// Constant-time comparison (`ActiveSupport::SecurityUtils.secure_compare`).
+pub fn secure_compare(a: &[u8], b: &[u8]) -> bool {
+    use subtle::ConstantTimeEq;
+    a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
+/// SHA-256 hex digest.
+pub fn sha256_hex(data: impl AsRef<[u8]>) -> String {
+    hex::encode(Sha256::digest(data.as_ref()))
+}
+
+/// Generate a new random secret (`rails secret`): 64 random bytes, hex-encoded.
+pub fn generate_secret() -> String {
+    crate::support::secure_random_hex(64)
+}
+
+/// Password hashing with Argon2id, the engine behind `has_secure_password`.
+pub mod password {
+    use super::*;
+    use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng};
+    use argon2::Argon2;
+
+    /// Hash a password into a PHC string suitable for a `password_digest` column.
+    pub fn hash(password: &str) -> Result<String> {
+        let salt = SaltString::generate(&mut OsRng);
+        Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .map(|h| h.to_string())
+            .map_err(|e| Error::msg(format!("password hashing failed: {e}")))
+    }
+
+    /// Check a password against a digest produced by [`hash`].
+    pub fn verify(password: &str, digest: &str) -> bool {
+        match PasswordHash::new(digest) {
+            Ok(parsed) => Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok(),
+            Err(_) => false,
+        }
+    }
+}
+
+/// Cross-site request forgery protection tokens. Tokens handed to forms are masked
+/// with a one-time pad (like Rails) so they differ on every render (BREACH mitigation).
+pub mod csrf {
+    use super::*;
+
+    /// A new random session token.
+    pub fn new_token() -> String {
+        crate::support::secure_random_urlsafe(32)
+    }
+
+    /// Mask the session token for embedding in a page.
+    pub fn mask(token: &str) -> String {
+        let raw = URL_SAFE_NO_PAD.decode(token).unwrap_or_default();
+        let mut pad = vec![0u8; raw.len()];
+        rand::rngs::OsRng.fill_bytes(&mut pad);
+        let encrypted: Vec<u8> = raw.iter().zip(&pad).map(|(a, b)| a ^ b).collect();
+        let mut out = pad;
+        out.extend(encrypted);
+        URL_SAFE_NO_PAD.encode(out)
+    }
+
+    /// Check a token submitted by the client (masked or unmasked) against the session token.
+    pub fn verify(session_token: &str, submitted: &str) -> bool {
+        let Ok(raw) = URL_SAFE_NO_PAD.decode(session_token) else { return false };
+        let Ok(sub) = URL_SAFE_NO_PAD.decode(submitted.trim()) else { return false };
+        if sub.len() == raw.len() {
+            return secure_compare(&sub, &raw);
+        }
+        if sub.len() == raw.len() * 2 {
+            let (pad, enc) = sub.split_at(raw.len());
+            let unmasked: Vec<u8> = pad.iter().zip(enc).map(|(a, b)| a ^ b).collect();
+            return secure_compare(&unmasked, &raw);
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verifier_and_encryptor() {
+        let kg = KeyGenerator::new("secret_key_base");
+        let key = kg.generate_key("signed cookie");
+        assert_eq!(key, kg.generate_key("signed cookie"));
+        assert_ne!(key, kg.generate_key("encrypted cookie"));
+        let v = MessageVerifier::new(key);
+        let msg = v.generate(&serde_json::json!({"user_id": 1})).unwrap();
+        assert_eq!(v.verify::<serde_json::Value>(&msg).unwrap()["user_id"], 1);
+        let bad = msg.replace("--", "x--");
+        assert!(v.verify::<serde_json::Value>(&bad).is_none());
+        let exp = v.generate_expiring(&"reset", chrono::Utc::now() - chrono::Duration::seconds(5)).unwrap();
+        assert!(v.verify_expiring::<String>(&exp).is_none());
+
+        let e = MessageEncryptor::new(kg.generate_key("encrypted cookie"));
+        let token = e.encrypt_and_sign(&vec![1, 2, 3]).unwrap();
+        assert_eq!(e.decrypt_and_verify::<Vec<i32>>(&token), Some(vec![1, 2, 3]));
+        assert!(MessageEncryptor::new([1; 32]).decrypt_and_verify::<Vec<i32>>(&token).is_none());
+    }
+
+    #[test]
+    fn passwords_and_csrf() {
+        let digest = password::hash("hunter22").unwrap();
+        assert!(password::verify("hunter22", &digest));
+        assert!(!password::verify("wrong", &digest));
+        let t = csrf::new_token();
+        let masked = csrf::mask(&t);
+        assert_ne!(masked, csrf::mask(&t));
+        assert!(csrf::verify(&t, &masked));
+        assert!(csrf::verify(&t, &t));
+        assert!(!csrf::verify(&t, &csrf::new_token()));
+    }
+}

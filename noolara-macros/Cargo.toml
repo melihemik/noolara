@@ -1,0 +1,16 @@
+[package]
+name = "noolara-macros"
+version = "0.2.0"
+edition = "2024"
+authors = ["Melih Emik <melihemik@noirlang.tr>"]
+description = "Derive macros for the noolara web framework"
+license = "MIT"
+repository = "https://github.com/melihemik/noolara"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "extra-traits"] }

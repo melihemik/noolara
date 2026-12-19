@@ -1,0 +1,8 @@
+/target
+**/target
+*.sqlite3
+*.sqlite3-*
+/tmp
+/log
+/storage
+config/master.key
