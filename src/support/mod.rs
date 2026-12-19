@@ -154,16 +154,8 @@ impl<S: AsRef<str>> StringExt for S {
 
     fn strip_heredoc(&self) -> String {
         let s = self.as_ref();
-        let indent = s
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| l.len() - l.trim_start().len())
-            .min()
-            .unwrap_or(0);
-        s.lines()
-            .map(|l| if l.len() >= indent { &l[indent..] } else { l.trim_start() })
-            .collect::<Vec<_>>()
-            .join("\n")
+        let indent = s.lines().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
+        s.lines().map(|l| if l.len() >= indent { &l[indent..] } else { l.trim_start() }).collect::<Vec<_>>().join("\n")
     }
 }
 

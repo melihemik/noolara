@@ -85,8 +85,12 @@ impl Post {
 
 struct CreateSchema;
 impl Migration for CreateSchema {
-    fn version(&self) -> &'static str { "20260101000000" }
-    fn name(&self) -> &'static str { "CreateSchema" }
+    fn version(&self) -> &'static str {
+        "20260101000000"
+    }
+    fn name(&self) -> &'static str {
+        "CreateSchema"
+    }
     fn change(&self, s: &mut Schema) {
         s.create_table("users", |t| {
             t.string("email").not_null().unique();
@@ -137,11 +141,7 @@ async fn crud_validations_and_callbacks() {
     let errors = err.validation_errors().unwrap();
     assert_eq!(
         errors.full_messages(),
-        vec![
-            "Name is too short (minimum is 2 characters)",
-            "Age must be greater than or equal to 0",
-            "Email has already been taken",
-        ]
+        vec!["Name is too short (minimum is 2 characters)", "Age must be greater than or equal to 0", "Email has already been taken",]
     );
     let mut bad = User { email: "bad".into(), name: "Bob".into(), ..Default::default() };
     assert_eq!(bad.validate_record(&db).await.unwrap().full_messages(), vec!["Email is invalid"]);

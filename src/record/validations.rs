@@ -162,22 +162,22 @@ pub fn length<T: Length + ?Sized>(errors: &mut Errors, attr: &str, value: &T, op
         }
         return;
     };
-    if let Some(min) = opts.min {
-        if len < min {
-            errors.add_kind(attr, "too_short", opts.message.map(String::from).unwrap_or_else(|| too_short(min)));
-        }
+    if let Some(min) = opts.min
+        && len < min
+    {
+        errors.add_kind(attr, "too_short", opts.message.map(String::from).unwrap_or_else(|| too_short(min)));
     }
-    if let Some(max) = opts.max {
-        if len > max {
-            let msg = format!("is too long (maximum is {max} {})", if max == 1 { "character" } else { "characters" });
-            errors.add_kind(attr, "too_long", opts.message.map(String::from).unwrap_or(msg));
-        }
+    if let Some(max) = opts.max
+        && len > max
+    {
+        let msg = format!("is too long (maximum is {max} {})", if max == 1 { "character" } else { "characters" });
+        errors.add_kind(attr, "too_long", opts.message.map(String::from).unwrap_or(msg));
     }
-    if let Some(is) = opts.is {
-        if len != is {
-            let msg = format!("is the wrong length (should be {is} {})", if is == 1 { "character" } else { "characters" });
-            errors.add_kind(attr, "wrong_length", opts.message.map(String::from).unwrap_or(msg));
-        }
+    if let Some(is) = opts.is
+        && len != is
+    {
+        let msg = format!("is the wrong length (should be {is} {})", if is == 1 { "character" } else { "characters" });
+        errors.add_kind(attr, "wrong_length", opts.message.map(String::from).unwrap_or(msg));
     }
 }
 
@@ -206,35 +206,35 @@ pub fn numericality<T: Numeric + ?Sized>(errors: &mut Errors, attr: &str, value:
         fail("not_an_integer", "must be an integer".into());
         return;
     }
-    if let Some(x) = opts.greater_than {
-        if n <= x {
-            fail("greater_than", format!("must be greater than {}", fmt_num(x)));
-        }
+    if let Some(x) = opts.greater_than
+        && n <= x
+    {
+        fail("greater_than", format!("must be greater than {}", fmt_num(x)));
     }
-    if let Some(x) = opts.greater_than_or_equal_to {
-        if n < x {
-            fail("greater_than_or_equal_to", format!("must be greater than or equal to {}", fmt_num(x)));
-        }
+    if let Some(x) = opts.greater_than_or_equal_to
+        && n < x
+    {
+        fail("greater_than_or_equal_to", format!("must be greater than or equal to {}", fmt_num(x)));
     }
-    if let Some(x) = opts.less_than {
-        if n >= x {
-            fail("less_than", format!("must be less than {}", fmt_num(x)));
-        }
+    if let Some(x) = opts.less_than
+        && n >= x
+    {
+        fail("less_than", format!("must be less than {}", fmt_num(x)));
     }
-    if let Some(x) = opts.less_than_or_equal_to {
-        if n > x {
-            fail("less_than_or_equal_to", format!("must be less than or equal to {}", fmt_num(x)));
-        }
+    if let Some(x) = opts.less_than_or_equal_to
+        && n > x
+    {
+        fail("less_than_or_equal_to", format!("must be less than or equal to {}", fmt_num(x)));
     }
-    if let Some(x) = opts.equal_to {
-        if n != x {
-            fail("equal_to", format!("must be equal to {}", fmt_num(x)));
-        }
+    if let Some(x) = opts.equal_to
+        && n != x
+    {
+        fail("equal_to", format!("must be equal to {}", fmt_num(x)));
     }
-    if let Some(x) = opts.other_than {
-        if n == x {
-            fail("other_than", format!("must be other than {}", fmt_num(x)));
-        }
+    if let Some(x) = opts.other_than
+        && n == x
+    {
+        fail("other_than", format!("must be other than {}", fmt_num(x)));
     }
     if opts.odd && (n as i64) % 2 == 0 {
         fail("odd", "must be odd".into());
@@ -246,10 +246,10 @@ pub fn numericality<T: Numeric + ?Sized>(errors: &mut Errors, attr: &str, value:
 
 /// `validates :attr, format: { with: /regex/ }`
 pub fn format<T: AsText + ?Sized>(errors: &mut Errors, attr: &str, value: &T, re: &regex::Regex, message: Option<&str>) {
-    if let Some(s) = value.as_text() {
-        if !re.is_match(&s) {
-            errors.add_kind(attr, "invalid", message.unwrap_or("is invalid"));
-        }
+    if let Some(s) = value.as_text()
+        && !re.is_match(&s)
+    {
+        errors.add_kind(attr, "invalid", message.unwrap_or("is invalid"));
     }
 }
 
@@ -258,19 +258,19 @@ pub const EMAIL_REGEX: &str = r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,
 
 /// `validates :attr, inclusion: { in: [...] }`
 pub fn inclusion<T: AsText + ?Sized>(errors: &mut Errors, attr: &str, value: &T, list: &[&str], message: Option<&str>) {
-    if let Some(s) = value.as_text() {
-        if !list.contains(&s.as_str()) {
-            errors.add_kind(attr, "inclusion", message.unwrap_or("is not included in the list"));
-        }
+    if let Some(s) = value.as_text()
+        && !list.contains(&s.as_str())
+    {
+        errors.add_kind(attr, "inclusion", message.unwrap_or("is not included in the list"));
     }
 }
 
 /// `validates :attr, exclusion: { in: [...] }`
 pub fn exclusion<T: AsText + ?Sized>(errors: &mut Errors, attr: &str, value: &T, list: &[&str], message: Option<&str>) {
-    if let Some(s) = value.as_text() {
-        if list.contains(&s.as_str()) {
-            errors.add_kind(attr, "exclusion", message.unwrap_or("is reserved"));
-        }
+    if let Some(s) = value.as_text()
+        && list.contains(&s.as_str())
+    {
+        errors.add_kind(attr, "exclusion", message.unwrap_or("is reserved"));
     }
 }
 
@@ -283,7 +283,13 @@ pub fn acceptance<T: AsText + ?Sized>(errors: &mut Errors, attr: &str, value: &T
 }
 
 /// `validates :password, confirmation: true` – compare with the `<attr>_confirmation` value.
-pub fn confirmation<T: AsText + ?Sized, U: AsText + ?Sized>(errors: &mut Errors, attr: &str, value: &T, confirmation: &U, message: Option<&str>) {
+pub fn confirmation<T: AsText + ?Sized, U: AsText + ?Sized>(
+    errors: &mut Errors,
+    attr: &str,
+    value: &T,
+    confirmation: &U,
+    message: Option<&str>,
+) {
     let c = confirmation.as_text();
     if c.is_some() && value.as_text() != c {
         errors.add_kind(

@@ -127,9 +127,7 @@ impl Row {
 
     /// The row as a JSON object.
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::Value::Object(
-            self.columns.iter().cloned().zip(self.values.iter().map(Value::to_json)).collect(),
-        )
+        serde_json::Value::Object(self.columns.iter().cloned().zip(self.values.iter().map(Value::to_json)).collect())
     }
 }
 
@@ -383,7 +381,9 @@ impl Db {
     pub async fn tables(&self) -> Result<Vec<String>> {
         let sql = match self.dialect {
             Dialect::Sqlite => "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-            Dialect::Postgres => "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() ORDER BY table_name",
+            Dialect::Postgres => {
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() ORDER BY table_name"
+            }
             Dialect::MySql => "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() ORDER BY table_name",
         };
         let rows = self.fetch_all(sql, &[]).await?;
@@ -457,10 +457,10 @@ fn convert_row(row: &AnyRow) -> Result<Row> {
 fn ensure_sqlite_parent_dir(url: &str) {
     let path = url.trim_start_matches("sqlite://").trim_start_matches("sqlite:");
     let path = path.split('?').next().unwrap_or("");
-    if let Some(parent) = std::path::Path::new(path).parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+    if let Some(parent) = std::path::Path::new(path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
     }
 }
 
@@ -522,9 +522,7 @@ mod tests {
     #[tokio::test]
     async fn sqlite_roundtrip_and_transactions() {
         let db = Db::memory().await.unwrap();
-        db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, n REAL, flag INTEGER, data BLOB)")
-            .await
-            .unwrap();
+        db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, n REAL, flag INTEGER, data BLOB)").await.unwrap();
         let r = db
             .execute(
                 "INSERT INTO t (name, n, flag, data) VALUES (?, ?, ?, ?)",

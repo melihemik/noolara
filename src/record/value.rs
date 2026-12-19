@@ -27,7 +27,13 @@ impl Value {
     pub fn to_sql_literal(&self) -> String {
         match self {
             Value::Null => "NULL".into(),
-            Value::Bool(b) => if *b { "TRUE".into() } else { "FALSE".into() },
+            Value::Bool(b) => {
+                if *b {
+                    "TRUE".into()
+                } else {
+                    "FALSE".into()
+                }
+            }
             Value::Int(i) => i.to_string(),
             Value::Float(f) => f.to_string(),
             Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
@@ -278,8 +284,7 @@ impl ToValue for NaiveDate {
 impl FromValue for NaiveDate {
     fn from_value(value: Value) -> Result<Self> {
         match &value {
-            Value::Text(s) => NaiveDate::parse_from_str(s.get(..10).unwrap_or(s), "%Y-%m-%d")
-                .map_err(|_| type_error("NaiveDate", &value)),
+            Value::Text(s) => NaiveDate::parse_from_str(s.get(..10).unwrap_or(s), "%Y-%m-%d").map_err(|_| type_error("NaiveDate", &value)),
             _ => Err(type_error("NaiveDate", &value)),
         }
     }

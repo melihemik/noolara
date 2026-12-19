@@ -377,7 +377,8 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
         None => quote!(::noolara::support::inflector::tableize(#name_str)),
     };
 
-    let columns: Vec<&FieldInfo> = fields.iter().enumerate().filter(|(i, f)| *i != pk_index && f.kind == Kind::Column).map(|(_, f)| f).collect();
+    let columns: Vec<&FieldInfo> =
+        fields.iter().enumerate().filter(|(i, f)| *i != pk_index && f.kind == Kind::Column).map(|(_, f)| f).collect();
     let col_names: Vec<&str> = columns.iter().map(|f| f.name.as_str()).collect();
     let col_idents: Vec<&Ident> = columns.iter().map(|f| &f.ident).collect();
 
@@ -400,10 +401,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
         .iter()
         .enumerate()
         .filter(|(i, f)| {
-            *i != pk_index
-                && f.kind != Kind::Skip
-                && !protected.contains(&f.name.as_str())
-                && !(has_digest && f.name == "password")
+            *i != pk_index && f.kind != Kind::Skip && !protected.contains(&f.name.as_str()) && !(has_digest && f.name == "password")
         })
         .map(|(_, f)| {
             let id = &f.ident;
@@ -413,11 +411,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
         .collect();
 
     let password_arm = if has_digest {
-        let set_virtual = if has_virtual("password") {
-            quote!(self.password = ::noolara::record::cast_param(value)?;)
-        } else {
-            quote!()
-        };
+        let set_virtual = if has_virtual("password") { quote!(self.password = ::noolara::record::cast_param(value)?;) } else { quote!() };
         quote! {
             "password" => {
                 #set_virtual
@@ -450,7 +444,9 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
 
     let mut touch = Vec::new();
     if has_field("created_at") {
-        touch.push(quote!(if creating { ::noolara::record::TimestampField::set_timestamp(&mut self.created_at, now); }));
+        touch.push(quote!(if creating {
+            ::noolara::record::TimestampField::set_timestamp(&mut self.created_at, now);
+        }));
     }
     if has_field("updated_at") {
         touch.push(quote!(::noolara::record::TimestampField::set_timestamp(&mut self.updated_at, now);));
@@ -483,7 +479,8 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 }
                 Validation::Numericality(s) => {
                     let (oi, odd, even) = (s.only_integer, s.odd, s.even);
-                    let (gt, gte, lt, lte, eq, ne) = (opt_f64(s.gt), opt_f64(s.gte), opt_f64(s.lt), opt_f64(s.lte), opt_f64(s.eq), opt_f64(s.ne));
+                    let (gt, gte, lt, lte, eq, ne) =
+                        (opt_f64(s.gt), opt_f64(s.gte), opt_f64(s.lt), opt_f64(s.lte), opt_f64(s.eq), opt_f64(s.ne));
                     let m = opt_str(&s.message);
                     quote!(#vpath::numericality(errors, #attr, __v, &#vpath::NumericalityOptions {
                         only_integer: #oi, greater_than: #gt, greater_than_or_equal_to: #gte,

@@ -328,10 +328,7 @@ pub trait Record: Model {
             if Self::column_names().contains(&"updated_at") {
                 let now = Utc::now();
                 self.touch_timestamps(now, false);
-                Self::unscoped()
-                    .where_eq(Self::primary_key(), id)
-                    .update_all(db, &[("updated_at", now.to_value())])
-                    .await?;
+                Self::unscoped().where_eq(Self::primary_key(), id).update_all(db, &[("updated_at", now.to_value())]).await?;
             }
             Ok(())
         }

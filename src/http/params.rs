@@ -24,11 +24,7 @@ pub enum Permit {
 
 impl From<&'static str> for Permit {
     fn from(s: &'static str) -> Self {
-        if let Some(name) = s.strip_suffix("[]") {
-            Permit::Array(name)
-        } else {
-            Permit::Field(s)
-        }
+        if let Some(name) = s.strip_suffix("[]") { Permit::Array(name) } else { Permit::Field(s) }
     }
 }
 
@@ -111,8 +107,7 @@ impl Params {
 
     /// The `:id` parameter as an integer, or a 404 when missing / malformed.
     pub fn id(&self) -> Result<i64> {
-        self.parse::<i64>("id")
-            .ok_or_else(|| Error::RecordNotFound(format!("record with id={:?}", self.get_str("id"))))
+        self.parse::<i64>("id").ok_or_else(|| Error::RecordNotFound(format!("record with id={:?}", self.get_str("id"))))
     }
 
     /// Nested params under `key`.
@@ -222,16 +217,16 @@ fn permit_map(map: &Map<String, Value>, rules: &[Permit]) -> Map<String, Value> 
     for rule in rules {
         match rule {
             Permit::Field(k) => {
-                if let Some(v) = map.get(*k) {
-                    if !v.is_object() && !v.is_array() {
-                        out.insert(k.to_string(), v.clone());
-                    }
+                if let Some(v) = map.get(*k)
+                    && !v.is_object()
+                    && !v.is_array()
+                {
+                    out.insert(k.to_string(), v.clone());
                 }
             }
             Permit::Array(k) => {
                 if let Some(Value::Array(items)) = map.get(*k) {
-                    let scalars: Vec<Value> =
-                        items.iter().filter(|v| !v.is_object() && !v.is_array()).cloned().collect();
+                    let scalars: Vec<Value> = items.iter().filter(|v| !v.is_object() && !v.is_array()).cloned().collect();
                     out.insert(k.to_string(), Value::Array(scalars));
                 }
             }
@@ -240,10 +235,7 @@ fn permit_map(map: &Map<String, Value>, rules: &[Permit]) -> Map<String, Value> 
                     out.insert(k.to_string(), Value::Object(permit_map(m, inner)));
                 }
                 Some(Value::Array(items)) => {
-                    let list = items
-                        .iter()
-                        .filter_map(|i| i.as_object().map(|m| Value::Object(permit_map(m, inner))))
-                        .collect();
+                    let list = items.iter().filter_map(|i| i.as_object().map(|m| Value::Object(permit_map(m, inner)))).collect();
                     out.insert(k.to_string(), Value::Array(list));
                 }
                 _ => {}
@@ -374,10 +366,7 @@ mod tests {
         let p = Params::parse_query("post[title]=Hi&post[admin]=1&post[tags][]=a&post[meta][x]=1&post[meta][y]=2");
         let permitted = p.require("post").unwrap().permit(&["title", "tags[]"]);
         assert_eq!(permitted.to_value(), json!({"title": "Hi", "tags": ["a"]}));
-        let nested = p
-            .require("post")
-            .unwrap()
-            .permit(&[Permit::Field("title"), Permit::Nested("meta", vec![Permit::Field("x")])]);
+        let nested = p.require("post").unwrap().permit(&[Permit::Field("title"), Permit::Nested("meta", vec![Permit::Field("x")])]);
         assert_eq!(nested.to_value(), json!({"title": "Hi", "meta": {"x": "1"}}));
         assert!(matches!(p.require("user"), Err(Error::ParameterMissing(_))));
         assert!(p.expect("post", &["title"]).is_ok());

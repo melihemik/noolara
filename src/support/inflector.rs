@@ -32,10 +32,7 @@ struct Inflections {
 }
 
 fn rule(pattern: &str, replacement: &str) -> Rule {
-    Rule {
-        pattern: Regex::new(&format!("(?i){pattern}")).expect("valid inflection regex"),
-        replacement: replacement.to_string(),
-    }
+    Rule { pattern: Regex::new(&format!("(?i){pattern}")).expect("valid inflection regex"), replacement: replacement.to_string() }
 }
 
 impl Inflections {
@@ -94,31 +91,16 @@ impl Inflections {
             rule("(quiz)zes$", "${1}"),
             rule("(database)s$", "${1}"),
         ];
-        let irregulars = [
-            ("person", "people"),
-            ("man", "men"),
-            ("child", "children"),
-            ("sex", "sexes"),
-            ("move", "moves"),
-            ("zombie", "zombies"),
-        ]
-        .iter()
-        .map(|(s, p)| (s.to_string(), p.to_string()))
-        .collect();
-        let uncountables = [
-            "equipment", "information", "rice", "money", "species", "series", "fish", "sheep",
-            "jeans", "police",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        Inflections {
-            plurals,
-            singulars,
-            uncountables,
-            irregulars,
-            acronyms: Vec::new(),
-        }
+        let irregulars =
+            [("person", "people"), ("man", "men"), ("child", "children"), ("sex", "sexes"), ("move", "moves"), ("zombie", "zombies")]
+                .iter()
+                .map(|(s, p)| (s.to_string(), p.to_string()))
+                .collect();
+        let uncountables = ["equipment", "information", "rice", "money", "species", "series", "fish", "sheep", "jeans", "police"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        Inflections { plurals, singulars, uncountables, irregulars, acronyms: Vec::new() }
     }
 }
 
@@ -139,11 +121,7 @@ pub fn add_singular(pattern: &str, replacement: &str) {
 
 /// Register an irregular word pair, e.g. `add_irregular("goose", "geese")`.
 pub fn add_irregular(singular: &str, plural: &str) {
-    inflections()
-        .write()
-        .unwrap()
-        .irregulars
-        .push((singular.to_lowercase(), plural.to_lowercase()));
+    inflections().write().unwrap().irregulars.push((singular.to_lowercase(), plural.to_lowercase()));
 }
 
 /// Mark a word as uncountable, e.g. `add_uncountable("feedback")`.
@@ -176,13 +154,10 @@ fn apply(word: &str, plural: bool) -> String {
     }
     let inf = inflections().read().unwrap();
     // Only the last "word" of compound identifiers is inflected (blog_post -> blog_posts).
-    let split_at = word
-        .rfind(|c: char| c == '_' || c == ' ' || c == '-')
-        .map(|i| i + 1)
-        .unwrap_or(0);
+    let split_at = word.rfind(['_', ' ', '-']).map(|i| i + 1).unwrap_or(0);
     let (head, tail) = word.split_at(split_at);
     let lower = tail.to_lowercase();
-    if inf.uncountables.iter().any(|u| *u == lower) {
+    if inf.uncountables.contains(&lower) {
         return word.to_string();
     }
     for (singular, pl) in &inf.irregulars {
@@ -215,11 +190,7 @@ pub fn singularize(word: &str) -> String {
 
 /// Pluralize unless `count == 1`: `pluralize_count(2, "post")` -> `"2 posts"`.
 pub fn pluralize_count(count: i64, word: &str) -> String {
-    if count == 1 {
-        format!("{count} {}", singularize(word))
-    } else {
-        format!("{count} {}", pluralize(word))
-    }
+    if count == 1 { format!("{count} {}", singularize(word)) } else { format!("{count} {}", pluralize(word)) }
 }
 
 /// `active_record/errors` -> `ActiveRecord::Errors`, `blog_post` -> `BlogPost`.

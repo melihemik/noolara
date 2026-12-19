@@ -168,16 +168,20 @@ impl ColumnDef {
         }
         if let Some(v) = &self.default {
             let lit = match (v, d) {
-                (Value::Bool(b), Dialect::Sqlite | Dialect::MySql) => if *b { "1".into() } else { "0".into() },
+                (Value::Bool(b), Dialect::Sqlite | Dialect::MySql) => {
+                    if *b {
+                        "1".into()
+                    } else {
+                        "0".into()
+                    }
+                }
                 _ => v.to_sql_literal(),
             };
             s.push_str(&format!(" DEFAULT {lit}"));
         }
-        if inline_fk {
-            if let Some((table, action)) = &self.references {
-                s.push_str(&format!(" REFERENCES {}({})", d.quote(table), d.quote("id")));
-                s.push_str(on_delete_sql(*action));
-            }
+        if inline_fk && let Some((table, action)) = &self.references {
+            s.push_str(&format!(" REFERENCES {}({})", d.quote(table), d.quote("id")));
+            s.push_str(on_delete_sql(*action));
         }
         s
     }
@@ -213,12 +217,7 @@ impl IndexDef {
 
     fn sql(&self, d: Dialect) -> String {
         let cols = self.columns.iter().map(|c| d.quote(c)).collect::<Vec<_>>().join(", ");
-        format!(
-            "CREATE {}INDEX {} ON {} ({cols})",
-            if self.unique { "UNIQUE " } else { "" },
-            d.quote(&self.name),
-            d.quote(&self.table)
-        )
+        format!("CREATE {}INDEX {} ON {} ({cols})", if self.unique { "UNIQUE " } else { "" }, d.quote(&self.name), d.quote(&self.table))
     }
 }
 
@@ -373,18 +372,18 @@ impl Op {
             Op::RenameTable(a, b) => vec![format!("ALTER TABLE {} RENAME TO {}", d.quote(a), d.quote(b))],
             Op::AddColumn(t, c) => {
                 let mut v = vec![format!("ALTER TABLE {} ADD COLUMN {}", d.quote(t), c.sql(d, d == Dialect::Sqlite))];
-                if d != Dialect::Sqlite {
-                    if let Some((table, action)) = &c.references {
-                        v.push(format!(
-                            "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {}({}){}",
-                            d.quote(t),
-                            d.quote(&format!("fk_{t}_{}", c.name)),
-                            d.quote(&c.name),
-                            d.quote(table),
-                            d.quote("id"),
-                            on_delete_sql(*action)
-                        ));
-                    }
+                if d != Dialect::Sqlite
+                    && let Some((table, action)) = &c.references
+                {
+                    v.push(format!(
+                        "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {}({}){}",
+                        d.quote(t),
+                        d.quote(&format!("fk_{t}_{}", c.name)),
+                        d.quote(&c.name),
+                        d.quote(table),
+                        d.quote("id"),
+                        on_delete_sql(*action)
+                    ));
                 }
                 if c.index {
                     v.push(IndexDef::new(t, &[&c.name], c.unique).sql(d));
@@ -398,12 +397,7 @@ impl Op {
             Op::ChangeColumn(t, c) => match d {
                 Dialect::Sqlite => return Err(Error::Migration("change_column is not supported by SQLite".into())),
                 Dialect::Postgres => {
-                    let mut v = vec![format!(
-                        "ALTER TABLE {} ALTER COLUMN {} TYPE {}",
-                        d.quote(t),
-                        d.quote(&c.name),
-                        c.ty.sql(d)
-                    )];
+                    let mut v = vec![format!("ALTER TABLE {} ALTER COLUMN {} TYPE {}", d.quote(t), d.quote(&c.name), c.ty.sql(d))];
                     v.push(format!(
                         "ALTER TABLE {} ALTER COLUMN {} {} NOT NULL",
                         d.quote(t),
@@ -411,7 +405,12 @@ impl Op {
                         if c.null { "DROP" } else { "SET" }
                     ));
                     if let Some(def) = &c.default {
-                        v.push(format!("ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {}", d.quote(t), d.quote(&c.name), def.to_sql_literal()));
+                        v.push(format!(
+                            "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {}",
+                            d.quote(t),
+                            d.quote(&c.name),
+                            def.to_sql_literal()
+                        ));
                     }
                     v
                 }
@@ -619,11 +618,21 @@ impl<'a> Migrator<'a> {
         Migrator { db, migrations: list }
     }
 
+    /// Build a migrator from borrowed migrations (app + framework migrations).
+    pub fn from_refs(db: &'a Db, mut migrations: Vec<&'a dyn Migration>) -> Self {
+        migrations.sort_by(|a, b| a.version().cmp(b.version()));
+        Migrator { db, migrations }
+    }
+
     async fn ensure_table(&self) -> Result<()> {
         let d = self.db.dialect();
         self.db
             .execute(
-                &format!("CREATE TABLE IF NOT EXISTS {} ({} VARCHAR(255) NOT NULL PRIMARY KEY)", d.quote("schema_migrations"), d.quote("version")),
+                &format!(
+                    "CREATE TABLE IF NOT EXISTS {} ({} VARCHAR(255) NOT NULL PRIMARY KEY)",
+                    d.quote("schema_migrations"),
+                    d.quote("version")
+                ),
                 &[],
             )
             .await?;
@@ -645,7 +654,11 @@ impl<'a> Migrator<'a> {
 
     async fn run(&self, m: &dyn Migration, up: bool) -> Result<()> {
         let mut schema = Schema::new();
-        if up { m.up(&mut schema) } else { m.down(&mut schema) }
+        if up {
+            m.up(&mut schema)
+        } else {
+            m.down(&mut schema)
+        }
         let d = self.db.dialect();
         let statements = schema.to_sql(d).map_err(|e| Error::Migration(format!("{} ({}): {e}", m.name(), m.version())))?;
         let version = m.version().to_string();
@@ -786,9 +799,7 @@ mod tests {
         let done = m.migrate().await.unwrap();
         assert_eq!(done, vec!["20260101000001 CreatePosts", "20260101000002 AddViews"]);
         db.execute("INSERT INTO users (email) VALUES ('a@b.c')", &[]).await.unwrap();
-        db.execute("INSERT INTO posts (title, user_id, created_at, updated_at) VALUES ('x', 1, 'n', 'n')", &[])
-            .await
-            .unwrap();
+        db.execute("INSERT INTO posts (title, user_id, created_at, updated_at) VALUES ('x', 1, 'n', 'n')", &[]).await.unwrap();
         assert_eq!(db.scalar::<i64>("SELECT views FROM posts", &[]).await.unwrap(), 0);
         assert!(m.migrate().await.unwrap().is_empty());
         assert_eq!(m.rollback(1).await.unwrap(), vec!["20260101000002 AddViews"]);

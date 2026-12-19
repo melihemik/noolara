@@ -126,11 +126,7 @@ impl Request {
     }
 
     pub fn cookies(&self) -> HashMap<String, String> {
-        self.headers
-            .iter()
-            .filter(|(k, _)| k == "cookie")
-            .flat_map(|(_, v)| parse_cookie_header(v))
-            .collect()
+        self.headers.iter().filter(|(k, _)| k == "cookie").flat_map(|(_, v)| parse_cookie_header(v)).collect()
     }
 
     /// Full URL path including the query string.
@@ -179,8 +175,7 @@ impl Request {
             let body = std::str::from_utf8(&self.body).map_err(|e| Error::BadRequest(e.to_string()))?;
             params.merge(Params::parse_query(body));
         } else if ct.starts_with("application/json") || ct.ends_with("+json") {
-            let v: serde_json::Value =
-                serde_json::from_slice(&self.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
+            let v: serde_json::Value = serde_json::from_slice(&self.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
             match v {
                 serde_json::Value::Object(_) => params.merge(Params::from_value(v)),
                 other => params.insert("_json", other),
@@ -194,10 +189,7 @@ impl Request {
                 let name = field.name().unwrap_or("").to_string();
                 match field.file_name().map(|s| s.to_string()) {
                     Some(filename) => {
-                        let content_type = field
-                            .content_type()
-                            .map(|m| m.to_string())
-                            .unwrap_or_else(|| "application/octet-stream".into());
+                        let content_type = field.content_type().map(|m| m.to_string()).unwrap_or_else(|| "application/octet-stream".into());
                         let data = field.bytes().await.map_err(|e| Error::BadRequest(e.to_string()))?;
                         if filename.is_empty() && data.is_empty() {
                             continue; // empty file input
@@ -236,16 +228,12 @@ mod tests {
         assert_eq!(p.nested("post").unwrap().get_str("title").unwrap(), "Hello World");
         assert_eq!(p.get_str("x").unwrap(), "1");
 
-        let req = Request::new("POST", "/api")
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"a":{"b":2}}"#);
+        let req = Request::new("POST", "/api").with_header("content-type", "application/json").with_body(r#"{"a":{"b":2}}"#);
         let (p, _) = req.parse_params().await.unwrap();
         assert_eq!(p.nested("a").unwrap().parse::<i64>("b"), Some(2));
 
         let body = "--XX\r\nContent-Disposition: form-data; name=\"doc[title]\"\r\n\r\nReport\r\n--XX\r\nContent-Disposition: form-data; name=\"doc[file]\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--XX--\r\n";
-        let req = Request::new("POST", "/docs")
-            .with_header("content-type", "multipart/form-data; boundary=XX")
-            .with_body(body);
+        let req = Request::new("POST", "/docs").with_header("content-type", "multipart/form-data; boundary=XX").with_body(body);
         let (p, files) = req.parse_params().await.unwrap();
         assert_eq!(p.nested("doc").unwrap().get_str("title").unwrap(), "Report");
         assert_eq!(files.len(), 1);

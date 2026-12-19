@@ -26,14 +26,7 @@ pub struct CookieOptions {
 
 impl Default for CookieOptions {
     fn default() -> Self {
-        CookieOptions {
-            path: "/".into(),
-            domain: None,
-            max_age: None,
-            secure: false,
-            http_only: true,
-            same_site: Some(SameSite::Lax),
-        }
+        CookieOptions { path: "/".into(), domain: None, max_age: None, secure: false, http_only: true, same_site: Some(SameSite::Lax) }
     }
 }
 
@@ -103,17 +96,13 @@ pub fn parse_set_cookie(header: &str) -> Option<(String, String, Option<i64>)> {
     let (name, value) = parts.next()?.trim().split_once('=')?;
     let mut max_age = None;
     for attr in parts {
-        if let Some((k, v)) = attr.trim().split_once('=') {
-            if k.eq_ignore_ascii_case("max-age") {
-                max_age = v.trim().parse().ok();
-            }
+        if let Some((k, v)) = attr.trim().split_once('=')
+            && k.eq_ignore_ascii_case("max-age")
+        {
+            max_age = v.trim().parse().ok();
         }
     }
-    Some((
-        name.to_string(),
-        percent_decode_str(value).decode_utf8_lossy().into_owned(),
-        max_age,
-    ))
+    Some((name.to_string(), percent_decode_str(value).decode_utf8_lossy().into_owned(), max_age))
 }
 
 #[cfg(test)]

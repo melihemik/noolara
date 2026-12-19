@@ -130,10 +130,7 @@ impl MessageEncryptor {
     pub fn encrypt_bytes(&self, plaintext: &[u8]) -> Result<String> {
         let mut nonce = [0u8; 12];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let ct = self
-            .cipher
-            .encrypt(Nonce::from_slice(&nonce), plaintext)
-            .map_err(|_| Error::msg("encryption failed"))?;
+        let ct = self.cipher.encrypt(Nonce::from_slice(&nonce), plaintext).map_err(|_| Error::msg("encryption failed"))?;
         Ok(format!("{}--{}", STANDARD.encode(ct), STANDARD.encode(nonce)))
     }
 
@@ -175,8 +172,8 @@ pub fn generate_secret() -> String {
 /// Password hashing with Argon2id, the engine behind `has_secure_password`.
 pub mod password {
     use super::*;
-    use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng};
     use argon2::Argon2;
+    use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng};
 
     /// Hash a password into a PHC string suitable for a `password_digest` column.
     pub fn hash(password: &str) -> Result<String> {

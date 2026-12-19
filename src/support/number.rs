@@ -73,13 +73,7 @@ pub fn number_to_human_size(bytes: u64) -> String {
 
 /// `number_to_human(1_234_567.0)` -> `"1.23 Million"`.
 pub fn number_to_human(n: f64) -> String {
-    const UNITS: [(f64, &str); 5] = [
-        (1e15, "Quadrillion"),
-        (1e12, "Trillion"),
-        (1e9, "Billion"),
-        (1e6, "Million"),
-        (1e3, "Thousand"),
-    ];
+    const UNITS: [(f64, &str); 5] = [(1e15, "Quadrillion"), (1e12, "Trillion"), (1e9, "Billion"), (1e6, "Million"), (1e3, "Thousand")];
     for (size, name) in UNITS {
         if n.abs() >= size {
             let s = format!("{:.2}", n / size);
@@ -111,7 +105,7 @@ mod tests {
     fn formatting() {
         assert_eq!(number_with_delimiter(1234567.0), "1,234,567");
         assert_eq!(number_with_delimiter(-1234.5), "-1,234.5");
-        assert_eq!(number_with_precision(3.14159, 2), "3.14");
+        assert_eq!(number_with_precision(1.23456, 2), "1.23");
         assert_eq!(number_to_currency(1234.5, "$"), "$1,234.50");
         assert_eq!(number_to_currency(-5.0, "$"), "-$5.00");
         assert_eq!(number_to_currency_opts(1234.5, "₺", ".", ",", true), "1.234,50 ₺");

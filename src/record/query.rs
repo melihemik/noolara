@@ -29,11 +29,7 @@ fn render_cond(c: &Cond, d: Dialect, params: &mut Vec<Value>) -> String {
         }
         Cond::Cmp(col, op, v) => {
             params.push(v.clone());
-            if *op == "ILIKE" {
-                format!("{} {} ?", d.quote(col), d.ilike())
-            } else {
-                format!("{} {op} ?", d.quote(col))
-            }
+            if *op == "ILIKE" { format!("{} {} ?", d.quote(col), d.ilike()) } else { format!("{} {op} ?", d.quote(col)) }
         }
         Cond::In(col, values, negate) => {
             if values.is_empty() {
@@ -481,11 +477,7 @@ impl<M> Query<M> {
     /// `relation.pluck(:column)`
     pub async fn pluck<T: FromValue>(&self, db: &Db, column: &str) -> Result<Vec<T>> {
         let q = self.clone().select(&db.dialect().quote(column));
-        q.rows(db)
-            .await?
-            .into_iter()
-            .map(|r| T::from_value(r.values.into_iter().next().unwrap_or(Value::Null)))
-            .collect()
+        q.rows(db).await?.into_iter().map(|r| T::from_value(r.values.into_iter().next().unwrap_or(Value::Null))).collect()
     }
 
     /// `relation.ids`
@@ -525,8 +517,7 @@ impl<M> Query<M> {
         let qc = db.dialect().quote(column);
         let mut q = self.clone().select(&format!("{qc}, COUNT(*)")).group(&qc);
         q.order.clear();
-        Ok(q
-            .rows(db)
+        Ok(q.rows(db)
             .await?
             .into_iter()
             .map(|r| {
