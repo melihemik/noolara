@@ -1,0 +1,14 @@
+{{ provide('title', 'Posts') }}
+
+<h1>Posts</h1>
+
+<div id="posts">
+  {% for post in posts %}
+    {{ render('post', post=post) }}
+    <p>{{ link_to('Show this post', post_path(post)) }}</p>
+  {% else %}
+    <p>No posts yet.</p>
+  {% endfor %}
+</div>
+
+{{ link_to('New post', new_post_path()) }}

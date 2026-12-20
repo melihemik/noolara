@@ -1,0 +1,6 @@
+/* Application styles */
+body { font-family: system-ui, sans-serif; max-width: 48rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+.notice { color: #166534; }
+.alert, #error_explanation { color: #b91c1c; }
+form div { margin-bottom: 1rem; }
+label { display: block; }

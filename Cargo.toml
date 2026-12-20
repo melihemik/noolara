@@ -1,13 +1,79 @@
+[workspace]
+members = [".", "noolara-macros"]
+exclude = ["examples/blog"]
+
 [package]
-name = "webserver"
-version = "0.1.0"
+name = "noolara"
+version = "0.2.0"
 edition = "2024"
+authors = ["Melih Emik <melihemik@noirlang.tr>"]
+description = "A batteries-included, Rails-inspired web framework for Rust: routing, controllers, ActiveRecord-style ORM, migrations, views, mailers, jobs, cable, storage, i18n and generators."
+license = "MIT"
+repository = "https://github.com/melihemik/noolara"
+readme = "README.md"
+keywords = ["web", "framework", "rails", "mvc", "orm"]
+categories = ["web-programming::http-server", "database"]
+
+[lib]
+name = "noolara"
+path = "src/lib.rs"
+
+[[bin]]
+name = "noolara"
+path = "src/bin/noolara.rs"
+
+[features]
+default = ["sqlite"]
+sqlite = ["sqlx/sqlite"]
+postgres = ["sqlx/postgres"]
+mysql = ["sqlx/mysql"]
+smtp = ["dep:lettre"]
+mongodb = ["dep:mongodb"]
 
 [dependencies]
+noolara-macros = { version = "0.2.0", path = "noolara-macros" }
+
 actix-web = "4"
 actix-files = "0.6"
 actix-cors = "0.7"
+actix-ws = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+futures-util = "0.3"
+bytes = "1"
+multer = "3"
+
 serde = { version = "1", features = ["derive"] }
-mongodb = "3"
+serde_json = "1"
+serde_yaml = "0.9"
 toml = "0.8"
+form_urlencoded = "1"
+percent-encoding = "2"
+
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "any"] }
+minijinja = { version = "2", features = ["loader", "json"] }
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1"
+thiserror = "2"
+log = "0.4"
 env_logger = "0.11"
+
+hmac = "0.12"
+sha2 = "0.10"
+pbkdf2 = "0.12"
+aes-gcm = "0.10"
+argon2 = "0.5"
+base64 = "0.22"
+rand = "0.8"
+subtle = "2"
+hex = "0.4"
+
+lettre = { version = "0.11", optional = true, default-features = false, features = ["tokio1", "smtp-transport", "builder", "tokio1-rustls-tls"] }
+mongodb = { version = "3", optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.clippy]
+type_complexity = "allow"
+too_many_arguments = "allow"
+wrong_self_convention = "allow"

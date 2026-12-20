@@ -1,0 +1,73 @@
+//! # noolara
+//!
+//! A Rails-inspired, batteries-included web framework for Rust: routing, controllers
+//! with filters, an ActiveRecord-style ORM with migrations and validations, views with
+//! layouts/partials/helpers/forms, sessions, flash, cookies, CSRF protection, i18n,
+//! caching, background jobs, mailers, ActionCable websockets, file storage, encrypted
+//! credentials, generators and an integration test client.
+//!
+//! ```no_run
+//! use noolara::prelude::*;
+//!
+//! #[tokio::main]
+//! async fn main() -> noolara::Result<()> {
+//!     Application::new()?
+//!         .routes(|r| {
+//!             r.root(|_c: Context| async { Ok(Response::html("<h1>Hello, noolara!</h1>")) });
+//!         })
+//!         .run()
+//!         .await
+//! }
+//! ```
+
+pub mod app;
+pub mod cable;
+pub mod cache;
+pub mod cli;
+pub mod config;
+pub mod controller;
+pub mod error;
+pub mod generators;
+pub mod http;
+pub mod i18n;
+pub mod jobs;
+pub mod mailer;
+#[cfg(feature = "mongodb")]
+pub mod mongo;
+pub mod record;
+pub mod routing;
+pub mod security;
+pub mod server;
+pub mod storage;
+pub mod support;
+pub mod testing;
+pub mod view;
+
+pub use error::{Error, Result};
+pub use noolara_macros::Model;
+
+#[doc(hidden)]
+pub use {chrono, log, regex, serde, serde_json, tokio};
+
+/// Everything an application usually needs: `use noolara::prelude::*;`.
+pub mod prelude {
+    pub use crate::Model;
+    pub use crate::app::{App, Application, Next};
+    pub use crate::cable::{Channel, Subscription};
+    pub use crate::config::{Config, Environment};
+    pub use crate::controller::{Context, Controller, Resource};
+    pub use crate::error::{Error, Result};
+    pub use crate::http::{CookieOptions, Format, Params, Permit, Request, Response, SetCookie, UploadedFile};
+    pub use crate::jobs::Job;
+    pub use crate::mailer::Mail;
+    pub use crate::record::{
+        ColumnType, Db, Errors, FromValue, HasSecurePassword, Migration, Model, ModelSchema, Page, Query, Record, Schema, ToValue, Value,
+    };
+    pub use crate::routing::{ResourceOptions, Router};
+    pub use crate::support::time::{DurationExt, NumericDuration, TimeExt};
+    pub use crate::support::{Blank, StringExt};
+    pub use crate::view::{TurboStream, context};
+    pub use crate::{db_enum, values};
+    pub use chrono::{DateTime, NaiveDate, Utc};
+    pub use serde::{Deserialize, Serialize};
+}

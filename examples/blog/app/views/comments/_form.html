@@ -1,0 +1,23 @@
+{% set f = form_with(model=comment, scope='comment', url=(comment_path(comment) if comment.id else comments_path()), errors=errors) %}
+{{ f.start() }}
+  {{ f.error_messages() }}
+
+  <div>
+    {{ f.label('post_id') }}
+    {{ f.number_field('post_id') }}
+  </div>
+
+  <div>
+    {{ f.label('author') }}
+    {{ f.text_field('author') }}
+  </div>
+
+  <div>
+    {{ f.label('body') }}
+    {{ f.text_area('body', rows=4) }}
+  </div>
+
+  <div>
+    {{ f.submit() }}
+  </div>
+{{ f.end() }}

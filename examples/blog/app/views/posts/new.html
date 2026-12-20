@@ -1,0 +1,11 @@
+{{ provide('title', 'New post') }}
+
+<h1>New post</h1>
+
+{{ render('form', post=post, errors=errors) }}
+
+<br>
+
+<div>
+  {{ link_to('Back to posts', posts_path()) }}
+</div>

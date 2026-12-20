@@ -1,0 +1,12 @@
+{{ provide('title', 'Editing post') }}
+
+<h1>Editing post</h1>
+
+{{ render('form', post=post, errors=errors) }}
+
+<br>
+
+<div>
+  {{ link_to('Show this post', post_path(post)) }} |
+  {{ link_to('Back to posts', posts_path()) }}
+</div>

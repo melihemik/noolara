@@ -1,0 +1,344 @@
+//! The application command line (`bin/rails`): `cargo run -- <command>`.
+
+use crate::app::{App, Application};
+use crate::config::{Config, Credentials};
+use crate::error::{Error, Result};
+use crate::record::Db;
+use crate::record::db::{Dialect, redact_url, sqlite_path};
+
+const HELP: &str = "\
+Usage: cargo run -- <command> [options]
+
+  server, s [-p PORT] [-b HOST]   Start the web server (default command)
+  routes [-g PATTERN]             List all routes
+  db:create                       Create the database
+  db:drop                         Drop the database
+  db:migrate [VERSION=x]          Run pending migrations
+  db:rollback [STEP=n]            Revert the last migration(s)
+  db:migrate:status               Show migration status
+  db:seed                         Load seed data
+  db:setup                        db:create + db:migrate + db:seed
+  db:prepare                      db:create (if needed) + db:migrate
+  db:reset                        db:drop + db:setup
+  jobs:work                       Run the database job worker
+  jobs:stats | jobs:retry         Queue statistics / retry failed jobs
+  credentials:show                Print decrypted credentials
+  credentials:edit                Edit credentials with $EDITOR
+  secret                          Generate a secret key base
+  generate, g <generator> ...     Run a generator (see `noolara help generate`)
+  about                           Framework and environment information
+";
+
+fn env_arg(args: &[String], key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    args.iter().find_map(|a| a.strip_prefix(&prefix).map(String::from)).or_else(|| std::env::var(key).ok())
+}
+
+fn flag(args: &[String], short: &str, long: &str) -> Option<String> {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == short || a == long {
+            return it.next().cloned();
+        }
+        if let Some(v) = a.strip_prefix(&format!("{long}=")) {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+fn init_logging() {
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .format_timestamp(None)
+        .format_target(false)
+        .try_init();
+}
+
+/// Run a command against an application.
+pub async fn run(application: Application, args: Vec<String>) -> Result<()> {
+    init_logging();
+    let command = args.first().cloned().unwrap_or_else(|| "server".into());
+    let rest: Vec<String> = args.iter().skip(1).cloned().collect();
+    match command.as_str() {
+        "help" | "-h" | "--help" => {
+            if rest.first().map(|s| s == "generate").unwrap_or(false) {
+                println!("{}", crate::generators::HELP);
+            } else {
+                println!("{HELP}");
+            }
+            Ok(())
+        }
+        "secret" => {
+            println!("{}", crate::security::generate_secret());
+            Ok(())
+        }
+        "credentials:show" => {
+            let c = application.config();
+            match Credentials::new(&c.root, c.env).read_plaintext()? {
+                Some(text) => println!("{text}"),
+                None => println!("No credentials file (config/credentials.toml.enc). Run credentials:edit to create one."),
+            }
+            Ok(())
+        }
+        "credentials:edit" => edit_credentials(application.config()),
+        "generate" | "g" => crate::generators::generate(&application.config().root, &rest),
+        "db:create" => db_create(application.config()).await,
+        "db:drop" => db_drop(application.config()).await,
+        "db:reset" => {
+            db_drop(application.config()).await?;
+            db_create(application.config()).await?;
+            let app = application.build().await?;
+            migrate(&app, None).await?;
+            app.seed().await
+        }
+        "db:setup" => {
+            db_create(application.config()).await?;
+            let app = application.build().await?;
+            migrate(&app, None).await?;
+            app.seed().await
+        }
+        "db:prepare" => {
+            db_create(application.config()).await?;
+            let app = application.build().await?;
+            migrate(&app, None).await.map(|_| ())
+        }
+        _ => {
+            let app = application.build().await?;
+            run_app_command(&app, &command, &rest).await
+        }
+    }
+}
+
+async fn run_app_command(app: &App, command: &str, rest: &[String]) -> Result<()> {
+    match command {
+        "server" | "s" => {
+            let port = match flag(rest, "-p", "--port") {
+                Some(p) => Some(p.parse::<u16>().map_err(|_| Error::Config(format!("invalid port {p}")))?),
+                None => None,
+            };
+            serve_with(app, flag(rest, "-b", "--binding"), port).await
+        }
+        "routes" => {
+            let table = app.routes().describe();
+            match flag(rest, "-g", "--grep") {
+                Some(pat) => {
+                    let mut lines = table.lines();
+                    if let Some(header) = lines.next() {
+                        println!("{header}");
+                    }
+                    for l in lines.filter(|l| l.contains(&pat)) {
+                        println!("{l}");
+                    }
+                }
+                None => println!("{table}"),
+            }
+            Ok(())
+        }
+        "db:migrate" => migrate(app, env_arg(rest, "VERSION")).await.map(|_| ()),
+        "db:rollback" => {
+            let steps = env_arg(rest, "STEP").and_then(|s| s.parse().ok()).unwrap_or(1);
+            for v in app.migrator()?.rollback(steps).await? {
+                println!("== {v}: reverted");
+            }
+            Ok(())
+        }
+        "db:migrate:status" => {
+            println!("\ndatabase: {}\n", redact_url(&app.config().database.url));
+            println!(" Status   Migration ID    Migration Name");
+            println!("--------------------------------------------------");
+            for s in app.migrator()?.status().await? {
+                println!("  {:<6}  {:<14}  {}", if s.applied { "up" } else { "down" }, s.version, s.name);
+            }
+            Ok(())
+        }
+        "db:seed" => app.seed().await,
+        "jobs:work" => {
+            if app.jobs().adapter() != crate::jobs::Adapter::Database {
+                log::warn!("jobs.adapter is {:?}; the worker only processes the database queue", app.jobs().adapter());
+            }
+            app.jobs().work().await
+        }
+        "jobs:stats" => {
+            let (p, f, x) = app.jobs().stats().await?;
+            println!("pending: {p}\nfinished: {f}\nfailed: {x}");
+            Ok(())
+        }
+        "jobs:retry" => {
+            println!("re-queued {} failed jobs", app.jobs().retry_failed().await?);
+            Ok(())
+        }
+        "about" => {
+            let c = app.config();
+            println!("About your application's environment");
+            println!("noolara version          {}", env!("CARGO_PKG_VERSION"));
+            println!("Application name         {}", c.app_name);
+            println!("Environment              {}", c.env.as_str());
+            println!("Application root         {}", c.root.display());
+            println!("Database                 {}", if c.database.url.is_empty() { "(none)".into() } else { redact_url(&c.database.url) });
+            println!("Job adapter              {}", c.jobs.adapter);
+            println!("Mail delivery            {}", c.mailer.delivery_method);
+            println!("Routes                   {}", app.routes().routes().len());
+            Ok(())
+        }
+        other => Err(Error::Config(format!("unknown command `{other}`\n\n{HELP}"))),
+    }
+}
+
+async fn serve_with(app: &App, host: Option<String>, port: Option<u16>) -> Result<()> {
+    if app.db().is_some() && app.config().env.is_development() {
+        let pending = app.migrator()?.pending().await?;
+        if !pending.is_empty() {
+            log::warn!("{} pending migration(s); run `cargo run -- db:migrate`", pending.len());
+        }
+    }
+    if app.jobs().adapter() == crate::jobs::Adapter::Database && app.db().is_some() {
+        let worker = app.clone();
+        tokio::spawn(async move {
+            if let Err(e) = worker.jobs().work().await {
+                log::error!("jobs worker stopped: {e}");
+            }
+        });
+    }
+    let host = host.unwrap_or_else(|| app.config().server.host.clone());
+    let port = port.unwrap_or(app.config().server.port);
+    crate::server::serve_on(app.clone(), &host, port).await
+}
+
+async fn migrate(app: &App, version: Option<String>) -> Result<Vec<String>> {
+    let migrator = app.migrator()?;
+    let applied = match version {
+        Some(v) => migrator.migrate_to(&v).await?,
+        None => migrator.migrate().await?,
+    };
+    if applied.is_empty() {
+        println!("Nothing to migrate.");
+    }
+    for v in &applied {
+        println!("== {v}: migrated");
+    }
+    Ok(applied)
+}
+
+fn database_name(url: &str) -> Option<(String, String)> {
+    // scheme://user:pass@host:port/dbname?params -> (server url, dbname)
+    let (base, query) = url.split_once('?').map(|(b, q)| (b, Some(q))).unwrap_or((url, None));
+    let idx = base.rfind('/')?;
+    let name = &base[idx + 1..];
+    if name.is_empty() || base[..idx].ends_with('/') {
+        return None;
+    }
+    let mut server = base[..idx].to_string();
+    if let Some(q) = query {
+        server = format!("{server}/?{q}");
+    }
+    Some((server, name.to_string()))
+}
+
+async fn db_create(config: &Config) -> Result<()> {
+    let url = &config.database.url;
+    if url.is_empty() {
+        return Err(Error::Config("database.url is not set".into()));
+    }
+    match Dialect::from_url(url)? {
+        Dialect::Sqlite => {
+            let db = Db::connect(url).await?;
+            db.close().await;
+            println!("Created database '{}'", sqlite_path(url).map(|p| p.display().to_string()).unwrap_or_else(|| url.clone()));
+        }
+        d => {
+            let (server, name) = database_name(url).ok_or_else(|| Error::Config("cannot find the database name in the URL".into()))?;
+            let admin_url = if d == Dialect::Postgres { format!("{}/postgres", server.trim_end_matches('/')) } else { server };
+            let db = Db::connect(&admin_url).await?;
+            let sql = format!("CREATE DATABASE {}", d.quote(&name));
+            match db.execute(&sql, &[]).await {
+                Ok(_) => println!("Created database '{name}'"),
+                Err(e) if e.to_string().contains("exists") => println!("Database '{name}' already exists"),
+                Err(e) => return Err(e),
+            }
+            db.close().await;
+        }
+    }
+    Ok(())
+}
+
+async fn db_drop(config: &Config) -> Result<()> {
+    if config.env.is_production() && std::env::var("DISABLE_DATABASE_ENVIRONMENT_CHECK").as_deref() != Ok("1") {
+        return Err(Error::Config("refusing to drop the production database (set DISABLE_DATABASE_ENVIRONMENT_CHECK=1)".into()));
+    }
+    let url = &config.database.url;
+    match Dialect::from_url(url)? {
+        Dialect::Sqlite => {
+            if let Some(path) = sqlite_path(url) {
+                for suffix in ["", "-wal", "-shm", "-journal"] {
+                    let p = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+                    if p.exists() {
+                        std::fs::remove_file(&p)?;
+                    }
+                }
+                println!("Dropped database '{}'", path.display());
+            }
+        }
+        d => {
+            let (server, name) = database_name(url).ok_or_else(|| Error::Config("cannot find the database name in the URL".into()))?;
+            let admin_url = if d == Dialect::Postgres { format!("{}/postgres", server.trim_end_matches('/')) } else { server };
+            let db = Db::connect(&admin_url).await?;
+            db.execute(&format!("DROP DATABASE IF EXISTS {}", d.quote(&name)), &[]).await?;
+            db.close().await;
+            println!("Dropped database '{name}'");
+        }
+    }
+    Ok(())
+}
+
+fn edit_credentials(config: &Config) -> Result<()> {
+    let creds = Credentials::new(&config.root, config.env);
+    let current = creds.read_plaintext()?.unwrap_or_else(|| {
+        format!(
+            "# Encrypted with config/master.key (keep it out of version control).\nsecret_key_base = \"{}\"\n\n# [aws]\n# access_key_id = \"...\"\n",
+            crate::security::generate_secret()
+        )
+    });
+    let dir = tempfile_dir()?;
+    let path = dir.join("credentials.toml");
+    std::fs::write(&path, &current)?;
+    let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "vi".into());
+    let status =
+        std::process::Command::new(&editor).arg(&path).status().map_err(|e| Error::Config(format!("cannot start {editor}: {e}")))?;
+    let edited = std::fs::read_to_string(&path)?;
+    let _ = std::fs::remove_file(&path);
+    if !status.success() {
+        return Err(Error::Config(format!("{editor} exited with {status}")));
+    }
+    creds.write_plaintext(&edited)?;
+    println!("File encrypted and saved.");
+    Ok(())
+}
+
+fn tempfile_dir() -> Result<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!("noolara-credentials-{}", crate::support::secure_random_hex(8)));
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn database_names() {
+        assert_eq!(
+            database_name("postgres://u:p@localhost:5432/blog_dev"),
+            Some(("postgres://u:p@localhost:5432".into(), "blog_dev".into()))
+        );
+        assert_eq!(
+            database_name("mysql://root@localhost/app?ssl-mode=disabled"),
+            Some(("mysql://root@localhost/?ssl-mode=disabled".into(), "app".into()))
+        );
+        assert_eq!(database_name("postgres://localhost/"), None);
+    }
+}

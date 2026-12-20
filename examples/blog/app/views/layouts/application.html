@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="{{ locale }}">
+  <head>
+    <title>{{ content_for('title') or 'Blog' }}</title>
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    {{ csrf_meta_tags() }}
+    {{ stylesheet_link_tag('application') }}
+    <script type="module" src="https://cdn.jsdelivr.net/npm/@hotwired/turbo@8/+esm"></script>
+    {{ javascript_include_tag('application', type='module') }}
+  </head>
+
+  <body>
+    <nav>
+      {{ link_to('Home', root_path()) }} | {{ link_to('Posts', posts_path()) }} |
+      {% if current_user %}
+        {{ current_user.email_address }} {{ button_to('Sign out', session_path(), method='delete') }}
+      {% else %}
+        {{ link_to('Sign in', new_session_path()) }}
+      {% endif %}
+    </nav>
+    {% if notice %}<p class="notice">{{ notice }}</p>{% endif %}
+    {% if alert %}<p class="alert">{{ alert }}</p>{% endif %}
+    <main>
+      {{ content }}
+    </main>
+  </body>
+</html>

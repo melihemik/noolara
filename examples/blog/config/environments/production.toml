@@ -1,0 +1,12 @@
+# Set SECRET_KEY_BASE and DATABASE_URL in the environment, or use encrypted credentials
+# (`cargo run -- credentials:edit`).
+[server]
+host = "0.0.0.0"
+
+[database]
+url = "sqlite://storage/production.sqlite3"
+
+[security]
+force_ssl = false
+enable_hsts = true
+allowed_hosts = []
