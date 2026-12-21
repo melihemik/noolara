@@ -1,5 +1,7 @@
 //! End-to-end tests for models, validations, callbacks, associations and migrations.
 
+mod support;
+
 use chrono::{DateTime, Utc};
 use noolara::http::Params;
 use noolara::prelude::*;
@@ -109,8 +111,8 @@ impl Migration for CreateSchema {
     }
 }
 
-async fn setup() -> Db {
-    let db = Db::memory().await.unwrap();
+async fn setup(test: &str) -> Db {
+    let db = support::database(test).await;
     let migrations: Vec<Box<dyn Migration>> = vec![Box::new(CreateSchema)];
     Migrator::new(&db, &migrations).migrate().await.unwrap();
     db
@@ -122,7 +124,7 @@ fn ok_post(title: &str) -> Post {
 
 #[tokio::test]
 async fn crud_validations_and_callbacks() {
-    let db = setup().await;
+    let db = setup("crud").await;
     assert_eq!(Post::table_name(), "articles");
     assert_eq!(User::table_name(), "users");
 
@@ -191,7 +193,7 @@ async fn crud_validations_and_callbacks() {
 
 #[tokio::test]
 async fn queries_and_associations() {
-    let db = setup().await;
+    let db = setup("queries").await;
     let mut u = User { email: "a@b.co".into(), name: "Ayse".into(), ..Default::default() };
     u.save(&db).await.unwrap();
     for i in 1..=12 {
@@ -207,7 +209,7 @@ async fn queries_and_associations() {
     let top = Post::query().scope(Post::published).reorder("views DESC").limit(2).all(&db).await.unwrap();
     assert_eq!(top.iter().map(|p| p.views).collect::<Vec<_>>(), vec![12, 10]);
     assert_eq!(Post::query().where_gt("views", 10).pluck::<String>(&db, "title").await.unwrap(), vec!["Post 11", "Post 12"]);
-    assert_eq!(Post::query().sum(&db, "views").await.unwrap(), 78.0);
+    assert_eq!(Post::query().sum::<i64>(&db, "views").await.unwrap(), 78);
     assert_eq!(Post::query().maximum::<i64>(&db, "views").await.unwrap(), Some(12));
     assert!(Post::query().where_like("title", "%07").exists(&db).await.unwrap());
     assert_eq!(Post::last(&db).await.unwrap().unwrap().views, 12);
@@ -260,7 +262,7 @@ async fn queries_and_associations() {
     assert!(res.is_err());
     assert_eq!(Post::count(&db).await.unwrap(), 7);
     assert_eq!(Post::query().update_all(&db, &[("views", Value::Int(0))]).await.unwrap(), 7);
-    assert_eq!(Post::query().sum(&db, "views").await.unwrap(), 0.0);
+    assert_eq!(Post::query().sum::<i64>(&db, "views").await.unwrap(), 0);
 
     let p = Post::first(&db).await.unwrap().unwrap();
     assert_eq!(p.dom_id(), format!("post_{}", p.id.unwrap()));

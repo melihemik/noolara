@@ -26,7 +26,7 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::record::{Migration, Schema, Value};
 use crate::routing::BoxFuture;
-use crate::support::time::{format_db_timestamp, now};
+use crate::support::time::now;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
@@ -227,10 +227,10 @@ impl JobSystem {
                 let app = self.app()?;
                 let db = app.db().ok_or_else(|| Error::Config("the database job adapter needs a database".into()))?;
                 let args = serde_json::to_string(&job)?;
-                let at = format_db_timestamp(&run_at.unwrap_or_else(now));
+                let at = run_at.unwrap_or_else(now);
                 db.execute(
                     "INSERT INTO noolara_jobs (job_class, queue, arguments, attempts, run_at, created_at) VALUES (?, ?, ?, 0, ?, ?)",
-                    &[name.into(), J::queue().into(), args.into(), at.clone().into(), format_db_timestamp(&now()).into()],
+                    &[name.into(), J::queue().into(), args.into(), at.into(), now().into()],
                 )
                 .await?;
                 Ok(())
@@ -305,14 +305,14 @@ impl JobSystem {
     async fn work_one(&self, worker: &str) -> Result<bool> {
         let app = self.app()?;
         let db = app.db().ok_or_else(|| Error::Config("no database configured".into()))?;
-        let now_ts = format_db_timestamp(&now());
-        let stale = format_db_timestamp(&(now() - chrono::Duration::minutes(15)));
+        let now_ts = now();
+        let stale = now() - chrono::Duration::minutes(15);
         let Some(row) = db
             .fetch_optional(
                 "SELECT id, job_class, arguments, attempts FROM noolara_jobs \
                  WHERE finished_at IS NULL AND failed_at IS NULL AND run_at <= ? AND (locked_at IS NULL OR locked_at < ?) \
                  ORDER BY run_at, id LIMIT 1",
-                &[now_ts.clone().into(), stale.clone().into()],
+                &[now_ts.into(), stale.into()],
             )
             .await?
         else {
@@ -338,7 +338,7 @@ impl JobSystem {
             }
             Err(e) => Err((e.to_string(), 1)),
         };
-        let ts = format_db_timestamp(&now());
+        let ts = now();
         match outcome {
             Ok(()) => {
                 log::info!("Performed {name} (job {id})");
@@ -353,7 +353,7 @@ impl JobSystem {
                 let retry_at = now() + chrono::Duration::from_std(backoff(attempts as u32)).unwrap_or_default();
                 db.execute(
                     "UPDATE noolara_jobs SET attempts = ?, last_error = ?, run_at = ?, locked_at = NULL, locked_by = NULL WHERE id = ?",
-                    &[attempts.into(), msg.into(), format_db_timestamp(&retry_at).into(), id.into()],
+                    &[attempts.into(), msg.into(), retry_at.into(), id.into()],
                 )
                 .await?;
             }
@@ -386,7 +386,7 @@ impl JobSystem {
         let r = db
             .execute(
                 "UPDATE noolara_jobs SET failed_at = NULL, attempts = 0, run_at = ? WHERE failed_at IS NOT NULL",
-                &[Value::from(format_db_timestamp(&now()))],
+                &[Value::from(now())],
             )
             .await?;
         Ok(r.rows_affected)

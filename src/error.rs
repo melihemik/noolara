@@ -65,8 +65,33 @@ pub enum Error {
     #[error("{1}")]
     Status(u16, String),
 
+    /// A unique index rejected the write (`ActiveRecord::RecordNotUnique`) -> 409
+    #[error("Record is not unique: {0}")]
+    RecordNotUnique(String),
+
+    /// `ActiveRecord::InvalidForeignKey` -> 409
+    #[error("Foreign key violated: {0}")]
+    InvalidForeignKey(String),
+
+    /// `ActiveRecord::NotNullViolation` -> 500
+    #[error("NULL is not allowed: {0}")]
+    NotNullViolation(String),
+
+    /// `ActiveRecord::CheckViolation` -> 500
+    #[error("Check constraint violated: {0}")]
+    CheckViolation(String),
+
+    /// `ActiveRecord::StaleObjectError`: someone else changed the record first -> 409
+    #[error("Attempted to {0} a stale object: {1}")]
+    StaleObject(&'static str, String),
+
+    /// The database rejected a statement (`ActiveRecord::StatementInvalid`) -> 500
+    #[error("Database error: {source}\n  in: {sql}")]
+    StatementInvalid { sql: String, source: sqlx::Error },
+
+    /// Connecting to the database or any other driver problem -> 500
     #[error("Database error: {0}")]
-    Database(#[from] sqlx::Error),
+    Database(sqlx::Error),
 
     #[error("Migration error: {0}")]
     Migration(String),
@@ -106,6 +131,7 @@ impl Error {
             Error::ParameterMissing(_) | Error::BadRequest(_) => 400,
             Error::Unauthorized => 401,
             Error::Forbidden => 403,
+            Error::RecordNotUnique(_) | Error::InvalidForeignKey(_) | Error::StaleObject(..) => 409,
             Error::TooManyRequests => 429,
             Error::Halt(r) => r.status,
             Error::Status(s, _) => *s,
@@ -138,6 +164,12 @@ impl Error {
             Error::TooManyRequests => "too_many_requests",
             Error::Halt(_) => "halt",
             Error::Status(..) => "status",
+            Error::RecordNotUnique(_) => "record_not_unique",
+            Error::InvalidForeignKey(_) => "invalid_foreign_key",
+            Error::NotNullViolation(_) => "not_null_violation",
+            Error::CheckViolation(_) => "check_violation",
+            Error::StaleObject(..) => "stale_object",
+            Error::StatementInvalid { .. } => "statement_invalid",
             Error::Database(_) => "database_error",
             Error::Migration(_) => "migration_error",
             Error::Template(_) => "template_error",
@@ -146,6 +178,35 @@ impl Error {
             Error::Json(_) => "json_error",
             Error::Message(_) => "error",
         }
+    }
+}
+
+impl Error {
+    /// Attach the statement that caused a driver error.
+    pub(crate) fn in_statement(self, sql: &str) -> Self {
+        match self {
+            Error::Database(source @ (sqlx::Error::Database(_) | sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_))) => {
+                Error::StatementInvalid { sql: sql.to_string(), source }
+            }
+            other => other,
+        }
+    }
+}
+
+impl From<sqlx::Error> for Error {
+    fn from(err: sqlx::Error) -> Self {
+        use sqlx::error::ErrorKind;
+        if let sqlx::Error::Database(e) = &err {
+            let message = e.message().to_string();
+            match e.kind() {
+                ErrorKind::UniqueViolation => return Error::RecordNotUnique(message),
+                ErrorKind::ForeignKeyViolation => return Error::InvalidForeignKey(message),
+                ErrorKind::NotNullViolation => return Error::NotNullViolation(message),
+                ErrorKind::CheckViolation => return Error::CheckViolation(message),
+                _ => {}
+            }
+        }
+        Error::Database(err)
     }
 }
 

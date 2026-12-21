@@ -2,10 +2,18 @@
 
 use crate::error::{Error, Result};
 use crate::support::time::{format_db_timestamp, parse_timestamp};
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
-use serde::Serialize;
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::ops::{Deref, DerefMut};
+use uuid::Uuid;
 
 /// A dynamically typed database value.
+///
+/// PostgreSQL and MySQL store each variant in the matching native column type. SQLite has no
+/// date, UUID or JSON types, so those are stored as (sortable) text there.
 #[derive(Debug, Clone, PartialEq, Serialize, Default)]
 #[serde(untagged)]
 pub enum Value {
@@ -14,8 +22,14 @@ pub enum Value {
     Bool(bool),
     Int(i64),
     Float(f64),
+    Decimal(Decimal),
     Text(String),
     Bytes(Vec<u8>),
+    DateTime(DateTime<Utc>),
+    Date(NaiveDate),
+    Time(NaiveTime),
+    Json(serde_json::Value),
+    Uuid(Uuid),
 }
 
 impl Value {
@@ -23,28 +37,45 @@ impl Value {
         matches!(self, Value::Null)
     }
 
+    /// The type of a PostgreSQL parameter holding this value, as a cast. Spelling the type out
+    /// also keeps prepared statements for `x = 1` and `x = 1.5` apart.
+    pub(crate) fn postgres_cast(&self) -> &'static str {
+        match self {
+            Value::Null | Value::Text(_) => "",
+            Value::Bool(_) => "::bool",
+            Value::Int(_) => "::int8",
+            Value::Float(_) => "::float8",
+            Value::Decimal(_) => "::numeric",
+            Value::Bytes(_) => "::bytea",
+            Value::DateTime(_) => "::timestamptz",
+            Value::Date(_) => "::date",
+            Value::Time(_) => "::time",
+            Value::Json(_) => "::jsonb",
+            Value::Uuid(_) => "::uuid",
+        }
+    }
+
     /// Render as a SQL literal (used for column defaults in migrations).
     pub fn to_sql_literal(&self) -> String {
         match self {
             Value::Null => "NULL".into(),
-            Value::Bool(b) => {
-                if *b {
-                    "TRUE".into()
-                } else {
-                    "FALSE".into()
-                }
-            }
-            Value::Int(i) => i.to_string(),
-            Value::Float(f) => f.to_string(),
-            Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
+            Value::Bool(true) => "TRUE".into(),
+            Value::Bool(false) => "FALSE".into(),
+            Value::Int(_) | Value::Float(_) | Value::Decimal(_) => self.to_string(),
             Value::Bytes(b) => format!("X'{}'", hex::encode(b)),
+            other => format!("'{}'", other.to_string().replace('\'', "''")),
         }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        bool::from_value(self.clone()).ok().filter(|_| !self.is_null())
     }
 
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Value::Int(i) => Some(*i),
             Value::Float(f) => Some(*f as i64),
+            Value::Decimal(d) => d.trunc().to_i64(),
             Value::Bool(b) => Some(*b as i64),
             Value::Text(s) => s.trim().parse().ok(),
             _ => None,
@@ -55,6 +86,7 @@ impl Value {
         match self {
             Value::Int(i) => Some(*i as f64),
             Value::Float(f) => Some(*f),
+            Value::Decimal(d) => d.to_f64(),
             Value::Text(s) => s.trim().parse().ok(),
             _ => None,
         }
@@ -67,7 +99,7 @@ impl Value {
         }
     }
 
-    /// Convert to JSON (bytes become a hex string).
+    /// Convert to JSON (bytes become a hex string, decimals keep their digits as a string).
     pub fn to_json(&self) -> serde_json::Value {
         match self {
             Value::Null => serde_json::Value::Null,
@@ -75,11 +107,13 @@ impl Value {
             Value::Int(i) => (*i).into(),
             Value::Float(f) => serde_json::Number::from_f64(*f).map(Into::into).unwrap_or(serde_json::Value::Null),
             Value::Text(s) => s.clone().into(),
-            Value::Bytes(b) => hex::encode(b).into(),
+            Value::Json(v) => v.clone(),
+            Value::DateTime(t) => serde_json::to_value(t).unwrap_or_default(),
+            other => other.to_string().into(),
         }
     }
 
-    /// Convert a JSON parameter into a database value (objects/arrays become JSON text).
+    /// Convert a JSON parameter into a database value (objects and arrays stay JSON).
     pub fn from_json(v: &serde_json::Value) -> Value {
         match v {
             serde_json::Value::Null => Value::Null,
@@ -89,7 +123,7 @@ impl Value {
                 None => Value::Float(n.as_f64().unwrap_or(0.0)),
             },
             serde_json::Value::String(s) => Value::Text(s.clone()),
-            other => Value::Text(other.to_string()),
+            other => Value::Json(other.clone()),
         }
     }
 }
@@ -97,13 +131,47 @@ impl Value {
 impl std::fmt::Display for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Value::Null => write!(f, ""),
+            Value::Null => Ok(()),
             Value::Bool(b) => write!(f, "{b}"),
             Value::Int(i) => write!(f, "{i}"),
             Value::Float(x) => write!(f, "{x}"),
-            Value::Text(s) => write!(f, "{s}"),
-            Value::Bytes(b) => write!(f, "{}", hex::encode(b)),
+            Value::Decimal(d) => write!(f, "{d}"),
+            Value::Text(s) => f.write_str(s),
+            Value::Bytes(b) => f.write_str(&hex::encode(b)),
+            Value::DateTime(t) => f.write_str(&format_db_timestamp(t)),
+            Value::Date(d) => write!(f, "{}", d.format("%Y-%m-%d")),
+            Value::Time(t) => write!(f, "{}", t.format("%H:%M:%S%.f")),
+            Value::Json(v) => write!(f, "{v}"),
+            Value::Uuid(u) => write!(f, "{u}"),
         }
+    }
+}
+
+macro_rules! value_from {
+    ($($t:ty => |$v:ident| $e:expr),+ $(,)?) => {$(
+        impl From<$t> for Value {
+            fn from($v: $t) -> Value { $e }
+        }
+    )+};
+}
+value_from! {
+    &str => |v| Value::Text(v.to_string()),
+    String => |v| Value::Text(v),
+    i64 => |v| Value::Int(v),
+    i32 => |v| Value::Int(v as i64),
+    f64 => |v| Value::Float(v),
+    bool => |v| Value::Bool(v),
+    Decimal => |v| Value::Decimal(v),
+    DateTime<Utc> => |v| Value::DateTime(v),
+    NaiveDate => |v| Value::Date(v),
+    NaiveTime => |v| Value::Time(v),
+    Uuid => |v| Value::Uuid(v),
+    Vec<u8> => |v| Value::Bytes(v),
+    serde_json::Value => |v| Value::Json(v),
+}
+impl<T: Into<Value>> From<Option<T>> for Value {
+    fn from(o: Option<T>) -> Value {
+        o.map(Into::into).unwrap_or(Value::Null)
     }
 }
 
@@ -155,6 +223,7 @@ impl FromValue for String {
             Value::Text(s) => Ok(s),
             Value::Null => Err(type_error("String", &Value::Null)),
             Value::Bytes(b) => String::from_utf8(b).map_err(|e| Error::msg(e.to_string())),
+            Value::Json(serde_json::Value::String(s)) => Ok(s),
             other => Ok(other.to_string()),
         }
     }
@@ -193,6 +262,7 @@ macro_rules! int_value {
                     Value::Int(i) => *i,
                     Value::Bool(b) => *b as i64,
                     Value::Float(f) if f.fract() == 0.0 => *f as i64,
+                    Value::Decimal(d) if d.is_integer() => d.to_i64().ok_or_else(|| type_error(stringify!($t), &value))?,
                     Value::Text(s) => s.trim().parse::<i64>().map_err(|_| type_error(stringify!($t), &value))?,
                     _ => return Err(type_error(stringify!($t), &value)),
                 };
@@ -216,6 +286,41 @@ macro_rules! float_value {
     )*};
 }
 float_value!(f32, f64);
+
+impl ToValue for Decimal {
+    fn to_value(&self) -> Value {
+        Value::Decimal(*self)
+    }
+}
+impl FromValue for Decimal {
+    fn from_value(value: Value) -> Result<Self> {
+        let parsed = match &value {
+            Value::Decimal(d) => Some(*d),
+            Value::Int(i) => Some(Decimal::from(*i)),
+            // SQLite keeps decimals as floats; the shortest representation gives the digits back.
+            Value::Float(f) => f.to_string().parse().ok().or_else(|| Decimal::from_f64(*f)),
+            Value::Text(s) => s.trim().parse().ok().or_else(|| Decimal::from_scientific(s.trim()).ok()),
+            _ => None,
+        };
+        parsed.ok_or_else(|| type_error("Decimal", &value))
+    }
+}
+
+impl ToValue for Uuid {
+    fn to_value(&self) -> Value {
+        Value::Uuid(*self)
+    }
+}
+impl FromValue for Uuid {
+    fn from_value(value: Value) -> Result<Self> {
+        match &value {
+            Value::Uuid(u) => Ok(*u),
+            Value::Text(s) => Uuid::parse_str(s.trim()).map_err(|_| type_error("Uuid", &value)),
+            Value::Bytes(b) => Uuid::from_slice(b).map_err(|_| type_error("Uuid", &value)),
+            _ => Err(type_error("Uuid", &value)),
+        }
+    }
+}
 
 impl ToValue for Vec<u8> {
     fn to_value(&self) -> Value {
@@ -252,22 +357,25 @@ impl<T: FromValue> FromValue for Option<T> {
 
 impl ToValue for DateTime<Utc> {
     fn to_value(&self) -> Value {
-        Value::Text(format_db_timestamp(self))
+        Value::DateTime(*self)
     }
 }
 impl FromValue for DateTime<Utc> {
     fn from_value(value: Value) -> Result<Self> {
-        match &value {
-            Value::Text(s) => parse_timestamp(s).ok_or_else(|| type_error("DateTime", &value)),
-            Value::Int(secs) => DateTime::from_timestamp(*secs, 0).ok_or_else(|| type_error("DateTime", &value)),
-            _ => Err(type_error("DateTime", &value)),
-        }
+        let parsed = match &value {
+            Value::DateTime(t) => Some(*t),
+            Value::Date(d) => d.and_hms_opt(0, 0, 0).map(|t| t.and_utc()),
+            Value::Text(s) => parse_timestamp(s),
+            Value::Int(secs) => DateTime::from_timestamp(*secs, 0),
+            _ => None,
+        };
+        parsed.ok_or_else(|| type_error("DateTime", &value))
     }
 }
 
 impl ToValue for NaiveDateTime {
     fn to_value(&self) -> Value {
-        Value::Text(self.format("%Y-%m-%d %H:%M:%S%.6f").to_string())
+        Value::DateTime(self.and_utc())
     }
 }
 impl FromValue for NaiveDateTime {
@@ -278,32 +386,116 @@ impl FromValue for NaiveDateTime {
 
 impl ToValue for NaiveDate {
     fn to_value(&self) -> Value {
-        Value::Text(self.format("%Y-%m-%d").to_string())
+        Value::Date(*self)
     }
 }
 impl FromValue for NaiveDate {
     fn from_value(value: Value) -> Result<Self> {
         match &value {
-            Value::Text(s) => NaiveDate::parse_from_str(s.get(..10).unwrap_or(s), "%Y-%m-%d").map_err(|_| type_error("NaiveDate", &value)),
+            Value::Date(d) => Ok(*d),
+            Value::DateTime(t) => Ok(t.date_naive()),
+            Value::Text(s) => {
+                let s = s.trim();
+                NaiveDate::parse_from_str(s.get(..10).unwrap_or(s), "%Y-%m-%d").map_err(|_| type_error("NaiveDate", &value))
+            }
             _ => Err(type_error("NaiveDate", &value)),
+        }
+    }
+}
+
+impl ToValue for NaiveTime {
+    fn to_value(&self) -> Value {
+        Value::Time(*self)
+    }
+}
+impl FromValue for NaiveTime {
+    fn from_value(value: Value) -> Result<Self> {
+        match &value {
+            Value::Time(t) => Ok(*t),
+            Value::DateTime(t) => Ok(t.time()),
+            Value::Text(s) => ["%H:%M:%S%.f", "%H:%M"]
+                .iter()
+                .find_map(|f| NaiveTime::parse_from_str(s.trim(), f).ok())
+                .ok_or_else(|| type_error("NaiveTime", &value)),
+            _ => Err(type_error("NaiveTime", &value)),
         }
     }
 }
 
 impl ToValue for serde_json::Value {
     fn to_value(&self) -> Value {
-        Value::Text(self.to_string())
+        if self.is_null() { Value::Null } else { Value::Json(self.clone()) }
     }
 }
 impl FromValue for serde_json::Value {
     fn from_value(value: Value) -> Result<Self> {
         match value {
-            Value::Null => Ok(serde_json::Value::Null),
+            Value::Json(v) => Ok(v),
             Value::Text(s) => Ok(serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s))),
             other => Ok(other.to_json()),
         }
     }
 }
+
+/// A typed JSON column (`serialize :settings, coder: JSON`): any serde type stored as JSON.
+///
+/// ```
+/// use noolara::record::{FromValue, Json, ToValue};
+/// #[derive(Default, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+/// struct Settings { theme: String, columns: Vec<u8> }
+///
+/// let mut settings = Json(Settings { theme: "dark".into(), columns: vec![1, 2] });
+/// settings.theme.push_str("er");
+/// let back = Json::<Settings>::from_value(settings.to_value()).unwrap();
+/// assert_eq!(back.theme, "darker");
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Json<T>(pub T);
+
+impl<T> Deref for Json<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+impl<T> DerefMut for Json<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+impl<T: Serialize> ToValue for Json<T> {
+    fn to_value(&self) -> Value {
+        serde_json::to_value(&self.0).unwrap_or_default().to_value()
+    }
+}
+impl<T: DeserializeOwned> FromValue for Json<T> {
+    fn from_value(value: Value) -> Result<Self> {
+        Ok(Json(serde_json::from_value(serde_json::Value::from_value(value)?)?))
+    }
+}
+
+/// Lists of simple values are stored as JSON arrays.
+macro_rules! list_value {
+    ($($t:ty),*) => {$(
+        impl ToValue for Vec<$t> {
+            fn to_value(&self) -> Value { Value::Json(serde_json::to_value(self).unwrap_or_default()) }
+        }
+        impl FromValue for Vec<$t> {
+            fn from_value(value: Value) -> Result<Self> {
+                match serde_json::Value::from_value(value)? {
+                    serde_json::Value::Null => Ok(Vec::new()),
+                    serde_json::Value::Array(items) => {
+                        // Forms submit a blank entry so that an empty selection is sent at all.
+                        items.into_iter().filter(|v| v.as_str() != Some("")).map(|v| <$t>::from_value(Value::from_json(&v))).collect()
+                    }
+                    other => Err(Error::msg(format!("cannot convert {other} into a list"))),
+                }
+            }
+        }
+    )*};
+}
+list_value!(String, i32, i64, f64, bool, Uuid, Decimal);
 
 /// Values that are rendered into SQL as a list of bind parameters.
 pub trait IntoValues {
@@ -338,7 +530,8 @@ impl<T: ToValue> IntoValues for &[T] {
 #[macro_export]
 macro_rules! values {
     () => { ::std::vec::Vec::<$crate::record::Value>::new() };
-    ($($v:expr),+ $(,)?) => { vec![$($crate::record::ToValue::to_value(&$v)),+] };
+    // Not `vec![]`: clippy would complain about every `&values![...]` in an application.
+    ($($v:expr),+ $(,)?) => { ::std::vec::Vec::from([$($crate::record::ToValue::to_value(&$v)),+]) };
 }
 
 /// Declare a string-backed enum stored in a text column (Rails' `enum`).
@@ -412,16 +605,16 @@ macro_rules! db_enum {
             fn as_text(&self) -> Option<String> { Some(self.as_str().to_string()) }
         }
 
-        impl ::serde::Serialize for $name {
-            fn serialize<S: ::serde::Serializer>(&self, s: S) -> ::std::result::Result<S::Ok, S::Error> {
+        impl $crate::serde::Serialize for $name {
+            fn serialize<S: $crate::serde::Serializer>(&self, s: S) -> ::std::result::Result<S::Ok, S::Error> {
                 s.serialize_str(self.as_str())
             }
         }
 
-        impl<'de> ::serde::Deserialize<'de> for $name {
-            fn deserialize<D: ::serde::Deserializer<'de>>(d: D) -> ::std::result::Result<Self, D::Error> {
-                let s = <String as ::serde::Deserialize>::deserialize(d)?;
-                s.parse().map_err(::serde::de::Error::custom)
+        impl<'de> $crate::serde::Deserialize<'de> for $name {
+            fn deserialize<D: $crate::serde::Deserializer<'de>>(d: D) -> ::std::result::Result<Self, D::Error> {
+                let s = <String as $crate::serde::Deserialize>::deserialize(d)?;
+                s.parse().map_err($crate::serde::de::Error::custom)
             }
         }
     };
@@ -444,5 +637,30 @@ mod tests {
         assert_eq!(Value::Text("O'Neil".into()).to_sql_literal(), "'O''Neil'");
         assert!(u8::from_value(Value::Int(300)).is_err());
         assert_eq!(values![1, "a", true], vec![Value::Int(1), Value::Text("a".into()), Value::Bool(true)]);
+    }
+
+    #[test]
+    fn decimals_keep_their_digits() {
+        let price: Decimal = "19.90".parse().unwrap();
+        assert_eq!(Decimal::from_value(price.to_value()).unwrap().to_string(), "19.90");
+        assert_eq!(Decimal::from_value(Value::Float(0.1)).unwrap().to_string(), "0.1");
+        assert_eq!(Decimal::from_value(Value::Text(" 12.345 ".into())).unwrap().to_string(), "12.345");
+        assert_eq!(i64::from_value(Value::Decimal(Decimal::from(7))).unwrap(), 7);
+        assert!(i64::from_value(Value::Decimal(price)).is_err());
+        assert_eq!(Value::Decimal(price).to_sql_literal(), "19.90");
+    }
+
+    #[test]
+    fn dates_times_and_json() {
+        let d = NaiveDate::from_value(Value::Text("2024-05-06".into())).unwrap();
+        assert_eq!(NaiveDate::from_value(d.to_value()).unwrap(), d);
+        assert_eq!(NaiveTime::from_value(Value::Text("09:30".into())).unwrap(), NaiveTime::from_hms_opt(9, 30, 0).unwrap());
+        assert_eq!(DateTime::<Utc>::from_value(d.to_value()).unwrap().to_rfc3339(), "2024-05-06T00:00:00+00:00");
+        let tags = vec!["a".to_string(), "b".into()];
+        assert_eq!(Vec::<String>::from_value(tags.to_value()).unwrap(), tags);
+        assert_eq!(Vec::<i64>::from_value(Value::Json(serde_json::json!(["", "1", 2]))).unwrap(), vec![1, 2]);
+        assert_eq!(serde_json::Value::from_value(Value::Text("{\"a\":1}".into())).unwrap()["a"], 1);
+        let id = Uuid::new_v4();
+        assert_eq!(Uuid::from_value(Value::Text(id.to_string())).unwrap(), id);
     }
 }

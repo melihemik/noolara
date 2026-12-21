@@ -15,6 +15,7 @@ use crate::security::MessageEncryptor;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Default settings file, kept for backwards compatibility with earlier noolara versions.
 pub const DEFAULT_CONFIG_PATH: &str = "config/settings.toml";
@@ -89,13 +90,28 @@ pub struct DatabaseConfig {
     /// `sqlite://db/development.sqlite3`, `postgres://user:pass@host/db`, `mysql://...`.
     /// An empty string disables the database.
     pub url: String,
+    /// Maximum number of connections.
     pub pool: u32,
+    /// Seconds to wait for a free connection.
+    pub checkout_timeout: u64,
+    /// Seconds after which an idle connection is closed (0 keeps them open).
+    pub idle_timeout: u64,
     pub log_queries: bool,
 }
 
 impl Default for DatabaseConfig {
     fn default() -> Self {
-        DatabaseConfig { url: String::new(), pool: 5, log_queries: false }
+        DatabaseConfig { url: String::new(), pool: 5, checkout_timeout: 5, idle_timeout: 300, log_queries: false }
+    }
+}
+
+impl DatabaseConfig {
+    pub fn pool_options(&self) -> crate::record::db::PoolOptions {
+        crate::record::db::PoolOptions {
+            max_connections: self.pool,
+            acquire_timeout: Duration::from_secs(self.checkout_timeout.max(1)),
+            idle_timeout: (self.idle_timeout > 0).then(|| Duration::from_secs(self.idle_timeout)),
+        }
     }
 }
 

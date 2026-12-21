@@ -44,10 +44,10 @@ pub mod query;
 pub mod validations;
 pub mod value;
 
-pub use db::{Db, Dialect, ExecResult, Row};
+pub use db::{Db, Dialect, ExecResult, FromRow, Row};
 pub use errors::{ErrorEntry, Errors};
 pub use migration::{ColumnDef, ColumnType, Migration, MigrationStatus, Migrator, OnDelete, Schema, TableBuilder};
 pub use model::{DigestField, HasSecurePassword, Model, ModelSchema, Record, TimestampField, cast_param};
 pub use query::{Page, Query};
 pub use validations::UniquenessRule;
-pub use value::{FromValue, IntoValues, ToValue, Value};
+pub use value::{FromValue, IntoValues, Json, ToValue, Value};

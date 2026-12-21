@@ -175,7 +175,7 @@ impl Application {
         let db = match self.db {
             Some(db) => Some(db),
             None if !config.database.url.is_empty() => {
-                let db = Db::connect_with(&config.database.url, config.database.pool).await?;
+                let db = Db::connect_with(&config.database.url, config.database.pool_options()).await?;
                 Some(if config.database.log_queries { db.with_query_logging(true) } else { db })
             }
             None => None,

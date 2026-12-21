@@ -20,7 +20,8 @@ use crate::app::App;
 use crate::error::{Error, Result};
 use crate::http::{Response, UploadedFile};
 use crate::record::{Db, Migration, ModelSchema, Row, Schema};
-use crate::support::time::{format_db_timestamp, now};
+use crate::support::time::now;
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
@@ -33,7 +34,7 @@ pub struct Blob {
     pub content_type: String,
     pub byte_size: i64,
     pub checksum: String,
-    pub created_at: String,
+    pub created_at: DateTime<Utc>,
 }
 
 impl Blob {
@@ -65,7 +66,11 @@ pub struct Storage {
     root: PathBuf,
 }
 
-const BLOB_COLUMNS: &str = "id, key, filename, content_type, byte_size, checksum, created_at";
+/// The blob columns for a SELECT list. Quoted, because `key` is a reserved word in MySQL.
+fn blob_columns(db: &Db, table: &str) -> String {
+    let columns = ["id", "key", "filename", "content_type", "byte_size", "checksum", "created_at"];
+    columns.map(|c| db.dialect().quote(&format!("{table}.{c}"))).join(", ")
+}
 
 impl Storage {
     pub fn new(root: PathBuf) -> Self {
@@ -99,17 +104,21 @@ impl Storage {
         tokio::fs::write(&path, data).await?;
         let filename = sanitize_filename(filename);
         let checksum = crate::security::sha256_hex(data);
-        let created = format_db_timestamp(&now());
+        let created = now();
+        let key_column = db.dialect().quote("key");
         let res = db
             .execute(
-                "INSERT INTO active_storage_blobs (key, filename, content_type, byte_size, checksum, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                &format!(
+                    "INSERT INTO active_storage_blobs ({key_column}, filename, content_type, byte_size, checksum, created_at) \
+                     VALUES (?, ?, ?, ?, ?, ?)"
+                ),
                 &[
                     key.clone().into(),
                     filename.clone().into(),
                     content_type.into(),
                     (data.len() as i64).into(),
                     checksum.clone().into(),
-                    created.clone().into(),
+                    created.into(),
                 ],
             )
             .await;
@@ -122,14 +131,17 @@ impl Storage {
         };
         let id = match res.last_insert_id {
             Some(id) => id,
-            None => db.scalar("SELECT id FROM active_storage_blobs WHERE key = ?", &[key.clone().into()]).await?,
+            None => db.scalar(&format!("SELECT id FROM active_storage_blobs WHERE {key_column} = ?"), &[key.clone().into()]).await?,
         };
         Ok(Blob { id, key, filename, content_type: content_type.into(), byte_size: data.len() as i64, checksum, created_at: created })
     }
 
     pub async fn find_blob(&self, db: &Db, id: i64) -> Result<Blob> {
         let row = db
-            .fetch_optional(&format!("SELECT {BLOB_COLUMNS} FROM active_storage_blobs WHERE id = ?"), &[id.into()])
+            .fetch_optional(
+                &format!("SELECT {} FROM active_storage_blobs WHERE id = ?", blob_columns(db, "active_storage_blobs")),
+                &[id.into()],
+            )
             .await?
             .ok_or_else(|| Error::RecordNotFound(format!("ActiveStorage::Blob with 'id'={id}")))?;
         Blob::from_row(&row)
@@ -144,7 +156,7 @@ impl Storage {
     pub async fn attach(&self, db: &Db, record_type: &str, record_id: i64, name: &str, blob: &Blob) -> Result<()> {
         db.execute(
             "INSERT INTO active_storage_attachments (name, record_type, record_id, blob_id, created_at) VALUES (?, ?, ?, ?, ?)",
-            &[name.into(), record_type.into(), record_id.into(), blob.id.into(), format_db_timestamp(&now()).into()],
+            &[name.into(), record_type.into(), record_id.into(), blob.id.into(), now().into()],
         )
         .await?;
         Ok(())
@@ -162,13 +174,12 @@ impl Storage {
 
     /// Blobs attached under `name`, oldest first.
     pub async fn attached(&self, db: &Db, record_type: &str, record_id: i64, name: &str) -> Result<Vec<Blob>> {
-        let cols: Vec<String> = BLOB_COLUMNS.split(", ").map(|c| format!("b.{c}")).collect();
         let rows = db
             .fetch_all(
                 &format!(
                     "SELECT {} FROM active_storage_blobs b JOIN active_storage_attachments a ON a.blob_id = b.id \
                      WHERE a.record_type = ? AND a.record_id = ? AND a.name = ? ORDER BY a.id",
-                    cols.join(", ")
+                    blob_columns(db, "b")
                 ),
                 &[record_type.into(), record_id.into(), name.into()],
             )

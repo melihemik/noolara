@@ -1,0 +1,238 @@
+//! The native sqlx drivers behind one dynamically typed interface.
+//!
+//! Each database module knows how to bind a [`Value`] and how to read any column of a row back
+//! into one, using the database's own types.
+
+use super::dialect::Dialect;
+use super::row::{ExecResult, Row};
+use crate::error::Result;
+use crate::record::value::Value;
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
+/// Implements `run` for one database from its `query`, `exec_result` and `value` functions.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+macro_rules! driver {
+    ($database:ty, $row:ty) => {
+        /// The result is boxed on purpose: sqlx's own futures only count as `Send` as long as the
+        /// compiler can see their exact lifetimes, which it can't inside a caller's `async` block.
+        pub fn run<'a, E>(executor: E, command: Command, sql: &'a str, params: &'a [Value]) -> BoxFuture<'a, Result<Reply>>
+        where
+            E: sqlx::Executor<'a, Database = $database> + 'a,
+        {
+            Box::pin(async move {
+                Ok(match command {
+                    Command::Execute => Reply::done(exec_result(executor.execute(query(sql, params)).await?)),
+                    Command::Script => Reply::done(exec_result(executor.execute(sqlx::raw_sql(sql)).await?)),
+                    Command::FetchAll => Reply::rows(convert(&executor.fetch_all(query(sql, params)).await?)?),
+                    Command::FetchOptional => Reply::rows(convert(executor.fetch_optional(query(sql, params)).await?.as_slice())?),
+                })
+            })
+        }
+
+        fn convert(rows: &[$row]) -> Result<Vec<Row>> {
+            let Some(first) = rows.first() else { return Ok(Vec::new()) };
+            let names: Arc<[String]> = first.columns().iter().map(|c| c.name().to_string()).collect();
+            rows.iter()
+                .map(|row| {
+                    let values = (0..names.len()).map(|i| value(row, i)).collect::<Result<Vec<Value>>>()?;
+                    Ok(Row::new(names.clone(), values))
+                })
+                .collect()
+        }
+    };
+}
+
+#[cfg(feature = "mysql")]
+mod mysql;
+#[cfg(feature = "postgres")]
+mod postgres;
+#[cfg(feature = "sqlite")]
+mod sqlite;
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Connection pool settings.
+#[derive(Debug, Clone)]
+pub struct PoolOptions {
+    pub max_connections: u32,
+    /// How long to wait for a free connection (`checkout_timeout`).
+    pub acquire_timeout: Duration,
+    /// Close connections that were idle for this long.
+    pub idle_timeout: Option<Duration>,
+}
+
+impl Default for PoolOptions {
+    fn default() -> Self {
+        PoolOptions { max_connections: 5, acquire_timeout: Duration::from_secs(5), idle_timeout: Some(Duration::from_secs(300)) }
+    }
+}
+
+/// How to run a statement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Command {
+    Execute,
+    /// As it is: any number of statements, not prepared, without parameters.
+    Script,
+    FetchAll,
+    FetchOptional,
+}
+
+#[derive(Default)]
+pub(super) struct Reply {
+    pub result: ExecResult,
+    pub rows: Vec<Row>,
+}
+
+#[allow(dead_code)]
+impl Reply {
+    fn done(result: ExecResult) -> Self {
+        Reply { result, rows: Vec::new() }
+    }
+
+    fn rows(rows: Vec<Row>) -> Self {
+        Reply { result: ExecResult::default(), rows }
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum Pool {
+    #[cfg(feature = "sqlite")]
+    Sqlite(sqlx::SqlitePool),
+    #[cfg(feature = "postgres")]
+    Postgres(sqlx::PgPool),
+    #[cfg(feature = "mysql")]
+    MySql(sqlx::MySqlPool),
+    /// Never constructed; keeps a build without any driver compiling.
+    #[allow(dead_code)]
+    None,
+}
+
+pub(super) enum Tx {
+    #[cfg(feature = "sqlite")]
+    Sqlite(sqlx::Transaction<'static, sqlx::Sqlite>),
+    #[cfg(feature = "postgres")]
+    Postgres(sqlx::Transaction<'static, sqlx::Postgres>),
+    #[cfg(feature = "mysql")]
+    MySql(sqlx::Transaction<'static, sqlx::MySql>),
+    #[allow(dead_code)]
+    None,
+}
+
+/// Run the same code for whichever driver a pool or transaction belongs to; `driver` names the
+/// matching module.
+macro_rules! with_driver {
+    ($enum:ident, $value:expr, $inner:ident => $body:expr) => {
+        match $value {
+            #[cfg(feature = "sqlite")]
+            $enum::Sqlite($inner) => {
+                #[allow(unused_imports)]
+                use sqlite as driver;
+                $body
+            }
+            #[cfg(feature = "postgres")]
+            $enum::Postgres($inner) => {
+                #[allow(unused_imports)]
+                use postgres as driver;
+                $body
+            }
+            #[cfg(feature = "mysql")]
+            $enum::MySql($inner) => {
+                #[allow(unused_imports)]
+                use mysql as driver;
+                $body
+            }
+            $enum::None => unreachable!("no database driver is compiled in"),
+        }
+    };
+}
+
+#[allow(unused_variables)]
+impl Pool {
+    pub(super) async fn connect(dialect: Dialect, url: &str, options: &PoolOptions) -> Result<Pool> {
+        match dialect {
+            #[cfg(feature = "sqlite")]
+            Dialect::Sqlite => Ok(Pool::Sqlite(sqlite::connect(url, options).await?)),
+            #[cfg(feature = "postgres")]
+            Dialect::Postgres => Ok(Pool::Postgres(postgres::connect(url, options).await?)),
+            #[cfg(feature = "mysql")]
+            Dialect::MySql => Ok(Pool::MySql(mysql::connect(url, options).await?)),
+            #[allow(unreachable_patterns)]
+            other => Err(crate::Error::Config(format!(
+                "{0} support is not compiled in; add the `{0}` feature: noolara = {{ version = \"{1}\", features = [\"{0}\"] }}",
+                other.as_str(),
+                env!("CARGO_PKG_VERSION"),
+            ))),
+        }
+    }
+
+    pub(super) fn run<'a>(&'a self, command: Command, sql: &'a str, params: &'a [Value]) -> BoxFuture<'a, Result<Reply>> {
+        with_driver!(Pool, self, pool => driver::run(pool, command, sql, params))
+    }
+
+    pub(super) async fn begin(&self) -> Result<Tx> {
+        match self {
+            // Take the write lock up front: a transaction that reads first and writes later
+            // would otherwise fail with "database is locked" instead of waiting its turn.
+            #[cfg(feature = "sqlite")]
+            Pool::Sqlite(pool) => Ok(Tx::Sqlite(pool.begin_with("BEGIN IMMEDIATE").await?)),
+            #[cfg(feature = "postgres")]
+            Pool::Postgres(pool) => Ok(Tx::Postgres(pool.begin().await?)),
+            #[cfg(feature = "mysql")]
+            Pool::MySql(pool) => Ok(Tx::MySql(pool.begin().await?)),
+            Pool::None => unreachable!("no database driver is compiled in"),
+        }
+    }
+
+    pub(super) async fn close(&self) {
+        with_driver!(Pool, self, pool => pool.close().await)
+    }
+
+    /// Open and idle connections.
+    pub(super) fn stats(&self) -> (u32, usize) {
+        with_driver!(Pool, self, pool => (pool.size(), pool.num_idle()))
+    }
+}
+
+#[allow(unused_variables)]
+impl Tx {
+    pub(super) fn run<'a>(&'a mut self, command: Command, sql: &'a str, params: &'a [Value]) -> BoxFuture<'a, Result<Reply>> {
+        with_driver!(Tx, self, tx => driver::run(&mut **tx, command, sql, params))
+    }
+
+    pub(super) async fn commit(self) -> Result<()> {
+        with_driver!(Tx, self, tx => Ok(tx.commit().await?))
+    }
+
+    pub(super) async fn rollback(self) -> Result<()> {
+        with_driver!(Tx, self, tx => Ok(tx.rollback().await?))
+    }
+}
+
+/// Pool settings common to all databases.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+fn pool_options<DB: sqlx::Database>(options: &PoolOptions) -> sqlx::pool::PoolOptions<DB> {
+    sqlx::pool::PoolOptions::new()
+        .max_connections(options.max_connections.max(1))
+        .acquire_timeout(options.acquire_timeout)
+        .idle_timeout(options.idle_timeout)
+}
+
+/// Open the pool of a database server. The pool keeps trying until its timeout and then only
+/// says that it timed out; connect once directly to report what is actually wrong.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+async fn connect_server<DB: sqlx::Database>(
+    options: &PoolOptions,
+    connect: <DB::Connection as sqlx::Connection>::Options,
+) -> Result<sqlx::Pool<DB>> {
+    use sqlx::ConnectOptions;
+    match pool_options::<DB>(options).connect_with(connect.clone()).await {
+        Ok(pool) => Ok(pool),
+        Err(sqlx::Error::PoolTimedOut) => match tokio::time::timeout(options.acquire_timeout, connect.connect()).await {
+            Ok(Err(reason)) => Err(reason.into()),
+            _ => Err(sqlx::Error::PoolTimedOut.into()),
+        },
+        Err(e) => Err(e.into()),
+    }
+}

@@ -477,7 +477,7 @@ impl<M> Query<M> {
     /// `relation.pluck(:column)`
     pub async fn pluck<T: FromValue>(&self, db: &Db, column: &str) -> Result<Vec<T>> {
         let q = self.clone().select(&db.dialect().quote(column));
-        q.rows(db).await?.into_iter().map(|r| T::from_value(r.values.into_iter().next().unwrap_or(Value::Null))).collect()
+        q.rows(db).await?.into_iter().map(|r| T::from_value(r.into_values().into_iter().next().unwrap_or(Value::Null))).collect()
     }
 
     /// `relation.ids`
@@ -489,17 +489,18 @@ impl<M> Query<M> {
     async fn aggregate(&self, db: &Db, func: &str, column: &str) -> Result<Value> {
         let mut q = self.clone().select(&format!("{func}({})", db.dialect().quote(column)));
         q.order.clear();
-        Ok(q.rows(db).await?.into_iter().next().and_then(|r| r.values.into_iter().next()).unwrap_or(Value::Null))
+        Ok(q.rows(db).await?.into_iter().next().and_then(|r| r.into_values().into_iter().next()).unwrap_or(Value::Null))
     }
 
     /// `relation.sum(:column)` (0 when empty).
-    pub async fn sum(&self, db: &Db, column: &str) -> Result<f64> {
-        Ok(self.aggregate(db, "SUM", column).await?.as_f64().unwrap_or(0.0))
+    pub async fn sum<T: FromValue>(&self, db: &Db, column: &str) -> Result<T> {
+        let sum = self.aggregate(db, "SUM", column).await?;
+        T::from_value(if sum.is_null() { Value::Int(0) } else { sum })
     }
 
     /// `relation.average(:column)`
-    pub async fn average(&self, db: &Db, column: &str) -> Result<Option<f64>> {
-        Ok(self.aggregate(db, "AVG", column).await?.as_f64())
+    pub async fn average<T: FromValue>(&self, db: &Db, column: &str) -> Result<Option<T>> {
+        Option::<T>::from_value(self.aggregate(db, "AVG", column).await?)
     }
 
     /// `relation.minimum(:column)`
@@ -521,7 +522,7 @@ impl<M> Query<M> {
             .await?
             .into_iter()
             .map(|r| {
-                let mut it = r.values.into_iter();
+                let mut it = r.into_values().into_iter();
                 let k = it.next().unwrap_or(Value::Null);
                 let c = it.next().and_then(|v| v.as_i64()).unwrap_or(0);
                 (k, c)
