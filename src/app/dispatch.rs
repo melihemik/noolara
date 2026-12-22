@@ -100,7 +100,8 @@ impl App {
     async fn process(&self, mut request: Arc<Request>, readable: Result<()>) -> Response {
         let level = self.log_level(&request);
         let mut problem = readable.err();
-        let (mut params, body) = read_params(&request, &mut problem).await;
+        let is_file = self.storage().receives(&request);
+        let (mut params, body) = read_params(&request, is_file, &mut problem).await;
         if let Some(method) = overridden_method(&request, &body) {
             Arc::make_mut(&mut request).method = method;
         }
@@ -138,9 +139,8 @@ impl App {
     /// The action for a request, whose path may have more parameters. If there is none, an action
     /// that fails takes its place, so that middleware sees such requests too.
     fn find_action(&self, request: &Request, params: &mut Params) -> (Target, Handler) {
-        if self.storage().serves(request) {
-            let target = Target { controller: "noolara/blobs".into(), action: "show".into(), ..Default::default() };
-            return (target, handler(crate::storage::show));
+        if let Some(action) = self.storage().find(request) {
+            return action;
         }
         if let Some(preview) = crate::mailer::preview::find(self, request) {
             return preview;
@@ -322,12 +322,12 @@ fn revalidate(request: &Request, response: &mut Response) {
 }
 
 /// The parameters of the query string and of the body, as far as they can be read.
-async fn read_params(request: &Request, problem: &mut Option<Error>) -> (Params, Params) {
+async fn read_params(request: &Request, is_file: bool, problem: &mut Option<Error>) -> (Params, Params) {
     let query = request.query_params().unwrap_or_else(|e| {
         problem.get_or_insert(e);
         Params::new()
     });
-    if problem.is_some() {
+    if problem.is_some() || is_file {
         return (query, Params::new());
     }
     match request.parse_body().await {

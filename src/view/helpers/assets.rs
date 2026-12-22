@@ -3,7 +3,7 @@
 use super::super::engine::RenderState;
 use super::super::tags::{Attributes, block, element, error, is_nothing, safe, text_of, void_element};
 use super::urls::url_of;
-use crate::http::mime_for_path;
+use crate::storage::FileValue;
 use minijinja::value::{Kwargs, Rest, Value, ValueKind, from_args};
 use minijinja::{Environment, Error, State};
 
@@ -172,8 +172,8 @@ fn picture_tag(state: &State, args: Rest<Value>) -> Result<Value, Error> {
 }
 
 fn source_tag(state: &State, attribute: &'static str, file: &Value) -> Result<String, Error> {
-    let kind = mime_for_path(text_of(file).split('?').next().unwrap_or_default());
-    Ok(void_element("source", &Attributes::new([(attribute, path_of(state, file, "")?), ("type", kind.to_string())])))
+    let source = Attributes::new([(attribute, path_of(state, file, "")?), ("type", FileValue::content_type_of(file))]);
+    Ok(void_element("source", &source))
 }
 
 /// `video_tag("trailer.mp4", controls=true, poster="trailer.jpg")`; with several files the
@@ -202,7 +202,7 @@ fn media_tag(state: &State, name: &str, args: &[Value]) -> Result<Value, Error> 
 fn favicon_link_tag(state: &State, args: Rest<Value>) -> Result<Value, Error> {
     let (file, kwargs): (Option<Value>, Kwargs) = from_args(&args)?;
     let file = file.unwrap_or_else(|| "/favicon.ico".into());
-    let kind = mime_for_path(&text_of(&file)).to_string();
+    let kind = FileValue::content_type_of(&file);
     let link = Attributes::new([("rel", "icon".to_string()), ("href", path_of(state, &file, "")?), ("type", kind)]);
     Ok(safe(void_element("link", &link.with(&kwargs, &[])?)))
 }
@@ -210,7 +210,7 @@ fn favicon_link_tag(state: &State, args: Rest<Value>) -> Result<Value, Error> {
 /// `preload_link_tag("inter.woff2")`: the browser loads the file before it finds out that it
 /// needs it.
 fn preload_link_tag(state: &State, file: Value, kwargs: Kwargs) -> Result<Value, Error> {
-    let kind = mime_for_path(&text_of(&file)).split(';').next().unwrap_or_default().to_string();
+    let kind = FileValue::content_type_of(&file).split(';').next().unwrap_or_default().to_string();
     let purpose = match (kind.as_str(), kind.split('/').next().unwrap_or_default()) {
         ("text/css", _) => "style",
         ("text/javascript" | "application/javascript", _) => "script",

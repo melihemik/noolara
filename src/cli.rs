@@ -29,6 +29,8 @@ Usage: cargo run -- <command> [options]
   jobs:retry [ID]                 Try all failed jobs again, or one of them
   jobs:discard [ID]               Forget all failed jobs, or one of them
   jobs:clear                      Remove finished jobs from the database
+  storage:purge_unattached [--older-than HOURS]
+                                  Delete files that no record needs (after 48 hours)
   credentials:show                Print decrypted credentials
   credentials:edit                Edit credentials with $EDITOR
   secret                          Generate a secret key base
@@ -225,6 +227,14 @@ async fn run_app_command(app: &App, command: &str, rest: &[String]) -> Result<()
         }
         "jobs:clear" => {
             println!("Finished jobs that were removed: {}", app.jobs().clear_finished().await?);
+            Ok(())
+        }
+        "storage:purge_unattached" => {
+            let hours = flag(rest, "-o", "--older-than").map_or(Ok(48), |hours| hours.parse::<u32>());
+            let hours = hours.map_err(|_| Error::msg("--older-than needs a number of hours"))?;
+            let db = app.db().ok_or_else(|| Error::Config("files need a database: set database.url".into()))?;
+            let purged = app.storage().purge_unattached(db, chrono::Duration::hours(hours.into())).await?;
+            println!("Files that were deleted: {purged}");
             Ok(())
         }
         "about" => {

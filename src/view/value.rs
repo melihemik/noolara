@@ -11,9 +11,10 @@ use minijinja::value::{DynObject, Enumerator, Object, Value, from_args, merge_ma
 use minijinja::{Error, ErrorKind, State};
 use serde::ser::{self, Serialize, Serializer};
 use std::any::type_name;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::fmt::Display;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// The variables of a template.
 ///
@@ -62,6 +63,10 @@ thread_local! {
     static KEY: RefCell<Option<Key>> = const { RefCell::new(None) };
     /// Set after an association that a form has changed.
     static UNSAVED: RefCell<Option<Unsaved>> = const { RefCell::new(None) };
+    /// Set after something that isn't loaded.
+    static UNLOADED: Cell<bool> = const { Cell::new(false) };
+    /// What the template that is being rendered wanted to know, but can't.
+    static ASKED: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// What a form has changed about associated records, but isn't saved yet. If the owner is invalid,
@@ -72,6 +77,78 @@ pub(crate) struct Unsaved {
     pub ids: Option<Vec<Value>>,
     /// The keys of the records that will be destroyed. The key of a single one doesn't matter.
     pub destroyed: Option<Vec<String>>,
+    /// Files that are uploaded already, but don't belong to the record yet.
+    pub uploads: Vec<Value>,
+}
+
+/// An association that isn't loaded, or files. Whatever a template does with it is an error that
+/// tells how to load it, except for asking whether there is something: see
+/// [`watch`](Self::watch).
+#[derive(Debug)]
+pub(crate) struct Unloaded {
+    /// `"blog_post"`
+    model: String,
+    field: &'static str,
+}
+
+impl Unloaded {
+    /// An error if this is something that isn't loaded.
+    pub fn check(value: &Value) -> Result<(), Error> {
+        value.downcast_object::<Unloaded>().map_or(Ok(()), |unloaded| Err(unloaded.error()))
+    }
+
+    /// Render a template. If it asks for something that isn't loaded, that is an error, or a
+    /// warning in the log.
+    pub fn watch(template: &str, is_strict: bool, render: impl FnOnce() -> Result<String, Error>) -> Result<String, Error> {
+        static KNOWN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+        let outer = ASKED.take();
+        let result = render();
+        let asked = ASKED.replace(outer).filter(|_| result.is_ok()).map(|question| format!("{question} (in {template})"));
+        match asked {
+            Some(message) if is_strict => return Err(Error::new(ErrorKind::InvalidOperation, message)),
+            Some(message) if KNOWN.lock().unwrap_or_else(|e| e.into_inner()).insert(message.clone()) => log::warn!("{message}"),
+            _ => {}
+        }
+        result
+    }
+
+    fn message(&self) -> String {
+        let Unloaded { model, field } = self;
+        format!("`{field}` of a {model} isn't loaded: add `.includes(\"{field}\")` to the query")
+    }
+
+    fn error(&self) -> Error {
+        Error::new(ErrorKind::InvalidOperation, self.message())
+    }
+
+    fn ask(&self) {
+        ASKED.with_borrow_mut(|asked| {
+            asked.get_or_insert_with(|| self.message());
+        });
+    }
+}
+
+impl Object for Unloaded {
+    fn get_value(self: &Arc<Self>, _: &Value) -> Option<Value> {
+        Some(self.error().into())
+    }
+
+    /// Whoever looks at the first item gets the error. It's also what decides whether two values
+    /// are the same.
+    fn enumerate(self: &Arc<Self>) -> Enumerator {
+        self.ask();
+        let mut first = Some(Value::from(self.error()));
+        Enumerator::Iter(Box::new(std::iter::from_fn(move || first.take())))
+    }
+
+    fn is_true(self: &Arc<Self>) -> bool {
+        self.ask();
+        false
+    }
+
+    fn call_method(self: &Arc<Self>, _: &State<'_, '_>, _: &str, _: &[Value]) -> Result<Value, Error> {
+        Err(self.error())
+    }
 }
 
 /// What the primary key of a record knows about it.
@@ -99,6 +176,13 @@ pub(crate) fn report_key<S: Serializer>(param: Option<&Arc<str>>, refused: &[Ref
 pub(crate) fn report_unsaved<S: Serializer>(changes: impl FnOnce() -> Unsaved) {
     if is_for_templates::<S>() {
         UNSAVED.set(Some(changes()));
+    }
+}
+
+/// Called by an association that isn't loaded.
+pub(crate) fn report_unloaded<S: Serializer>() {
+    if is_for_templates::<S>() {
+        UNLOADED.set(true);
     }
 }
 
@@ -171,10 +255,8 @@ impl Struct {
         if let Some(ids) = self.unsaved(association).and_then(|changes| changes.ids.clone()) {
             return Some(Ok(ids.into()));
         }
-        if records.is_none() && self.id().is_some() {
-            let message =
-                format!("the {association} of this {} aren't loaded: add `.includes(\"{association}\")` to the query", self.model());
-            return Some(Err(Error::new(ErrorKind::InvalidOperation, message)));
+        if let Err(e) = Unloaded::check(records) {
+            return Some(Err(e));
         }
         let keys = records.try_iter().map(|all| all.filter_map(|record| Struct::of(&record)?.id().cloned()).collect::<Vec<_>>());
         Some(keys.map(Value::from))
@@ -212,8 +294,10 @@ impl Object for Struct {
         self.field(name).cloned().or_else(|| self.ids(name)?.ok())
     }
 
+    /// Without what isn't loaded, so that a record can be shown as JSON.
     fn enumerate(self: &Arc<Self>) -> Enumerator {
-        Enumerator::Values(self.fields.iter().map(|(name, _)| Value::from(*name)).collect())
+        let known = self.fields.iter().filter(|(_, value)| value.downcast_object_ref::<Unloaded>().is_none());
+        Enumerator::Values(known.map(|(name, _)| Value::from(*name)).collect())
     }
 }
 
@@ -354,7 +438,8 @@ impl Serializer for ForTemplates {
     }
 
     fn serialize_struct(self, name: &'static str, length: usize) -> Result<Fields, Invalid> {
-        Ok(Fields { variant: None, fields: Struct { name, fields: Vec::with_capacity(length), key: "id", ..Struct::default() } })
+        let fields = Struct { name, fields: Vec::with_capacity(length), key: "id", ..Struct::default() };
+        Ok(Fields { variant: None, fields, unloaded: Vec::new() })
     }
 
     fn serialize_struct_variant(self, name: &'static str, _: u32, variant: &'static str, length: usize) -> Result<Fields, Invalid> {
@@ -428,6 +513,22 @@ impl ser::SerializeMap for Map {
 struct Fields {
     variant: Option<&'static str>,
     fields: Struct,
+    /// The fields with associations that aren't loaded.
+    unloaded: Vec<usize>,
+}
+
+impl Fields {
+    /// A record that isn't saved yet has no associated records that could be loaded.
+    fn mark_unloaded(&mut self) {
+        if self.fields.id().is_none() {
+            return;
+        }
+        let model = self.fields.model();
+        for index in &self.unloaded {
+            let (field, value) = &mut self.fields.fields[*index];
+            *value = Value::from_object(Unloaded { model: model.clone(), field });
+        }
+    }
 }
 
 macro_rules! fields {
@@ -446,10 +547,14 @@ macro_rules! fields {
                 if let Some(changes) = UNSAVED.take() {
                     self.fields.unsaved.push((name, changes));
                 }
+                if UNLOADED.take() {
+                    self.unloaded.push(self.fields.fields.len() - 1);
+                }
                 Ok(())
             }
 
-            fn end(self) -> Result<Value, Invalid> {
+            fn end(mut self) -> Result<Value, Invalid> {
+                self.mark_unloaded();
                 let fields = Value::from_object(self.fields);
                 Ok(match self.variant {
                     Some(name) => variant(name, fields),

@@ -2,9 +2,11 @@
 
 use super::super::engine::{RenderState, Services};
 use super::super::tags::{Attributes, block, element, error, hidden_input, html_of, is_nothing, safe, text_of};
-use super::super::value::Struct;
+use super::super::value::{Struct, Unloaded};
+use crate::app::App;
 use crate::http::url;
 use crate::routing::PathArgs;
+use crate::storage::FileValue;
 use minijinja::value::{Kwargs, Rest, Value, ValueKind, from_args};
 use minijinja::{Environment, Error, State};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -30,6 +32,11 @@ pub(super) fn register(env: &mut Environment<'static>, services: &Arc<Services>)
     env.add_function("phone_to", |state: &State, args: Rest<Value>| contact_link(state, "tel", &args));
     env.add_function("sms_to", |state: &State, args: Rest<Value>| contact_link(state, "sms", &args));
     env.add_filter("to_param", |value: Value| param_of(&value));
+    env.add_function("direct_uploads_url", |state: &State, kwargs: Kwargs| -> Result<String, Error> {
+        let service: Option<String> = kwargs.get("service")?;
+        kwargs.assert_all_used()?;
+        direct_uploads_url(&*RenderState::of(state)?, service.as_deref())
+    });
 
     // post_path(post), posts_url(page=2)
     for name in services.routes.names() {
@@ -40,6 +47,12 @@ pub(super) fn register(env: &mut Environment<'static>, services: &Arc<Services>)
             });
         }
     }
+}
+
+/// Where scripts announce the files that they want to send to a service.
+pub(super) fn direct_uploads_url(page: &RenderState, service: Option<&str>) -> Result<String, Error> {
+    let app = App::current().map_err(|e| error(e.to_string()))?;
+    app.storage().direct_uploads_url(service).map(|url| page.reachable(url)).map_err(|e| error(e.to_string()))
 }
 
 /// What stands for a value in a path: the `to_param` of a record.
@@ -93,13 +106,17 @@ fn route_helper(state: &State, route: &str, is_url: bool, args: &[Value]) -> Res
 /// or `[post, "comments"]` has the one that is made up of these names (`url_for`,
 /// `polymorphic_path`).
 pub(super) fn url_of(page: &RenderState, target: &Value) -> Result<String, Error> {
+    Unloaded::check(target)?;
     if let Some(record) = Struct::of(target) {
         return url_of_all(page, &[Value::from_dyn_object(record)]);
+    }
+    if let Some(file) = FileValue::of(target) {
+        return file.url().map(|url| page.reachable(url)).map_err(|e| error(e.to_string()));
     }
     match target.kind() {
         ValueKind::Seq | ValueKind::Iterable => url_of_all(page, &target.try_iter()?.collect::<Vec<_>>()),
         ValueKind::Undefined | ValueKind::None => Err(error("the URL is missing")),
-        ValueKind::Map => Err(error(format!("only records have a URL of their own, not {target}"))),
+        ValueKind::Map => Err(error(format!("only records and files have a URL of their own, not {target}"))),
         _ => Ok(target.to_string()),
     }
 }

@@ -2,7 +2,7 @@
 
 use super::super::engine::RenderState;
 use super::super::tags::{block, class_names, error, html_of, is_nothing, json, safe, text_of};
-use super::super::value::{Struct, merge};
+use super::super::value::{Struct, Unloaded, merge};
 use crate::security::sha256_hex;
 use crate::support::escape_html;
 use minijinja::value::{Kwargs, Rest, Value, ValueKind, from_args};
@@ -144,6 +144,7 @@ pub(super) fn render(state: &State, args: Rest<Value>) -> Result<Value, Error> {
         return render_one(&partial, item).map(safe);
     };
 
+    Unloaded::check(&collection)?;
     let items = if is_nothing(&collection) { Vec::new() } else { collection.try_iter()?.collect::<Vec<_>>() };
     let named = name.map(|name| find(state, &page, name)).transpose()?;
     let spacer = kwargs.get::<Option<String>>("spacer_template")?.map(|name| find(state, &page, &name)).transpose()?;

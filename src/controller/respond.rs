@@ -3,6 +3,7 @@
 use super::Context;
 use crate::error::{Error, Result};
 use crate::http::{Format, Response, file, url};
+use crate::storage::Blob;
 use serde::Serialize;
 use std::path::Path;
 
@@ -89,6 +90,24 @@ impl Context {
     /// Don't build the path from parameters.
     pub async fn send_file(&self, path: impl AsRef<Path>) -> Result<Response> {
         file::send(self.request(), &self.config().path(path)).await
+    }
+
+    /// Answer with a file of a record. That's for files that not everyone may see: whoever knows
+    /// the [`url`](Blob::url) of one can get it, but here the action decides.
+    ///
+    /// ```
+    /// # use noolara::prelude::*;
+    /// # #[derive(Model, Clone, Debug, Default)] struct Invoice { id: Id, user_id: i64, pdf: HasOneAttached }
+    /// # impl Model for Invoice {}
+    /// # async fn current_user_id(c: &Context) -> noolara::Result<i64> { Ok(1) }
+    /// async fn pdf(c: Context) -> noolara::Result<Response> {
+    ///     let own = Invoice::where_eq("user_id", current_user_id(&c).await?).includes("pdf");
+    ///     let invoice = own.find(c.db()?, c.id()?).await?;
+    ///     c.send_blob(invoice.pdf.required()?).await
+    /// }
+    /// ```
+    pub async fn send_blob(&self, blob: &Blob) -> Result<Response> {
+        self.app().storage().send(self.request(), blob).await
     }
 
     /// Respond depending on the requested format (`respond_to`). Of the formats that the client

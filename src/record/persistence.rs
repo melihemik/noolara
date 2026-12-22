@@ -14,6 +14,7 @@ use super::value::{FromValue, ToValue, Value};
 use crate::error::{Error, Result};
 use crate::http::Params;
 use crate::security::password;
+use crate::storage;
 use crate::support::time::now;
 use crate::support::unblock;
 use chrono::{DateTime, Utc};
@@ -367,7 +368,7 @@ pub trait Record: Model {
 
     /// Whether there is anything to save (`changed?`).
     fn has_changes(&self) -> bool {
-        self.is_new_record() || self.has_unsaved_associations() || !self.changes().is_empty()
+        self.is_new_record() || self.has_unsaved_associations() || storage::has_changes(self) || !self.changes().is_empty()
     }
 
     /// Whether an attribute differs from the database (`title_changed?`).
@@ -417,6 +418,7 @@ pub trait Record: Model {
             history.clear();
         }
         copy.reset_associations();
+        storage::reset(&mut copy);
         copy.timestamps().into_iter().for_each(|(_, field)| field.unset());
         copy
     }
@@ -550,6 +552,9 @@ pub(crate) async fn validate<M: Model>(record: &mut M, db: &Db, validation: Vali
     let mut errors = errors_of::<M>(context);
     let refused = dirty::refused_params(record);
     refused.iter().for_each(|(attribute, kind)| errors.add_kind(attribute, kind));
+    if !M::attachments().is_empty() {
+        storage::prepare(record, db, &mut errors).await?;
+    }
     record.run_declared_validations(&mut errors);
     for rule in record.uniqueness_rules(context) {
         if !errors.includes(rule.attribute) && is_taken(record, db, &rule).await? {
@@ -618,14 +623,22 @@ enum Event {
 
 async fn save<M: Model>(record: &mut M, db: &Db, creating: bool) -> Result<()> {
     let before = record.clone();
-    let target = &mut *record;
-    let result = db.join_transaction(|tx| async move { write(target, &tx, creating).await }).await;
+    let (target, mut uploads) = (&mut *record, storage::Uploads::default());
+    let work = async {
+        // Before the transaction, which would have to wait for it.
+        if storage::has_changes(target) {
+            storage::upload(target, db, &mut uploads).await?;
+        }
+        db.join_transaction(|tx| async move { write(target, &tx, creating).await }).await
+    };
+    let result = work.await;
     match result {
         Ok(()) | Err(Error::AfterCommit(_)) => {
             let own = committed(record, db, if creating { Event::Create } else { Event::Update }).await;
             result.and(own)
         }
         Err(error) => {
+            uploads.discard().await;
             *record = before;
             Err(taken(record, creating, error))
         }
@@ -656,6 +669,9 @@ async fn write<M: Model>(record: &mut M, db: &Db, creating: bool) -> Result<()> 
             refresh(record, db, M::readonly_columns()).await?;
         }
     }
+    if storage::has_changes(record) {
+        storage::save(record, db, creating).await?;
+    }
     if creating {
         boxed(record.after_create(db)).await?;
     } else {
@@ -664,11 +680,11 @@ async fn write<M: Model>(record: &mut M, db: &Db, creating: bool) -> Result<()> 
     boxed(record.after_save(db)).await
 }
 
-/// Update the columns that changed; `false` if there are none.
+/// Update the columns that changed; `false` if there are none. New files change the record, too.
 async fn update<M: Model>(record: &mut M, db: &Db) -> Result<bool> {
     let writable = |change: &Change| !M::readonly_columns().contains(&change.attribute);
     let mut changes: Vec<Change> = dirty::unsaved_changes(record).into_iter().filter(writable).collect();
-    if changes.is_empty() {
+    if changes.is_empty() && !storage::has_changes(record) {
         return Ok(false);
     }
     let remembers = record.history().is_some();
@@ -688,6 +704,9 @@ async fn update<M: Model>(record: &mut M, db: &Db) -> Result<bool> {
     }
     changes = dirty::unsaved_changes(record).into_iter().filter(writable).collect();
     let values: Vec<(&str, Value)> = changes.into_iter().map(|change| (change.attribute, change.to)).collect();
+    if values.is_empty() {
+        return if row.exists(db).await? { Ok(true) } else { Err(gone(record)) };
+    }
     match row.update_all(db, &values).await? {
         0 if version.is_some() => Err(Error::StaleObject("update", M::model_name().to_string())),
         0 => Err(gone(record)),
@@ -724,6 +743,9 @@ async fn destroy<M: Model>(record: &M, db: &Db) -> Result<()> {
                 other => other,
             })?;
             record.destroy_dependents(&tx).await?;
+            if !M::attachments().is_empty() {
+                storage::destroy(record, &tx).await?;
+            }
             let version = record.attribute(LOCK_VERSION);
             let row = match &version {
                 Some(version) => row.where_eq(LOCK_VERSION, version),

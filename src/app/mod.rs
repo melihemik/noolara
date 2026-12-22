@@ -112,6 +112,10 @@ pub(crate) struct AppInner {
 pub struct App(Arc<AppInner>);
 
 impl App {
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<AppInner> {
+        Arc::downgrade(&self.0)
+    }
+
     pub(crate) fn upgrade(weak: &std::sync::Weak<AppInner>) -> Option<App> {
         weak.upgrade().map(App)
     }

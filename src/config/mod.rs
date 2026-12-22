@@ -98,6 +98,7 @@ fn env_defaults(env: Environment) -> toml::Value {
             allowed_hosts = [".localhost", ".test", "0.0.0.0/0", "::/0"]
             [views]
             reload = true
+            strict_loading = true
             [mailer]
             previews = true
             [log]
@@ -111,6 +112,8 @@ fn env_defaults(env: Environment) -> toml::Value {
             [security]
             csrf_protection = false
             expose_detailed_errors = true
+            [views]
+            strict_loading = true
             [mailer]
             delivery_method = "test"
             [jobs]

@@ -2,6 +2,7 @@
 
 use super::super::engine::RenderState;
 use super::super::tags::{Attributes, block, error, html_of, is_nothing, safe, text_of};
+use super::super::value::Unloaded;
 use minijinja::value::{Kwargs, Value, ValueKind};
 use minijinja::{Environment, Error, State};
 
@@ -32,6 +33,7 @@ pub(super) fn includes(value: &Value, choice: &Value) -> bool {
 
 /// The items of a list. Nothing isn't an error here: there is just nothing to choose from.
 pub(super) fn collection(records: &Value) -> Result<Vec<Value>, Error> {
+    Unloaded::check(records)?;
     if is_nothing(records) { Ok(Vec::new()) } else { Ok(records.try_iter()?.collect()) }
 }
 

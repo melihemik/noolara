@@ -192,7 +192,8 @@ impl JobRegistry {
     /// them as well.
     pub fn new() -> Self {
         let mut registry = JobRegistry(HashMap::new());
-        registry.register::<crate::mailer::DeliverMailJob>().expect("it's the only one of that name");
+        let own = registry.register::<crate::mailer::DeliverMailJob>().and_then(|()| crate::storage::register_jobs(&mut registry));
+        own.expect("their names are different");
         registry
     }
 

@@ -6,6 +6,7 @@ These files are served to browsers unchanged, so that apps have Hotwire without 
 | --- | --- | --- | --- | --- |
 | `turbo.js` | [Turbo for Rails](https://github.com/hotwired/turbo-rails), which contains [Turbo](https://github.com/hotwired/turbo) and [Action Cable](https://github.com/rails/rails/tree/main/actioncable) | 8.0.23 | npm `@hotwired/turbo-rails`, `app/assets/javascripts/turbo.js` | © 37signals LLC |
 | `actioncable.js` | [Action Cable](https://github.com/rails/rails/tree/main/actioncable) | 8.0.200 | npm `@rails/actioncable`, `app/assets/javascripts/actioncable.esm.js` | © 37signals LLC |
+| `activestorage.js` | [Active Storage](https://github.com/rails/rails/tree/main/activestorage), which contains [SparkMD5](https://github.com/satazor/js-spark-md5) (© André Cruz, WTFPL or MIT) | 8.1.401 | npm `@rails/activestorage`, `app/assets/javascripts/activestorage.esm.js` | © 37signals LLC |
 | `stimulus.js` | [Stimulus](https://github.com/hotwired/stimulus) | 3.2.2 | npm `@hotwired/stimulus`, `dist/stimulus.js` | © Basecamp, LLC |
 
 `stimulus-loading.js` is part of noolara.

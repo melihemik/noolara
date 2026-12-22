@@ -1,7 +1,7 @@
 //! The implementation of `ModelSchema`.
 
-use crate::associations;
-use crate::model::{Field, Model};
+use crate::model::{Field, Kind, Model};
+use crate::{associations, attachments};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::Result;
@@ -12,16 +12,17 @@ const TIMESTAMPS: [&str; 4] = ["created_at", "created_on", "updated_at", "update
 
 pub fn expand(model: &Model) -> Result<TokenStream> {
     let associations = associations::expand(model);
+    let attachments = attachments::expand(model);
     let identity = identity(model);
     let attributes = attributes(model);
-    let assignment = assignment(model, associations.assign);
+    let assignment = assignment(model, [associations.assign, attachments.assign].into_iter().collect());
     let normalization = normalization(model, associations.normalize);
     let validations = validations(model)?;
     let automatic = automatic(model);
     let passwords = passwords(model);
     let secure_password = secure_password(model);
-    let methods = methods(model, associations.methods);
-    let associations = associations.schema;
+    let methods = methods(model, [associations.methods, attachments.methods].into_iter().collect());
+    let (associations, attachments) = (associations.schema, attachments.schema);
     let ident = &model.ident;
     Ok(quote! {
         #[automatically_derived]
@@ -34,6 +35,7 @@ pub fn expand(model: &Model) -> Result<TokenStream> {
             #automatic
             #passwords
             #associations
+            #attachments
         }
 
         #[automatically_derived]
@@ -109,6 +111,8 @@ fn attributes(model: &Model) -> TokenStream {
             quote!(#ident: row.take(#column)?)
         } else if f.is_virtual() {
             quote!(#ident: row.take_or_default(#column)?)
+        } else if matches!(f.kind, Kind::Attachment(_)) {
+            quote!(#ident: ::noolara::storage::AttachedField::unloaded())
         } else {
             quote!(#ident: ::core::default::Default::default())
         }
@@ -158,7 +162,7 @@ fn attributes(model: &Model) -> TokenStream {
     }
 }
 
-fn assignment(model: &Model, associations: TokenStream) -> TokenStream {
+fn assignment(model: &Model, others: TokenStream) -> TokenStream {
     let is_protected = |f: &Field| {
         PROTECTED.contains(&f.column.as_str())
             || model.inheritance.as_ref().is_some_and(|(column, _)| *column == f.column)
@@ -186,7 +190,7 @@ fn assignment(model: &Model, associations: TokenStream) -> TokenStream {
             match name {
                 #(#arms)*
                 #password
-                #associations
+                #others
                 _ => return ::core::result::Result::Ok(false),
             }
             ::core::result::Result::Ok(true)
@@ -331,8 +335,8 @@ fn secure_password(model: &Model) -> Option<TokenStream> {
     })
 }
 
-/// The model's own methods: associations and `regenerate_<token>`.
-fn methods(model: &Model, associations: TokenStream) -> TokenStream {
+/// The model's own methods: associations, attachments and `regenerate_<token>`.
+fn methods(model: &Model, others: TokenStream) -> TokenStream {
     let regenerate = tokens(model).map(|(f, length)| {
         let (vis, column, method) = (&f.vis, &f.column, format_ident!("regenerate_{}", f.name));
         let doc = format!("Replace `{}` by a new random value, and save that.", f.name);
@@ -344,7 +348,7 @@ fn methods(model: &Model, associations: TokenStream) -> TokenStream {
             }
         }
     });
-    let methods: TokenStream = regenerate.chain([associations]).collect();
+    let methods: TokenStream = regenerate.chain([others]).collect();
     if methods.is_empty() {
         return methods;
     }

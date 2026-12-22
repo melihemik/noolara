@@ -107,8 +107,11 @@ macro_rules! single_association {
         impl<T: Serialize> Serialize for $name<T> {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 let record = self.state.as_ref().and_then(Option::as_ref).serialize(serializer);
+                if self.state.is_none() {
+                    crate::view::report_unloaded::<S>();
+                }
                 if self.pending == Pending::Destroy {
-                    crate::view::report_unsaved::<S>(|| Unsaved { ids: None, destroyed: Some(Vec::new()) });
+                    crate::view::report_unsaved::<S>(|| Unsaved { destroyed: Some(Vec::new()), ..Default::default() });
                 }
                 record
             }
@@ -279,6 +282,9 @@ impl<T: PartialEq> PartialEq for HasMany<T> {
 impl<T: Serialize> Serialize for HasMany<T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let records = self.records.serialize(serializer);
+        if self.records.is_none() {
+            crate::view::report_unloaded::<S>();
+        }
         if let Some(changes) = &self.changes {
             let id = |key: &Value| match key {
                 Value::Int(id) => (*id).into(),
@@ -287,6 +293,7 @@ impl<T: Serialize> Serialize for HasMany<T> {
             crate::view::report_unsaved::<S>(|| Unsaved {
                 ids: changes.ids.as_ref().map(|ids| ids.iter().map(id).collect()),
                 destroyed: Some(changes.destroy.iter().map(Value::to_string).collect()),
+                ..Default::default()
             });
         }
         records

@@ -244,7 +244,10 @@ pub(crate) async fn preload_all<M: ModelSchema>(db: &Db, records: &mut [M], path
         tree[position].1.extend(rest.map(String::from));
     }
     for (name, nested) in &tree {
-        M::preload_association(db, records, name, nested).await?;
+        match M::attachments().iter().position(|field| field.name == *name) {
+            Some(field) => crate::storage::preload(db, records, field).await?,
+            None => M::preload_association(db, records, name, nested).await?,
+        }
     }
     Ok(())
 }
@@ -261,7 +264,7 @@ pub fn join_table_name<A: ModelSchema, B: ModelSchema>() -> String {
 }
 
 pub fn unknown_association<M: ModelSchema>(name: &str) -> Error {
-    let known: Vec<&str> = M::associations().iter().map(|a| a.name).collect();
+    let known: Vec<&str> = M::associations().iter().map(|a| a.name).chain(M::attachments().iter().map(|a| a.name)).collect();
     Error::msg(if known.is_empty() {
         format!("{} has no associations to load (`{name}`)", M::model_name())
     } else {

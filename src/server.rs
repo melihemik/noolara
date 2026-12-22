@@ -4,7 +4,7 @@
 use crate::app::App;
 use crate::cable;
 use crate::error::{Error, Result};
-use crate::http::{Request, Response};
+use crate::http::{Body, Request, Response};
 use actix_web::body::{BodyStream, SizedStream};
 use actix_web::dev::ServerHandle;
 use actix_web::http::StatusCode;
@@ -94,6 +94,10 @@ async fn dispatch(http: HttpRequest, payload: web::Payload, app: web::Data<App>)
         return cable::accept(&app, &http, payload, request);
     }
     let method = request.method.clone();
+    if app.storage().receives(&request) {
+        let response = pass_on(&app, request, payload).await;
+        return Ok(to_http(&app, response, &method));
+    }
     let response = match read_body(&request, payload, app.config().security.max_payload_bytes).await {
         Ok(body) => {
             request.body = body;
@@ -122,6 +126,26 @@ async fn read_body(request: &Request, mut payload: web::Payload, limit: usize) -
     Ok(body.freeze())
 }
 
+/// Files for a service can be large, so it gets them while they arrive.
+async fn pass_on(app: &App, mut request: Request, mut payload: web::Payload) -> Response {
+    let (sender, mut receiver) = tokio::sync::mpsc::channel::<Result<Bytes>>(4);
+    request.arriving = Some(Body::stream(stream::poll_fn(move |context| receiver.poll_recv(context))));
+    let forward = async move {
+        while let Some(chunk) = payload.next().await {
+            let chunk = chunk.map_err(|e| Error::BadRequest(format!("the body could not be read: {e}")));
+            let is_last = chunk.is_err();
+            if sender.send(chunk).await.is_err() || is_last {
+                break;
+            }
+        }
+    };
+    let mut handled = std::pin::pin!(app.handle(request));
+    tokio::select! {
+        response = &mut handled => response,
+        _ = forward => handled.await,
+    }
+}
+
 /// The request, as it was before the proxies in front of the app passed it on.
 fn to_request(http: &HttpRequest, app: &App) -> Request {
     let text = |value: &HeaderValue| String::from_utf8_lossy(value.as_bytes()).into_owned();
@@ -136,6 +160,7 @@ fn to_request(http: &HttpRequest, app: &App) -> Request {
         remote_ip: None,
         scheme: "http".into(),
         host: host.unwrap_or_else(|| "localhost".into()),
+        arriving: None,
     };
     let Some(peer) = peer else { return request };
     let proxies = app.trusted_proxies();

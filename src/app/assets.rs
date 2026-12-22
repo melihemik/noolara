@@ -8,12 +8,13 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-/// What comes with the framework: Turbo, Stimulus and Action Cable. A file of the app with the same
-/// name is used instead.
-const BUILT_IN: [(&str, &str); 4] = [
+/// What comes with the framework: Turbo, Stimulus, Action Cable and Active Storage. A file of the
+/// app with the same name is used instead.
+const BUILT_IN: [(&str, &str); 5] = [
     ("turbo.js", include_str!("../assets/turbo.js")),
     ("stimulus.js", include_str!("../assets/stimulus.js")),
     ("actioncable.js", include_str!("../assets/actioncable.js")),
+    ("activestorage.js", include_str!("../assets/activestorage.js")),
     ("stimulus-loading.js", include_str!("../assets/stimulus-loading.js")),
 ];
 

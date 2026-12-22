@@ -4,7 +4,7 @@ use crate::cable::Adapter as CableAdapter;
 use crate::http::SameSite;
 use crate::jobs::Adapter;
 use crate::mailer::DeliveryMethod;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -349,18 +349,79 @@ impl Default for CacheConfig {
     }
 }
 
-/// `[storage]`
+/// `[storage]`, see [services](crate::storage#services).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StorageConfig {
-    /// Directory for the disk service.
+    /// The service that new files go to: `local` or one of `services`.
+    pub service: String,
+    /// The directory of the service `local`.
     pub root: String,
+    /// How browsers get files that are in a service with URLs of its own, such as S3.
+    pub serve: Serve,
+    /// For how many seconds such URLs are valid, and those for sending a file.
+    pub urls_expire_in: u32,
+    /// How large files may be that browsers send before the form (`direct_upload=true`). For those
+    /// in a form it's `security.max_payload_bytes`.
+    pub max_direct_upload_bytes: u64,
+    /// What the URLs of files begin with if there is a CDN: `https://cdn.example.com`.
+    pub host: String,
+    /// `[storage.services.<name>]`
+    pub services: BTreeMap<String, ServiceConfig>,
 }
 
 impl Default for StorageConfig {
     fn default() -> Self {
-        StorageConfig { root: "storage".into() }
+        StorageConfig {
+            service: "local".into(),
+            root: "storage".into(),
+            serve: Serve::Redirect,
+            urls_expire_in: 300,
+            max_direct_upload_bytes: 1 << 30,
+            host: String::new(),
+            services: BTreeMap::new(),
+        }
     }
+}
+
+/// `storage.serve`
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Serve {
+    /// The app sends browsers to the service.
+    Redirect,
+    /// The app gets files from the service and passes them on. They may be kept by a CDN then.
+    Proxy,
+}
+
+/// `[storage.services.<name>]`: a `type`, and the settings that belong to it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub enum ServiceConfig {
+    /// A directory.
+    Disk { root: String },
+    /// The memory of the process, for tests.
+    Memory,
+    /// Uses the service `primary` and keeps copies of all files in others.
+    Mirror {
+        primary: String,
+        #[serde(deserialize_with = "lenient_list")]
+        mirrors: Vec<String>,
+    },
+}
+
+/// A list, or text as in environment variables: `a, b`.
+fn lenient_list<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum List {
+        Items(Vec<String>),
+        Text(String),
+    }
+    Ok(match List::deserialize(deserializer)? {
+        List::Items(items) => items,
+        List::Text(text) => text.split(',').map(|item| item.trim().to_string()).filter(|item| !item.is_empty()).collect(),
+    })
 }
 
 /// `[views]`
@@ -374,11 +435,20 @@ pub struct ViewsConfig {
     pub default_layout: String,
     /// Put form fields that have errors into `<div class="field_with_errors">`.
     pub field_with_errors: bool,
+    /// Whether `{% if post.comments %}` is an error if the comments aren't loaded. Otherwise it's
+    /// as if there were none, and the log has a warning. On in development and in tests.
+    pub strict_loading: bool,
 }
 
 impl Default for ViewsConfig {
     fn default() -> Self {
-        ViewsConfig { reload: false, path: "app/views".into(), default_layout: "application".into(), field_with_errors: true }
+        ViewsConfig {
+            reload: false,
+            path: "app/views".into(),
+            default_layout: "application".into(),
+            field_with_errors: true,
+            strict_loading: false,
+        }
     }
 }
 

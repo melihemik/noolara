@@ -1,6 +1,7 @@
 //! What the struct says about the model.
 
 use crate::associations::Association;
+use crate::attachments::Attachment;
 use crate::attributes as attr;
 use crate::validations::Validations;
 use proc_macro2::Span;
@@ -40,6 +41,7 @@ pub enum Kind {
     Virtual,
     Skip,
     Association(Box<Association>),
+    Attachment(Attachment),
 }
 
 impl Field {
@@ -104,10 +106,12 @@ impl Field {
                 parsed.secure_token = Some(length);
             }
         }
-        if !matches!(parsed.kind, Kind::Skip)
-            && let Some(association) = Association::parse(field)?
-        {
-            parsed.kind = Kind::Association(Box::new(association));
+        if !matches!(parsed.kind, Kind::Skip) {
+            if let Some(association) = Association::parse(field)? {
+                parsed.kind = Kind::Association(Box::new(association));
+            } else if let Some(attachment) = Attachment::parse(field)? {
+                parsed.kind = Kind::Attachment(attachment);
+            }
         }
         Ok((parsed, primary_key))
     }

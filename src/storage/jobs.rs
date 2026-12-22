@@ -1,0 +1,96 @@
+//! What is done with files in the background.
+
+use super::blob::Blob;
+use super::service::FileInfo;
+use crate::app::App;
+use crate::error::{Error, Result};
+use crate::jobs::{Job, JobRegistry};
+use crate::record::Record;
+use chrono::Duration;
+use serde::{Deserialize, Serialize};
+
+pub(crate) fn register(registry: &mut JobRegistry) -> Result<()> {
+    registry.register::<PurgeJob>()?;
+    registry.register::<MirrorJob>()?;
+    registry.register::<PurgeUnattachedJob>()
+}
+
+/// Deletes a file, unless it is attached to a record. Enqueued for files that are removed from one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PurgeJob {
+    pub blob_id: i64,
+}
+
+impl Job for PurgeJob {
+    fn job_name() -> String {
+        "ActiveStorage::PurgeJob".into()
+    }
+
+    async fn perform(self, app: App) -> Result<()> {
+        let db = database(&app)?;
+        match Blob::find(db, self.blob_id).await {
+            Ok(blob) => app.storage().purge(db, &blob).await,
+            Err(Error::RecordNotFound(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Copies a new file to the mirrors of its service.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirrorJob {
+    pub service_name: String,
+    pub file: FileInfo,
+}
+
+impl Job for MirrorJob {
+    fn job_name() -> String {
+        "ActiveStorage::MirrorJob".into()
+    }
+
+    async fn perform(self, app: App) -> Result<()> {
+        match app.storage().service(&self.service_name)?.mirror(&self.file).await {
+            // It has been deleted in the meantime.
+            Err(Error::RecordNotFound(_)) => Ok(()),
+            outcome => outcome,
+        }
+    }
+}
+
+/// Deletes files that don't belong to any record, because a form was never sent, for example.
+///
+/// ```no_run
+/// # use noolara::prelude::*;
+/// use noolara::storage::PurgeUnattachedJob;
+///
+/// # fn f(app: Application) -> Application {
+/// app.recurring("every day at 4am", PurgeUnattachedJob::default())
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PurgeUnattachedJob {
+    /// The age from which on nobody is going to need them anymore: 48 by default.
+    pub after_hours: u32,
+}
+
+impl Default for PurgeUnattachedJob {
+    fn default() -> Self {
+        PurgeUnattachedJob { after_hours: 48 }
+    }
+}
+
+impl Job for PurgeUnattachedJob {
+    fn job_name() -> String {
+        "ActiveStorage::PurgeUnattachedJob".into()
+    }
+
+    async fn perform(self, app: App) -> Result<()> {
+        let purged = app.storage().purge_unattached(database(&app)?, Duration::hours(self.after_hours.into())).await?;
+        log::info!("{purged} files that nobody needs are deleted");
+        Ok(())
+    }
+}
+
+fn database(app: &App) -> Result<&crate::record::Db> {
+    app.db().ok_or_else(|| Error::Config("files need a database: set database.url".into()))
+}

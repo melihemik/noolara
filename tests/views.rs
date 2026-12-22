@@ -500,9 +500,51 @@ async fn nested_fields() {
             "{% call(s) f.fields_for('settings', {'color': 'red'}) %}{{ s.text_field('color') }}{% endcall %}",
             "<input type=\"text\" name=\"post[settings][color]\" id=\"post_settings_color\" value=\"red\">",
         ),
-        ("{% call(t) f.fields_for('tags') %}{{ t.text_field('name') }}{% endcall %}", ""),
     ];
     check_fields(context! { post }, &cases).await;
+    let no_tags = [("{% call(t) f.fields_for('tags') %}{{ t.text_field('name') }}{% endcall %}", "")];
+    check_fields(context! { post => Post::default() }, &no_tags).await;
+}
+
+/// A template can't load anything, so it has to be told what is missing.
+#[tokio::test]
+async fn associations_that_are_not_loaded() {
+    let message = |field: &str| format!("`{field}` of a post isn't loaded: add `.includes(\"{field}\")` to the query");
+    let page = || context! { post => post() };
+    let author = Author { id: 1.into(), name: "Ada".into() };
+    let site = async |template: &str, change: fn(Application) -> Application| {
+        let page = context! { post => post(), author => author };
+        Site::new(&[("page.html", template)], page, change).await.get("/posts/7").await
+    };
+    for (template, field) in [
+        ("{{ post.author.name }}", "author"),
+        ("{{ post.author }}", "author"),
+        ("{% if post.author == author %}{% endif %}", "author"),
+        ("{% if post.comments %}yes{% else %}no{% endif %}", "comments"),
+        ("{{ 'no' if not post.comments }}", "comments"),
+        ("{% for comment in post.comments %}{% endfor %}", "comments"),
+        ("{{ post.comments | length }}", "comments"),
+        ("{{ post.comments | map(attribute='body') | join }}", "comments"),
+        ("{{ render(post.comments) }}", "comments"),
+        ("{{ render('comment', collection=post.comments) }}", "comments"),
+        ("{{ link_to('Ada', post.author) }}", "author"),
+        ("{{ options_from_collection_for_select(post.tags, 'id', 'name') }}", "tags"),
+        ("{% call(f) form_with(model=post) %}{% call(t) f.fields_for('tags') %}{% endcall %}{% endcall %}", "tags"),
+        ("{% call(f) form_with(model=post) %}{{ f.collection_check_boxes('tag_ids', [], 'id', 'name') }}{% endcall %}", "tags"),
+    ] {
+        let shown = site(template, |app| app).await.assert_status(500).body;
+        assert!(noolara::support::strip_tags(&shown).contains(&message(field)), "{template}\n{shown}");
+    }
+    // In production a question has an answer, though maybe not the right one.
+    let lenient = |app: Application| app.configure(|config| config.views.strict_loading = false);
+    assert_eq!(site("{% if post.comments %}yes{% else %}no{% endif %}", lenient).await.assert_ok().body, "no");
+    site("{{ post.comments | length }}", lenient).await.assert_status(500);
+
+    // A new record has nothing that could be loaded, and JSON only has what is there.
+    let new = context! { post => Post::default() };
+    assert_eq!(render("{% if post.comments %}yes{% endif %}{% for tag in post.tags %}{{ tag.name }}{% endfor %}", new).await, "");
+    let json: serde_json::Value = serde_json::from_str(&render("{{ post | tojson }}", page()).await).unwrap();
+    assert!(json["title"] == "Tea & <Cake>" && json.get("comments").is_none() && json.get("author").is_none(), "{json}");
 }
 
 const TABLES: &str = "
@@ -938,6 +980,7 @@ async fn scripts() {
         "@hotwired/turbo",
         "@hotwired/turbo-rails",
         "@rails/actioncable",
+        "@rails/activestorage",
         "application",
         "chart.js",
         "controllers",
@@ -951,7 +994,7 @@ async fn scripts() {
     // no script of the app imports aren't loaded early.
     for (name, url) in modules {
         let is_preloaded = page.body.contains(&format!("<link rel=\"modulepreload\" href=\"{url}\" nonce=\"{nonce}\">"));
-        assert_eq!(is_preloaded, !["chart.js", "@rails/actioncable"].contains(&name), "{name}");
+        assert_eq!(is_preloaded, !["chart.js", "@rails/actioncable", "@rails/activestorage"].contains(&name), "{name}");
         if name != "chart.js" {
             let script = site.get(url).await.assert_ok();
             assert!(script.header("content-type").unwrap().starts_with("text/javascript"), "{name}");

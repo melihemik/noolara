@@ -2,7 +2,7 @@
 
 use super::globals::Globals;
 use super::tags::error;
-use super::value::merge;
+use super::value::{Unloaded, merge};
 use super::{helpers, to_value};
 use crate::app::{Assets, ImportMap};
 use crate::cache::Cache;
@@ -113,7 +113,8 @@ impl RenderState {
         let result = if *lock(&self.depth) > MAX_DEPTH {
             Err(error(format!("{file} is rendered inside of {MAX_DEPTH} other partials: does it render itself?")))
         } else {
-            template.render(merge([locals, self.base.get().cloned().unwrap_or_default()]))
+            let variables = merge([locals, self.base.get().cloned().unwrap_or_default()]);
+            Unloaded::watch(file, self.services.strict_loading, || template.render(variables))
         };
         *lock(&self.depth) -= 1;
         result
@@ -123,6 +124,7 @@ impl RenderState {
 /// Write the value of `{{ ... }}`: nothing for `none`, `true` and `false` in small letters, and in
 /// HTML only what is needed escaped, so that addresses stay legible.
 fn write_value(out: &mut Output, state: &State, value: &Value) -> std::result::Result<(), minijinja::Error> {
+    Unloaded::check(value)?;
     let is_html = matches!(state.auto_escape(), AutoEscape::Html) && !value.is_safe();
     let written = match value.kind() {
         _ if matches!(state.auto_escape(), AutoEscape::Json) => return escape_formatter(out, state, value),
@@ -163,6 +165,8 @@ pub(crate) struct Services {
     pub cable_path: String,
     /// Whether fields with errors are put into `<div class="field_with_errors">`.
     pub mark_errors: bool,
+    /// Whether templates fail that ask for something that isn't loaded.
+    pub strict_loading: bool,
     pub extensions: Vec<Extension>,
 }
 
@@ -435,7 +439,8 @@ impl ViewEngine {
         let this = Value::from_dyn_object(page.clone());
         let variables = merge([crate::context! { __noolara => this }, to_value(data), self.globals(&page)]);
         let _ = page.base.set(variables.clone());
-        Ok(page.templates.environment.render_named_str("inline.html", source, variables)?)
+        let render = || page.templates.environment.render_named_str("inline.html", source, variables);
+        Ok(Unloaded::watch("inline.html", self.services.strict_loading, render)?)
     }
 }
 

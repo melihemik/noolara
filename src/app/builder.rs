@@ -38,6 +38,7 @@ pub struct Application {
     problems: Vec<Error>,
     cable: crate::cable::Registry,
     mail: crate::mailer::Hooks,
+    storage: crate::storage::Registered,
     db: Option<Db>,
 }
 
@@ -63,6 +64,7 @@ impl Application {
             problems: Vec::new(),
             cable: crate::cable::Registry::new(),
             mail: Default::default(),
+            storage: Default::default(),
             db: None,
         }
     }
@@ -246,6 +248,21 @@ impl Application {
         self
     }
 
+    /// Add a place for files, which `storage.service` or a field can name, see
+    /// [`Service`](crate::storage::Service). Takes the place of the one with this name in the
+    /// configuration, for example in tests:
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # fn f(app: Application) -> Application {
+    /// app.storage_service("amazon", noolara::storage::Memory::default())
+    /// # }
+    /// ```
+    pub fn storage_service(mut self, name: &str, service: impl crate::storage::Service) -> Self {
+        self.storage.insert(name.into(), crate::storage::shared(service));
+        self
+    }
+
     /// Use an existing database handle instead of connecting to `database.url`.
     pub fn database(mut self, db: Db) -> Self {
         self.db = Some(db);
@@ -312,10 +329,12 @@ impl Application {
             stream_signer: MessageVerifier::new(keys.generate_key("turbo-stream")),
             cable_path: config.cable.path.clone(),
             mark_errors: config.views.field_with_errors,
+            strict_loading: config.views.strict_loading,
             extensions: self.helpers,
         };
 
         let mailer = crate::mailer::Mailer::new(&config, self.mail)?;
+        let storage = crate::storage::Storage::new(&config, self.storage)?;
         let views = ViewEngine::new(&config, services);
 
         // The parts that need the whole app get to know it before it's complete.
@@ -338,11 +357,14 @@ impl Application {
             jobs: crate::jobs::JobSystem::new(&config, self.jobs, self.recurring, app.clone()),
             mailer: mailer.of_app(app.clone()),
             cable: crate::cable::Cable::new(&config, self.cable, app.clone()),
-            storage: crate::storage::Storage::new(config.path(&config.storage.root)),
+            storage: storage.of_app(app.clone()),
             ending: watch::channel(false).0,
             db,
             config: *config,
         }));
+        if let Some(db) = app.db() {
+            db.set_app(app.downgrade());
+        }
         for initializer in self.initializers {
             initializer(&app);
         }

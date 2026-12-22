@@ -1,8 +1,12 @@
 //! The server with real connections: what the network adds to a request and a response.
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::StreamExt;
+use md5::{Digest, Md5};
 use noolara::controller::Event;
 use noolara::prelude::*;
+use noolara::storage::FileInfo;
 use serde_json::json;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -11,8 +15,9 @@ use tokio::net::TcpStream;
 /// A server on a free port, and the directory of its app.
 struct Server {
     port: u16,
+    app: App,
     task: tokio::task::JoinHandle<noolara::Result<()>>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Drop for Server {
@@ -51,10 +56,10 @@ impl Server {
         config.server.workers = 1;
         configure(&mut config);
         let app = Application::with_config(config).channel::<EchoChannel>().routes(routes).build().await.unwrap();
-        let port = free_port();
-        let task = tokio::spawn(async move { noolara::server::serve_on(app, "127.0.0.1", port).await });
+        let (port, served) = (free_port(), app.clone());
+        let task = tokio::spawn(async move { noolara::server::serve_on(served, "127.0.0.1", port).await });
         wait_for(port).await;
-        Server { port, task, _dir: dir }
+        Server { port, app, task, dir }
     }
 
     /// Send these bytes and read everything until the server closes the connection.
@@ -403,6 +408,71 @@ async fn streams_arrive_piece_by_piece() {
 
     let broken = String::from_utf8(server.exchange(b"GET /broken HTTP/1.1\r\nhost: localhost\r\n\r\n").await).unwrap();
     assert!(broken.contains("start") && !broken.ends_with("0\r\n\r\n"), "clients can see that something is missing: {broken}");
+}
+
+/// Files that browsers send to a service go there while they arrive.
+#[tokio::test]
+async fn large_files() {
+    let database = |config: &mut Config| {
+        config.database.url = "sqlite::memory:".into();
+        config.security.max_payload_bytes = 1000;
+    };
+    let server = Server::start(&[], database, |_| {}).await;
+    let (app, storage) = (&server.app, server.app.storage());
+    app.migrate().await.unwrap();
+    let content: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    let checksum = BASE64.encode(Md5::digest(&content));
+    let file = FileInfo { filename: "video.mp4".into(), byte_size: 3_000_000, checksum, ..Default::default() };
+    let announce = async || storage.create_direct_upload(app.db().unwrap(), &file, None).await.unwrap();
+    // What is there of files, whole ones and parts.
+    let sizes = || {
+        let files = walk(server.dir.path().join("tmp/storage"));
+        files.iter().map(|path| path.metadata().map_or(0, |file| file.len())).collect::<Vec<_>>()
+    };
+
+    let upload = announce().await;
+    let path = &upload.destination.url;
+    assert_eq!(server.send(&format!("PUT {path}"), &["content-length: 5"], b"hello").await.status, 422);
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
+    let head = format!("PUT {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\ncontent-length: 3000000\r\n\r\n");
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&content[..2_000_000]).await.unwrap();
+    until(|| sizes().iter().any(|size| *size > 1_000_000)).await;
+    stream.write_all(&content[2_000_000..]).await.unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    assert_eq!(parse(&answer).status, 204);
+    assert_eq!(sizes(), [3_000_000]);
+    let blob = storage.find_signed(app.db().unwrap(), &upload.signed_id).await.unwrap().unwrap();
+    let sent = server.get(&storage.url(&blob).unwrap()).await;
+    assert!(sent.status == 200 && sent.header("content-length") == Some("3000000") && sent.body == content);
+    let part = server.send(&format!("GET {}", storage.url(&blob).unwrap()), &["range: bytes=1000000-1999999"], b"").await;
+    assert!(part.status == 206 && part.body == content[1_000_000..2_000_000]);
+
+    // The browser goes away.
+    let path = announce().await.destination.url;
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
+    let head = format!("PUT {path} HTTP/1.1\r\nhost: localhost\r\ncontent-length: 3000000\r\n\r\n");
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&content[..2_000_000]).await.unwrap();
+    until(|| sizes().len() == 2).await;
+    drop(stream);
+    until(|| sizes().len() == 1).await;
+}
+
+fn walk(dir: std::path::PathBuf) -> Vec<std::path::PathBuf> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path());
+    entries.flat_map(|path| if path.is_dir() { walk(path) } else { vec![path] }).collect()
+}
+
+async fn until(is_so: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if is_so() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("it didn't happen");
 }
 
 #[tokio::test]

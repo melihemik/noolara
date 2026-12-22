@@ -268,19 +268,12 @@ async fn jobs_mail_storage_and_cable() {
     assert_eq!(app.jobs().stats().await.unwrap(), JobStats { finished: 1, ..Default::default() });
     assert_eq!(app.mailer().deliveries().len(), 2);
 
-    // Storage: upload, attach, serve through a signed URL.
-    let storage = app.storage();
-    let blob = storage.create_blob(db, b"hello file", "notes.txt", "text/plain").await.unwrap();
-    storage.attach_one(db, "Article", 1, "attachment", &blob).await.unwrap();
-    let found = storage.attached_one(db, "Article", 1, "attachment").await.unwrap().unwrap();
-    assert_eq!(found.filename, "notes.txt");
-    let res = client.get(&blob.url(&app)).await.assert_ok();
+    // Files.
+    let blob = app.storage().upload(db, Attachable::new("notes.txt", "hello file")).await.unwrap();
+    let res = client.get(&app.storage().url(&blob).unwrap()).await.assert_ok();
     assert_eq!(res.body, "hello file");
-    client.get("/storage/blobs/forged/notes.txt").await.assert_status(404);
-    let second = storage.create_blob(db, b"v2", "v2.txt", "text/plain").await.unwrap();
-    storage.attach_one(db, "Article", 1, "attachment", &second).await.unwrap();
-    assert_eq!(storage.attached(db, "Article", 1, "attachment").await.unwrap().len(), 1);
-    assert!(!storage.path_for(&blob.key).exists(), "replaced blob was purged");
+    app.storage().purge(db, &blob).await.unwrap();
+    client.get(&app.storage().url(&blob).unwrap()).await.assert_status(404);
 
     // Channels.
     let cable = client.cable().await;

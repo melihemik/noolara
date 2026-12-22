@@ -1,6 +1,7 @@
 //! Derive macros for the noolara web framework.
 
 mod associations;
+mod attachments;
 mod attributes;
 mod expand;
 mod model;
@@ -74,6 +75,7 @@ use syn::{DeriveInput, parse_macro_input};
 /// * `inclusion(in = ["a", "b"])`, `exclusion(in = ["admin"])`
 /// * `confirmation`: compares with the field `<name>_confirmation`
 /// * `uniqueness(scope = "user_id", case_sensitive = false)`
+/// * for new files: `content_type(in = ["image/*", "application/pdf"])`, `size(max = "5 MB")`
 ///
 /// Each takes a `message = "..."`. Next to the validations, these options say when they run:
 /// `on = "create"`, `on = "update"` or a context of your own, `if = "method"` and
@@ -98,7 +100,31 @@ use syn::{DeriveInput, parse_macro_input};
 ///   request parameters.
 /// * `#[has_and_belongs_to_many]`, on a `HasMany` field: a join table without a model, with the
 ///   options `join_table`, `foreign_key`, `association_foreign_key` and `scope`.
-#[proc_macro_derive(Model, attributes(model, validates, normalizes, secure_token, belongs_to, has_one, has_many, has_and_belongs_to_many))]
+///
+/// # Files
+///
+/// A field of type `HasOneAttached` or `HasManyAttached` holds files. It has no column: they are
+/// in tables of the framework. A method of the same name loads them: `user.avatar(db).await?`.
+/// Options go into `#[has_one_attached(...)]` and `#[has_many_attached(...)]`:
+///
+/// * `service = "amazon"`: where they are kept, if not in the service for all files.
+/// * `dependent = "purge_later"`, `"purge"` or `"none"`: what becomes of files that no longer
+///   belong to the record. They are deleted by a job, at once, or not at all.
+#[proc_macro_derive(
+    Model,
+    attributes(
+        model,
+        validates,
+        normalizes,
+        secure_token,
+        belongs_to,
+        has_one,
+        has_many,
+        has_and_belongs_to_many,
+        has_one_attached,
+        has_many_attached
+    )
+)]
 pub fn derive_model(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     model::Model::parse(&input).and_then(|model| expand::expand(&model)).unwrap_or_else(|e| e.to_compile_error()).into()

@@ -35,6 +35,8 @@ enum Kind {
     Inclusion(Vec<String>),
     Exclusion(Vec<String>),
     Uniqueness { scope: Vec<String>, case_sensitive: bool },
+    ContentType(Vec<String>),
+    Size { min: Option<u64>, max: Option<u64> },
 }
 
 const COMPARISONS: [&str; 6] = ["greater_than", "greater_than_or_equal_to", "less_than", "less_than_or_equal_to", "equal_to", "other_than"];
@@ -147,6 +149,36 @@ impl Rule {
                 })?;
                 Kind::Uniqueness { scope, case_sensitive }
             }
+            "content_type" => {
+                let mut types = None;
+                options("in or ", &mut |name, meta| {
+                    if name != "in" && name != "with" {
+                        return Ok(false);
+                    }
+                    let list = attr::list(meta)?;
+                    if let Some(other) = list.iter().find(|kind| kind.split('/').filter(|part| !part.is_empty()).count() != 2) {
+                        return Err(meta.error(format!("{other:?} is no content type, those look like \"image/png\" or \"image/*\"")));
+                    }
+                    types = Some(list);
+                    Ok(true)
+                })?;
+                Kind::ContentType(types.ok_or_else(|| meta.error("`content_type` needs a list: `content_type(in = [\"image/*\"])`"))?)
+            }
+            "size" => {
+                let (mut min, mut max) = (None, None);
+                options("min, max or ", &mut |name, meta| {
+                    match name {
+                        "min" | "minimum" => min = Some(attr::bytes(meta)?),
+                        "max" | "maximum" => max = Some(attr::bytes(meta)?),
+                        _ => return Ok(false),
+                    }
+                    Ok(true)
+                })?;
+                if min.is_none() && max.is_none() {
+                    return Err(meta.error("`size` needs a limit: `size(max = \"5 MB\")`"));
+                }
+                Kind::Size { min, max }
+            }
             other => return Err(meta.error(format!("unknown validation `{other}`"))),
         };
         Ok(Rule { kind, message })
@@ -208,6 +240,11 @@ impl Rule {
             }
             Kind::Inclusion(values) => quote!(#v::inclusion(errors, #name, value, &[#(#values),*], #message);),
             Kind::Exclusion(values) => quote!(#v::exclusion(errors, #name, value, &[#(#values),*], #message);),
+            Kind::ContentType(types) => quote!(#v::content_type(errors, #name, value, &[#(#types),*], #message);),
+            Kind::Size { min, max } => {
+                let (min, max) = (attr::option(min), attr::option(max));
+                quote!(#v::size(errors, #name, value, #min, #max, #message);)
+            }
             Kind::Uniqueness { .. } => TokenStream::new(),
         })
     }
@@ -244,6 +281,11 @@ impl Validations {
             Ok(())
         })?;
         Ok(group)
+    }
+
+    /// Whether the stored files of a field matter, and not just new ones.
+    pub fn is_about_all_files(&self) -> bool {
+        self.rules.iter().any(|rule| matches!(rule.kind, Kind::Presence | Kind::Absence | Kind::Length { .. }))
     }
 
     /// The code runs only when the conditions of the group hold.

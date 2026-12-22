@@ -19,11 +19,12 @@
 
 use super::super::engine::RenderState;
 use super::super::tags::{Attributes, block, element, error, hidden_input, html_of, is_nothing, safe, text_of, void_element};
-use super::super::value::Struct;
+use super::super::value::{Struct, Unloaded};
 use super::dates::Moment;
 use super::options::{self, Choices, collection, pluck};
-use super::urls::url_of;
+use super::urls::{direct_uploads_url, url_of};
 use crate::record::Errors;
+use crate::storage::FileValue;
 use crate::support::{escape_html, humanize, singularize};
 use chrono::Timelike;
 use minijinja::value::{Enumerator, Kwargs, Object, Rest, Value, ValueKind, from_args};
@@ -82,11 +83,14 @@ pub(super) fn register(env: &mut Environment<'static>) {
     });
 
     // Fields without a form: `text_field_tag("q", params.q)`.
-    for (name, kind) in INPUTS {
+    for (name, kind) in INPUTS.into_iter().filter(|(_, kind)| *kind != "file") {
         env.add_function(format!("{name}_tag"), move |name: String, value: Option<Value>, kwargs: Kwargs| {
             input(kind, &name, &id_for(&name), &value.unwrap_or_default(), &kwargs).map(safe)
         });
     }
+    env.add_function("file_field_tag", |state: &State, name: String, kwargs: Kwargs| {
+        file_input(&*RenderState::of(state)?, &name, &id_for(&name), &kwargs).map(safe)
+    });
     env.add_function("text_area_tag", |name: String, content: Option<Value>, kwargs: Kwargs| {
         text_area(&name, &id_for(&name), &content.unwrap_or_default(), &kwargs).map(safe)
     });
@@ -410,25 +414,43 @@ impl FormBuilder {
 
     fn input(&self, page: &RenderState, kind: &str, args: &[Value]) -> Result<Value, Error> {
         let (attribute, kwargs): (String, Kwargs) = from_args(args)?;
+        let kwargs = self.with_placeholder(page, &attribute, kwargs)?;
         if kind == "file" {
-            let is_late = self.form.is_started.load(Ordering::Relaxed) && !self.form.is_multipart.load(Ordering::Relaxed);
-            if is_late {
-                return Err(error("a form with files needs form_with(..., multipart=true)"));
-            }
-            self.form.is_multipart.store(true, Ordering::Relaxed);
+            let html = self.file_field(page, &attribute, &kwargs)?;
+            return Ok(self.mark(page, &attribute, html));
         }
         // Passwords aren't shown again.
-        let value = if ["password", "file"].contains(&kind) { Value::UNDEFINED } else { self.value(&attribute)? };
-        let kwargs = self.with_placeholder(page, &attribute, kwargs)?;
-        let mut name = self.name(&attribute);
-        if kind == "file" && kwargs.get::<Option<bool>>("multiple")?.unwrap_or_default() && !name.ends_with("[]") {
-            name.push_str("[]");
-        }
-        let html = input(kind, &name, &self.id(&attribute), &value, &kwargs)?;
+        let value = if kind == "password" { Value::UNDEFINED } else { self.value(&attribute)? };
+        let html = input(kind, &self.name(&attribute), &self.id(&attribute), &value, &kwargs)?;
         if attribute == "id" {
             self.has_id.store(true, Ordering::Relaxed);
         }
         Ok(if kind == "hidden" { safe(html) } else { self.mark(page, &attribute, html) })
+    }
+
+    /// `file_field("photos", multiple=true, direct_upload=true)`. Files that were uploaded before
+    /// the form had errors don't have to be chosen again.
+    fn file_field(&self, page: &RenderState, attribute: &str, kwargs: &Kwargs) -> Result<String, Error> {
+        let is_late = self.form.is_started.load(Ordering::Relaxed) && !self.form.is_multipart.load(Ordering::Relaxed);
+        if is_late {
+            return Err(error("a form with files needs form_with(..., multipart=true)"));
+        }
+        self.form.is_multipart.store(true, Ordering::Relaxed);
+        let mut name = self.name(attribute);
+        if kwargs.get::<Option<bool>>("multiple")?.unwrap_or_default() && !name.ends_with("[]") {
+            name.push_str("[]");
+        }
+        let mut html = String::new();
+        for file in self.uploaded_files(attribute).iter().filter_map(FileValue::of) {
+            let signed_id = file.signed_id().map_err(|e| error(e.to_string()))?;
+            html.push_str(&hidden_input(&name, &signed_id));
+        }
+        html.push_str(&file_input(page, &name, &self.id(attribute), kwargs)?);
+        Ok(html)
+    }
+
+    fn uploaded_files(&self, attribute: &str) -> Vec<Value> {
+        Struct::of(&self.object).and_then(|record| record.unsaved(attribute).map(|changes| changes.uploads.clone())).unwrap_or_default()
     }
 
     /// `placeholder=true` is the name of the attribute, or its translation in
@@ -577,6 +599,7 @@ impl FormBuilder {
                 has_id: AtomicBool::default(),
             })
         };
+        Unloaded::check(&object)?;
         let builders: Vec<Value> = match object.kind() {
             ValueKind::Seq | ValueKind::Iterable => {
                 let all = object.try_iter()?.enumerate();
@@ -586,7 +609,7 @@ impl FormBuilder {
                 };
                 all.map(numbered).collect()
             }
-            // There is no such record, or it isn't loaded.
+            // There is no such record.
             ValueKind::None if !is_given => Vec::new(),
             _ => vec![nested(object, index, None)],
         };
@@ -714,6 +737,7 @@ impl Object for FormBuilder {
             "button" => self.button(state, args),
             "fields_for" => self.fields_for(state, args),
             "hidden_id" => Ok(safe(self.hidden_id())),
+            "uploaded_files" => from_args::<(String,)>(args).map(|(attribute,)| self.uploaded_files(&attribute).into()),
             "error_messages" => from_args::<(Kwargs,)>(args).and_then(|(kwargs,)| self.error_messages(page, &kwargs)),
             "error_for" => from_args::<(String, Kwargs)>(args).and_then(|(attribute, kwargs)| self.error_for(&attribute, &kwargs)),
             "errors_for" | "errors" => {
@@ -845,6 +869,17 @@ fn input(kind: &str, name: &str, id: &str, value: &Value, kwargs: &Kwargs) -> Re
         }
     }
     Ok(void_element("input", &input.with(kwargs, &["value", "min", "max", "within"])?))
+}
+
+/// `direct_upload=true`: the script `@rails/activestorage` sends the files to the service, before
+/// it sends the form. `service="amazon"` is needed if it isn't the usual one.
+fn file_input(page: &RenderState, name: &str, id: &str, kwargs: &Kwargs) -> Result<String, Error> {
+    let mut input = Attributes::new([("type", "file"), ("name", name), ("id", id)]);
+    let service: Option<String> = kwargs.get("service")?;
+    if kwargs.get::<Option<bool>>("direct_upload")?.unwrap_or_default() {
+        input.set_default("data-direct-upload-url", &direct_uploads_url(page, service.as_deref())?);
+    }
+    Ok(void_element("input", &input.with(kwargs, &["direct_upload", "service"])?))
 }
 
 fn text_area(name: &str, id: &str, value: &Value, kwargs: &Kwargs) -> Result<String, Error> {

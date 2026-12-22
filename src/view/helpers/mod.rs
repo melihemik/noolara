@@ -13,6 +13,7 @@ mod urls;
 
 use super::engine::Services;
 use super::tags::Tag;
+use super::value::Unloaded;
 use minijinja::Environment;
 use minijinja::value::Value;
 use std::sync::Arc;
@@ -29,6 +30,12 @@ use functions_and_filters;
 pub(super) fn register(env: &mut Environment<'static>, services: &Arc<Services>) {
     env.add_global("tag", Value::from_object(Tag));
     env.add_global("content_tag", Value::from_object(Tag));
+    for name in ["length", "count"] {
+        env.add_filter(name, |value: &Value| {
+            Unloaded::check(value)?;
+            minijinja::filters::length(value)
+        });
+    }
     assets::register(env);
     capture::register(env);
     dates::register(env);

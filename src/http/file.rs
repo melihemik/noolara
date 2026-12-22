@@ -8,6 +8,7 @@ use bytes::BytesMut;
 use chrono::{DateTime, SubsecRound, Utc};
 use futures_util::stream;
 use std::io::SeekFrom;
+use std::ops::Range;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 use tokio::fs::File;
@@ -30,36 +31,44 @@ pub(crate) async fn send(request: &Request, path: &Path) -> Result<Response> {
     let modified = metadata.modified().ok();
     let nanos = modified.and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map_or(0, |time| time.as_nanos());
     let etag = format!("\"{size:x}-{nanos:x}\"");
-    let modified = modified.map(DateTime::<Utc>::from);
-
-    let mut response = Response::new(200).with_header("etag", &etag).with_header("accept-ranges", "bytes");
-    if let Some(modified) = modified {
-        response.set_header("last-modified", http_date(modified));
-    }
-    if is_fresh(request, Some(&etag), modified) {
-        return Ok(response.with_status(304));
-    }
+    let (mut response, wanted) = wanted(request, size, &etag, modified.map(DateTime::<Utc>::from));
+    let Wanted::Bytes(range) = wanted else { return Ok(response) };
     response.set_header("content-type", mime_for_path(&path.to_string_lossy()));
-    let (start, length) = match requested_range(request, size, &etag, modified) {
-        Requested::All => (0, size),
-        Requested::Part(start, end) => {
-            response.status = 206;
-            response.set_header("content-range", format!("bytes {start}-{end}/{size}"));
-            (start, end - start + 1)
-        }
-        Requested::Impossible => {
-            return Ok(Response::new(416).with_header("content-range", format!("bytes */{size}")));
-        }
-    };
-    if start > 0 {
-        file.seek(SeekFrom::Start(start)).await?;
+    if range.start > 0 {
+        file.seek(SeekFrom::Start(range.start)).await?;
     }
-    response.body = read(file, length).await?;
+    response.body = read(file, range.end - range.start).await?;
     Ok(response)
 }
 
+/// What a request for a file wants of its content.
+pub(crate) enum Wanted {
+    Bytes(Range<u64>),
+    /// The client has the file already, or asks for a part that there isn't.
+    Nothing,
+}
+
+/// The beginning of an answer with a file, and which part of the file belongs to it.
+pub(crate) fn wanted(request: &Request, size: u64, etag: &str, modified: Option<DateTime<Utc>>) -> (Response, Wanted) {
+    let mut response = Response::new(200).with_header("etag", etag).with_header("accept-ranges", "bytes");
+    if let Some(modified) = modified {
+        response.set_header("last-modified", http_date(modified));
+    }
+    if is_fresh(request, Some(etag), modified) {
+        return (response.with_status(304), Wanted::Nothing);
+    }
+    match requested_range(request, size, etag, modified) {
+        Requested::All => (response, Wanted::Bytes(0..size)),
+        Requested::Part(start, end) => {
+            let part = response.with_status(206).with_header("content-range", format!("bytes {start}-{end}/{size}"));
+            (part, Wanted::Bytes(start..end + 1))
+        }
+        Requested::Impossible => (Response::new(416).with_header("content-range", format!("bytes */{size}")), Wanted::Nothing),
+    }
+}
+
 /// The next `length` bytes: small files at once, others piece by piece.
-async fn read(file: File, length: u64) -> Result<Body> {
+pub(crate) async fn read(file: File, length: u64) -> Result<Body> {
     if length <= CHUNK as u64 {
         let mut content = Vec::with_capacity(length as usize);
         file.take(length).read_to_end(&mut content).await?;

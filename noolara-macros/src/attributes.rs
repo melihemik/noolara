@@ -26,6 +26,23 @@ pub fn integer(meta: &ParseNestedMeta) -> Result<usize> {
     meta.value()?.parse::<LitInt>()?.base10_parse()
 }
 
+/// `name = 1024` or `name = "5 MB"`
+pub fn bytes(meta: &ParseNestedMeta) -> Result<u64> {
+    match meta.value()?.parse()? {
+        Lit::Int(bytes) => bytes.base10_parse(),
+        Lit::Str(size) => {
+            let text = size.value();
+            let (number, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(text.len()));
+            let power = ["B", "KB", "MB", "GB", "TB"].iter().position(|known| unit.trim().eq_ignore_ascii_case(known));
+            match (number.parse::<f64>(), power) {
+                (Ok(number), Some(power)) => Ok((number * 1024f64.powi(power as i32)) as u64),
+                _ => Err(Error::new(size.span(), "expected a size such as \"5 MB\"")),
+            }
+        }
+        other => Err(Error::new(other.span(), "expected a number of bytes, or a size such as \"5 MB\"")),
+    }
+}
+
 /// `name = -1.5`
 pub fn number(meta: &ParseNestedMeta) -> Result<f64> {
     fn value(e: &Expr) -> Result<f64> {

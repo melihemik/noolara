@@ -14,10 +14,11 @@ pub use introspection::{ColumnInfo, ForeignKeyInfo, IndexInfo};
 pub use row::{ExecResult, FromRow, Row};
 
 use super::value::{FromValue, Value};
+use crate::app::{App, AppInner};
 use crate::error::{Error, Result};
 use driver::{Command, Pool, Reply};
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 use transaction::Transaction;
 
@@ -31,7 +32,11 @@ pub struct Db {
     dialect: Dialect,
     url: Arc<str>,
     log_queries: bool,
+    app: OwnApp,
 }
+
+/// The app that uses the database. All handles know it.
+type OwnApp = Arc<Mutex<Weak<AppInner>>>;
 
 impl std::fmt::Debug for Db {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -76,7 +81,7 @@ impl Db {
     pub async fn connect_with(url: &str, options: PoolOptions) -> Result<Db> {
         let dialect = Dialect::from_url(url)?;
         let pool = Pool::connect(dialect, url, &options).await?;
-        Ok(Db { pool, transaction: None, dialect, url: url.into(), log_queries: false })
+        Ok(Db { pool, transaction: None, dialect, url: url.into(), log_queries: false, app: OwnApp::default() })
     }
 
     /// A fresh in-memory SQLite database (great for tests).
@@ -96,6 +101,16 @@ impl Db {
 
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// The app that was built with this database, if there is one. If there are several, it's the
+    /// last of them.
+    pub(crate) fn app(&self) -> Option<App> {
+        App::upgrade(&self.app.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(crate) fn set_app(&self, app: Weak<AppInner>) {
+        *self.app.lock().unwrap_or_else(|e| e.into_inner()) = app;
     }
 
     /// Open and idle connections in the pool.

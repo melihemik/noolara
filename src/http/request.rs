@@ -1,5 +1,6 @@
 //! An owned HTTP request.
 
+use super::body::Body;
 use super::cookies::parse_cookie_header;
 use super::format::{Format, accepted};
 use super::params::Params;
@@ -28,6 +29,8 @@ pub struct Request {
     pub scheme: String,
     /// With the port, if there is one: `localhost:3000`.
     pub host: String,
+    /// A body that is still arriving. Then `body` is empty.
+    pub(crate) arriving: Option<Body>,
 }
 
 impl Request {
@@ -51,6 +54,7 @@ impl Request {
             remote_ip: Some("127.0.0.1".into()),
             scheme: scheme.to_string(),
             host: host.to_string(),
+            arriving: None,
         }
     }
 
@@ -67,6 +71,11 @@ impl Request {
     pub fn with_body(mut self, body: impl Into<Bytes>) -> Self {
         self.body = body.into();
         self
+    }
+
+    /// The body, whether it's there already or not.
+    pub(crate) fn content(&self) -> Body {
+        self.arriving.clone().unwrap_or_else(|| self.body.clone().into())
     }
 
     /// First value of a header (case-insensitive).

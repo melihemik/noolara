@@ -80,6 +80,7 @@ tr:
       accepted: kabul edilmelidir
       blank: boş bırakılamaz
       confirmation: "%{attribute} ile eşleşmiyor"
+      content_type: "türü uygun değil (izin verilenler: %{types})"
       equal_to: "tam olarak %{count} olmalıdır"
       even: çift olmalıdır
       exclusion: kullanılamaz
@@ -97,6 +98,11 @@ tr:
       required: mevcut olmalıdır
       restrict_dependent_destroy: "Kayıt silinemez, çünkü ona bağlı kayıtlar var: %{record}"
       taken: zaten kullanılmakta
+      too_few: "en az %{count} tane olmalı"
+      too_large: "çok büyük (en fazla %{size} olmalı)"
       too_long: {one: çok uzun (en fazla 1 karakter olmalı), other: "çok uzun (en fazla %{count} karakter olmalı)"}
+      too_many: "en fazla %{count} tane olmalı"
       too_short: {one: çok kısa (en az 1 karakter olmalı), other: "çok kısa (en az %{count} karakter olmalı)"}
+      too_small: "çok küçük (en az %{size} olmalı)"
       wrong_length: {one: yanlış uzunlukta (1 karakter olmalı), other: "yanlış uzunlukta (%{count} karakter olmalı)"}
+      wrong_number: "tam %{count} tane olmalı"

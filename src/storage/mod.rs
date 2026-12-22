@@ -1,0 +1,362 @@
+//! Files that belong to records (Active Storage): avatars, photos, invoices.
+//!
+//! A model says which files it has, and they are saved along with it:
+//!
+//! ```no_run
+//! use noolara::prelude::*;
+//!
+//! #[derive(Model, Debug, Clone, Default, Serialize)]
+//! struct User {
+//!     id: Id,
+//!     name: String,
+//!     #[validates(content_type(in = "image/*"), size(max = "5 MB"))]
+//!     avatar: HasOneAttached,
+//!     documents: HasManyAttached,
+//! }
+//! impl Model for User {}
+//!
+//! async fn update(c: Context) -> noolara::Result<Response> {
+//!     let mut user = User::query().includes("avatar").includes("documents").find(c.db()?, c.id()?).await?;
+//!     let params = c.params().expect("user", &["name", "avatar", "documents[]"])?;
+//!     if user.update(c.db()?, &params).await.is_ok() {
+//!         return Ok(c.redirect_to(c.path_for("user", &[&user.id])?));
+//!     }
+//!     c.render_status(422, "users/edit", context! { user })
+//! }
+//! ```
+//!
+//! The files are in tables of the framework, so models need no columns for them.
+//!
+//! # In templates
+//!
+//! ```text
+//! {% if user.avatar %}{{ image_tag(user.avatar, alt=user.name) }}{% endif %}
+//! {% for document in user.documents %}
+//!   {{ link_to(document.filename, document) }} ({{ document.byte_size | number_to_human_size }})
+//! {% endfor %}
+//!
+//! {% call(f) form_with(model=user) %}
+//!   {{ f.file_field("avatar", accept="image/*") }}
+//!   {{ f.file_field("documents", multiple=true) }}
+//! {% endcall %}
+//! ```
+//!
+//! As with associations, the files have to be loaded: `User::query().includes("avatar")`.
+//!
+//! Whoever knows the URL of a file can get it. Nobody can guess one, but people pass them on. If
+//! only some may see a file, use an action of your own with
+//! [`c.send_blob(&file)`](crate::controller::Context::send_blob).
+//!
+//! # Services
+//!
+//! Files are in the directory `storage` of the app, unless there is another service for them:
+//!
+//! ```toml
+//! [storage]
+//! service = "large_disk"
+//!
+//! [storage.services.large_disk]
+//! type = "disk"
+//! root = "/mnt/files"
+//!
+//! [storage.services.careful]
+//! type = "mirror"       # the files are in both
+//! primary = "large_disk"
+//! mirrors = ["local"]
+//! ```
+//!
+//! A field can have one of its own: `#[has_one_attached(service = "careful")]`. For other places
+//! implement [`Service`].
+//!
+//! # Without models
+//!
+//! ```no_run
+//! # use noolara::prelude::*;
+//! # async fn demo(app: App, db: &Db) -> noolara::Result<()> {
+//! let storage = app.storage();
+//! let blob = storage.upload(db, Attachable::new("report.csv", "name,score\nAda,10\n")).await?;
+//! println!("{} is at {}", blob.filename, storage.url(&blob)?);
+//! let content = storage.download(&blob).await?;
+//! storage.purge(db, &blob).await?;
+//! # Ok(()) }
+//! ```
+
+mod attachable;
+mod attached;
+mod blob;
+mod identify;
+mod jobs;
+mod migrations;
+mod records;
+mod service;
+mod serving;
+mod view;
+
+pub use attachable::Attachable;
+pub use attached::{Attachment, HasManyAttached, HasOneAttached};
+pub use blob::{Blob, Metadata};
+pub use jobs::{MirrorJob, PurgeJob, PurgeUnattachedJob};
+pub use migrations::migrations;
+pub use service::{Access, Destination, Disk, FileInfo, Memory, Service};
+pub use serving::DirectUpload;
+
+#[doc(hidden)]
+pub use attached::AttachedField;
+#[doc(hidden)]
+pub use records::{AttachmentOptions, Dependent, attached};
+
+pub(crate) use jobs::register as register_jobs;
+pub(crate) use records::{Uploads, destroy, has_changes, preload, prepare, reset, save, upload};
+pub(crate) use view::FileValue;
+
+use crate::app::{App, AppInner};
+use crate::config::{Config, ServiceConfig, StorageConfig};
+use crate::error::{Error, Result};
+use crate::http::Body;
+use crate::record::{Db, Query, Record};
+use crate::security::MessageVerifier;
+use crate::support::{current, time::now};
+use attachable::Source;
+use bytes::Bytes;
+use chrono::Duration;
+use identify::HEAD;
+use service::{Mirror, SharedService};
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::{Arc, Weak};
+
+/// The app that has the services for the files of a database.
+fn app_of(db: &Db) -> Result<App> {
+    let missing = || Error::msg("files belong to an app: build one with this database, or use `app.scope`");
+    current::app().or_else(|| db.app()).ok_or_else(missing)
+}
+
+/// The services that keep files: `app.storage()`. See [the module](self).
+pub struct Storage {
+    config: StorageConfig,
+    /// Those that can't work say why, once they are used.
+    services: BTreeMap<String, Result<SharedService, String>>,
+    app: Weak<AppInner>,
+}
+
+/// Any [`Service`], for [`Application::storage_service`](crate::Application::storage_service).
+pub(crate) fn shared(service: impl Service) -> SharedService {
+    Arc::new(service)
+}
+
+pub(crate) type Registered = BTreeMap<String, SharedService>;
+
+struct Setup<'a> {
+    config: &'a Config,
+    done: BTreeMap<String, Result<SharedService, String>>,
+    /// The services that wait for the ones that they consist of.
+    open: Vec<String>,
+}
+
+impl Setup<'_> {
+    fn service(&mut self, name: &str) -> Result<SharedService, String> {
+        if let Some(service) = self.done.get(name) {
+            return service.clone();
+        }
+        if self.open.iter().any(|open| open == name) {
+            return Err(format!("the storage service {name:?} is a mirror of itself"));
+        }
+        self.open.push(name.into());
+        let service = self.set_up(name);
+        self.open.pop();
+        self.done.insert(name.into(), service.clone());
+        service
+    }
+
+    fn set_up(&mut self, name: &str) -> Result<SharedService, String> {
+        let disk = |root: &str| shared(Disk::new(self.config.path(root)));
+        Ok(match self.config.storage.services.get(name) {
+            Some(ServiceConfig::Disk { root }) => disk(root),
+            Some(ServiceConfig::Memory) => shared(Memory::default()),
+            Some(ServiceConfig::Mirror { primary, mirrors }) => {
+                let primary = self.service(primary)?;
+                shared(Mirror { primary, mirrors: mirrors.iter().map(|name| self.service(name)).collect::<Result<_, _>>()? })
+            }
+            None if name == "local" => disk(&self.config.storage.root),
+            None => return Err(unknown(name)),
+        })
+    }
+}
+
+fn unknown(name: &str) -> String {
+    format!("there is no storage service {name:?}. Describe it in [storage.services.{name}], or add it with `Application::storage_service`")
+}
+
+impl Storage {
+    pub(crate) fn new(config: &Config, registered: Registered) -> Result<Storage> {
+        let done = registered.into_iter().map(|(name, service)| (name, Ok(service))).collect();
+        let mut setup = Setup { config, done, open: Vec::new() };
+        for name in config.storage.services.keys().map(String::as_str).chain(["local"]) {
+            let _ = setup.service(name);
+        }
+        setup.service(&config.storage.service).map_err(Error::Config)?;
+        Ok(Storage { config: config.storage.clone(), services: setup.done, app: Weak::new() })
+    }
+
+    pub(crate) fn of_app(self, app: Weak<AppInner>) -> Self {
+        Storage { app, ..self }
+    }
+
+    fn app(&self) -> Result<App> {
+        App::upgrade(&self.app).ok_or_else(|| Error::msg("the app has ended"))
+    }
+
+    fn service(&self, name: &str) -> Result<&SharedService> {
+        let service = self.services.get(name).ok_or_else(|| Error::Config(unknown(name)))?;
+        service.as_ref().map_err(|problem| Error::Config(problem.clone()))
+    }
+
+    fn verifier(&self) -> Result<MessageVerifier> {
+        Ok(self.app()?.message_verifier("ActiveStorage"))
+    }
+
+    /// Keep a file that doesn't belong to a record. It's deleted by
+    /// [`purge_unattached`](Self::purge_unattached), unless it's attached to one until then.
+    pub async fn upload(&self, db: &Db, file: impl Into<Attachable>) -> Result<Blob> {
+        let mut file = file.into();
+        if let Source::SignedId(id) = &file.source {
+            return self.find_sent(db, id).await?.ok_or_else(|| Error::RecordNotFound("the file".into()));
+        }
+        self.store(db, &mut file, None).await?;
+        let uploaded = file.uploaded();
+        let saved = db.join_transaction(async move |tx| {
+            self.keep(&tx, &mut file).await?;
+            Ok(file.blob)
+        });
+        match (saved.await, uploaded) {
+            (Err(e), Some(uploaded)) => {
+                uploaded.discard().await;
+                Err(e)
+            }
+            (saved, _) => saved,
+        }
+    }
+
+    /// Give a new file to a service.
+    async fn store(&self, db: &Db, file: &mut Attachable, service: Option<&str>) -> Result<()> {
+        if !file.source.is_here() {
+            return Ok(());
+        }
+        if !file.blob.key.is_empty() && Blob::where_eq("key", &file.blob.key).exists(db).await? {
+            return Err(Error::msg(format!("there is a file with the key {} already", file.blob.key)));
+        }
+        if file.blob.service_name.is_empty() {
+            file.blob.service_name = service.unwrap_or(&self.config.service).into();
+        }
+        file.upload(self.service(&file.blob.service_name)?).await
+    }
+
+    /// Remember a file that was uploaded. It stays if the transaction is committed.
+    async fn keep(&self, db: &Db, file: &mut Attachable) -> Result<()> {
+        let Some(uploaded) = file.uploaded() else { return Ok(()) };
+        file.blob.save(db).await?;
+        if uploaded.is_mirrored() {
+            let job = MirrorJob { service_name: file.blob.service_name.clone(), file: file.blob.info() };
+            self.app()?.jobs().perform_later(job).await?;
+        }
+        file.source = Source::Stored;
+        db.after_commit(async move |_| {
+            uploaded.keep();
+            Ok(())
+        })
+        .await
+    }
+
+    /// The content of a file.
+    pub async fn download(&self, blob: &Blob) -> Result<Bytes> {
+        self.open(blob, None).await?.into_bytes().await
+    }
+
+    /// The content of a file, or some bytes of it, without having all of it in memory at once.
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # async fn demo(app: App, blob: &Blob) -> noolara::Result<()> {
+    /// let beginning = app.storage().open(blob, Some(0..1024)).await?.into_bytes().await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn open(&self, blob: &Blob, range: Option<Range<u64>>) -> Result<Body> {
+        self.service(&blob.service_name)?.download(&blob.key, range).await
+    }
+
+    /// What stands for a file in forms and URLs, instead of its id, which anyone could guess.
+    pub fn signed_id(&self, blob: &Blob) -> Result<String> {
+        let id = blob.id.ok_or_else(|| Error::msg(format!("{} has no address yet, because it isn't saved", blob.filename)))?;
+        self.verifier()?.generate(&id)
+    }
+
+    /// The file with a [`signed_id`](Self::signed_id), if there is one.
+    pub async fn find_signed(&self, db: &Db, signed_id: &str) -> Result<Option<Blob>> {
+        match self.verifier()?.verify::<i64>(signed_id) {
+            Some(id) => Blob::find_by(db, "id", id).await,
+            None => Ok(None),
+        }
+    }
+
+    /// The file that a form names. If the browser has sent it to the service itself, it's looked
+    /// at now, since nobody has done that yet.
+    async fn find_sent(&self, db: &Db, signed_id: &str) -> Result<Option<Blob>> {
+        let Some(mut blob) = self.find_signed(db, signed_id).await? else { return Ok(None) };
+        if blob.is_awaited() {
+            let head = match self.open(&blob, Some(0..HEAD as u64)).await {
+                Ok(head) => head.into_bytes().await?,
+                Err(Error::RecordNotFound(_)) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            blob.arrived(&head);
+            blob.save(db).await?;
+        }
+        Ok(Some(blob))
+    }
+
+    /// Delete a file, unless it's attached to a record.
+    pub async fn purge(&self, db: &Db, blob: &Blob) -> Result<()> {
+        let Some(id) = *blob.id else { return Ok(()) };
+        let variants = Query::<()>::table(migrations::VARIANTS).where_eq("blob_id", id);
+        let work = async move |tx: Db| {
+            if records::is_attached(&tx, id).await? {
+                return Ok(None);
+            }
+            let mut keys: Vec<String> = variants.clone().pluck(&tx, "key").await?;
+            variants.delete_all(&tx).await?;
+            Blob::where_eq("id", id).delete_all(&tx).await?;
+            keys.push(blob.key.clone());
+            Ok(Some(keys))
+        };
+        let keys = match db.transaction(work).await {
+            Ok(Some(keys)) => keys,
+            // Somebody has just attached it.
+            Ok(None) | Err(Error::InvalidForeignKey(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let service = self.service(&blob.service_name)?.clone();
+        db.after_commit(async move |_| {
+            for key in keys {
+                service.delete(&key).await?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Delete the files that are older than this and don't belong to a record. Tells how many
+    /// there were. [`PurgeUnattachedJob`] does it regularly.
+    pub async fn purge_unattached(&self, db: &Db, older_than: Duration) -> Result<u64> {
+        let old = Blob::unattached().filter("created_at < ?", [now() - older_than]).order("id").limit(100);
+        let (mut purged, mut last) = (0, 0);
+        loop {
+            let blobs = old.clone().filter("id > ?", [last]).all(db).await?;
+            let Some(id) = blobs.last().and_then(|blob| *blob.id) else { return Ok(purged) };
+            last = id;
+            for blob in &blobs {
+                self.purge(db, blob).await?;
+                purged += 1;
+            }
+        }
+    }
+}

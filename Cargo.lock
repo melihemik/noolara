@@ -2062,6 +2062,7 @@ dependencies = [
  "idna",
  "lettre",
  "log",
+ "md-5",
  "minijinja",
  "mongodb",
  "multer",

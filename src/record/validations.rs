@@ -6,7 +6,8 @@
 use super::errors::Errors;
 use super::key::Id;
 use super::value::{Json, ToValue, Value};
-use crate::support::Blank;
+use crate::storage::{AttachedField, Blob};
+use crate::support::{Blank, number_to_human_size};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -35,6 +36,11 @@ impl<T: Blank> Blank for Json<T> {
 pub trait Length {
     /// `None` means "absent" (skipped).
     fn length(&self) -> Option<usize>;
+
+    /// Whether it is about a number of things, not of characters.
+    fn is_number_of_things(&self) -> bool {
+        false
+    }
 }
 
 impl Length for String {
@@ -51,10 +57,16 @@ impl<T> Length for Vec<T> {
     fn length(&self) -> Option<usize> {
         Some(self.len())
     }
+    fn is_number_of_things(&self) -> bool {
+        true
+    }
 }
 impl<T: Length> Length for Option<T> {
     fn length(&self) -> Option<usize> {
         self.as_ref().and_then(Length::length)
+    }
+    fn is_number_of_things(&self) -> bool {
+        self.as_ref().is_some_and(Length::is_number_of_things)
     }
 }
 
@@ -177,9 +189,43 @@ pub fn length<T: Length + ?Sized>(errors: &mut Errors, attr: &str, value: &T, op
             errors.report(attr, kind, options.message, &[("count", &limit.to_string())]);
         }
     };
-    check("too_short", options.min, |length, min| length < min);
-    check("too_long", options.max, |length, max| length > max);
-    check("wrong_length", options.is, |length, is| length != is);
+    let [short, long, wrong] =
+        if value.is_number_of_things() { ["too_few", "too_many", "wrong_number"] } else { ["too_short", "too_long", "wrong_length"] };
+    check(short, options.min, |length, min| length < min);
+    check(long, options.max, |length, max| length > max);
+    check(wrong, options.is, |length, is| length != is);
+}
+
+/// `#[validates(content_type(in = ["image/png", "image/*"]))]`: what new files may be, judging by
+/// their content.
+pub fn content_type<T: AttachedField + ?Sized>(errors: &mut Errors, attr: &str, files: &T, types: &[&str], message: Option<&str>) {
+    let is_allowed = |blob: &Blob| {
+        let fits = |allowed: &&str| match allowed.strip_suffix('*') {
+            Some(kind) => blob.content_type.starts_with(kind),
+            None => blob.content_type == *allowed,
+        };
+        types.iter().any(fits)
+    };
+    if !files.state().new_files().all(is_allowed) {
+        errors.report(attr, "content_type", message, &[("types", &types.join(", "))]);
+    }
+}
+
+/// `#[validates(size(max = "5 MB"))]`: how many bytes new files may have.
+pub fn size<T: AttachedField + ?Sized>(
+    errors: &mut Errors,
+    attr: &str,
+    files: &T,
+    min: Option<u64>,
+    max: Option<u64>,
+    message: Option<&str>,
+) {
+    let sizes: Vec<u64> = files.state().new_files().map(|blob| blob.byte_size.max(0) as u64).collect();
+    for (kind, limit, fails) in [("too_small", min, u64::lt as fn(&u64, &u64) -> bool), ("too_large", max, u64::gt)] {
+        if let Some(limit) = limit.filter(|limit| sizes.iter().any(|size| fails(size, limit))) {
+            errors.report(attr, kind, message, &[("size", &number_to_human_size(limit))]);
+        }
+    }
 }
 
 /// `validates :attr, numericality: { ... }`

@@ -70,6 +70,7 @@ pub mod prelude {
         Query, Record, Schema, ToValue, Value,
     };
     pub use crate::routing::{ResourceOptions, Router, ScopeOptions};
+    pub use crate::storage::{Attachable, Attachment, Blob, HasManyAttached, HasOneAttached};
     pub use crate::support::time::{DurationExt, NumericDuration, TimeExt};
     pub use crate::support::{Blank, StringExt};
     pub use crate::view::{TurboStream, context};

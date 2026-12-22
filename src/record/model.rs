@@ -11,6 +11,7 @@ use super::validations::UniquenessRule;
 use super::value::{ToValue, Value};
 use crate::error::Result;
 use crate::http::Param;
+use crate::storage::{AttachedField, AttachmentOptions};
 use crate::support::time::format_db_timestamp;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use std::future::Future;
@@ -151,6 +152,20 @@ pub trait ModelSchema: Sized + Send + Sync + Unpin + Clone + 'static {
     #[doc(hidden)]
     fn destroy_dependents<'a>(&'a self, _db: &'a Db) -> BoxFuture<'a, Result<()>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// The fields for files.
+    #[doc(hidden)]
+    fn attachments() -> &'static [AttachmentOptions] {
+        &[]
+    }
+    #[doc(hidden)]
+    fn attached(&self) -> Vec<&dyn AttachedField> {
+        Vec::new()
+    }
+    #[doc(hidden)]
+    fn attached_mut(&mut self) -> Vec<&mut dyn AttachedField> {
+        Vec::new()
     }
 }
 
