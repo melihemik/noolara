@@ -5,6 +5,7 @@ use crate::error::{Error, Result};
 use crate::record::associations::{link, relink, unlink};
 use crate::record::db::Db;
 use crate::record::dirty::overwrite;
+use crate::record::insert::insert_rows;
 use crate::record::model::{Model, ModelSchema};
 use crate::record::persistence::Record;
 use crate::record::value::{IntoValues, ToValue, Value};
@@ -112,16 +113,13 @@ impl<M> Query<M> {
 
     /// Insert a row, without a model's validations and callbacks.
     pub async fn insert(&self, db: &Db, row: &[(&str, Value)]) -> Result<()> {
-        let mut sql = Sql::new(db.dialect());
-        sql.push("INSERT INTO ").name(&self.relation.table).push(" (").list(row, ", ", |sql, (column, _)| {
-            sql.name(column);
-        });
-        sql.push(") VALUES (").list(row, ", ", |sql, (_, value)| {
-            sql.bind(value);
-        });
-        sql.push(")");
-        let (sql, params) = sql.finish();
-        db.execute(&sql, &params).await.map(|_| ())
+        let (columns, values): (Vec<&str>, Vec<Value>) = row.iter().cloned().unzip();
+        self.insert_rows(db, &columns, &[values]).await
+    }
+
+    /// Insert rows, each with a value for all of these columns.
+    pub async fn insert_rows(&self, db: &Db, columns: &[&str], rows: &[Vec<Value>]) -> Result<()> {
+        insert_rows(db, &self.relation.table, columns, rows, "NULL", |_| {}).await
     }
 }
 

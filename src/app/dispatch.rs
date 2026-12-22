@@ -2,21 +2,19 @@
 
 use super::{App, cors};
 use crate::controller::{Context, Target, request_id, settle};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, catch_panic};
 use crate::http::freshness::{is_fresh, parse_http_date};
 use crate::http::url::{decode, host_of};
 use crate::http::{Body, Params, Request, Response, UploadedFile, status_text};
 use crate::routing::{Handler, handler};
 use crate::security::sha256_hex;
 use crate::support::current;
-use futures_util::FutureExt;
 use log::Level;
 use serde_json::Value;
 use std::borrow::Cow;
-use std::panic::AssertUnwindSafe;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Unless the response or `[security.headers]` has something else to say.
 const USUAL_HEADERS: [(&str, &str); 5] = [
@@ -58,7 +56,8 @@ impl App {
 
     async fn respond(&self, request: Request, readable: Result<()>) -> Response {
         let id = request_id(&request).into();
-        self.scope_for(Some(id), self.answer(Arc::new(request), readable)).await
+        // In a box, so that callers don't need much room for it, such as tests with many requests.
+        Box::pin(self.scope_for(Some(id), None, self.answer(Arc::new(request), readable))).await
     }
 
     async fn answer(&self, request: Arc<Request>, readable: Result<()>) -> Response {
@@ -77,7 +76,13 @@ impl App {
         let elapsed = started.elapsed();
         response.set_header("x-runtime", format!("{:.6}", elapsed.as_secs_f64()));
         if !is_early {
-            log::log!(self.log_level(&request), "Completed {} {} in {}", response.status, status_text(response.status), summary(elapsed));
+            log::log!(
+                self.log_level(&request),
+                "Completed {} {} in {}",
+                response.status,
+                status_text(response.status),
+                current::summary(elapsed)
+            );
         }
         response
     }
@@ -177,11 +182,7 @@ impl App {
             let middleware = middleware.clone();
             Arc::new(move |c| middleware(c, next.clone()))
         });
-        let answer = AssertUnwindSafe(async { chain(c.clone()).await }).catch_unwind();
-        answer.await.unwrap_or_else(|panic| {
-            let message = panic.downcast_ref::<String>().map(String::as_str).or(panic.downcast_ref::<&str>().copied());
-            Err(Error::Panicked(message.unwrap_or("without a message").to_string()))
-        })
+        catch_panic(async { chain(c.clone()).await }).await
     }
 
     /// What an action did to the session, cookies and headers only counts if it succeeded.
@@ -368,24 +369,6 @@ pub(super) fn filtered_path(request: &Request, filters: &[String]) -> String {
     };
     let query: Vec<_> = request.query.split('&').filter(|pair| !pair.is_empty()).map(hide).collect();
     if query.is_empty() { request.path.clone() } else { format!("{}?{}", request.path, query.join("&")) }
-}
-
-/// `12.3ms (Views: 3.1ms | Database: 1.2ms, 4 queries)`
-fn summary(elapsed: Duration) -> String {
-    let milliseconds = |time: Duration| format!("{:.1}ms", time.as_secs_f64() * 1000.0);
-    let done = current::statistics();
-    let mut parts = Vec::new();
-    if !done.view_time.is_zero() {
-        parts.push(format!("Views: {}", milliseconds(done.view_time)));
-    }
-    if done.queries > 0 {
-        let queries = if done.queries == 1 { "query" } else { "queries" };
-        parts.push(format!("Database: {}, {} {queries}", milliseconds(done.query_time), done.queries));
-    }
-    match parts.is_empty() {
-        true => milliseconds(elapsed),
-        false => format!("{} ({})", milliseconds(elapsed), parts.join(" | ")),
-    }
 }
 
 #[cfg(test)]

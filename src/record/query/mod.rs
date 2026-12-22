@@ -43,13 +43,14 @@ use std::ops::{Bound, RangeBounds};
 /// # Ok(()) }
 /// ```
 pub struct Query<M> {
-    pub(crate) relation: Relation,
+    /// In a box, because every method of the query takes and returns it.
+    pub(crate) relation: Box<Relation>,
     _model: PhantomData<fn() -> M>,
 }
 
 impl<M> Clone for Query<M> {
     fn clone(&self) -> Self {
-        self.with_relation(self.relation.clone())
+        Query { relation: self.relation.clone(), _model: PhantomData }
     }
 }
 
@@ -86,7 +87,7 @@ impl<M: ModelSchema> Query<M> {
         if let Some((column, name)) = M::inheritance() {
             relation.conditions.push(relation.compare(column, "=", Value::from(name)));
         }
-        Query { relation, _model: PhantomData }
+        Query::from(relation)
     }
 
     /// Leave these records out (`excluding(post)`).
@@ -99,7 +100,7 @@ impl<M: ModelSchema> Query<M> {
 impl<M> Query<M> {
     /// A query on any table, without a model's scopes.
     pub fn table(table: impl Into<String>) -> Self {
-        Query { relation: Relation::new(table.into(), "id", &[]), _model: PhantomData }
+        Query::from(Relation::new(table.into(), "id", &[]))
     }
 
     pub fn table_name(&self) -> &str {
@@ -111,8 +112,8 @@ impl<M> Query<M> {
         self.relation.to_sql(dialect)
     }
 
-    fn with_relation(&self, relation: Relation) -> Self {
-        Query { relation, _model: PhantomData }
+    fn from(relation: Relation) -> Self {
+        Query { relation: relation.into(), _model: PhantomData }
     }
 
     fn edit(mut self, change: impl FnOnce(&mut Relation)) -> Self {
@@ -239,21 +240,21 @@ impl<M> Query<M> {
     /// `where(user_id: User.active)`: the values come from another query, by default its
     /// primary keys (use [`Query::select`] for another column).
     pub fn where_in_query<N>(self, column: &str, query: Query<N>) -> Self {
-        self.condition(|r| Condition::InQuery { column: r.resolve(column), query: r.nest_keys(query.relation), negated: false })
+        self.condition(|r| Condition::InQuery { column: r.resolve(column), query: r.nest_keys(*query.relation), negated: false })
     }
 
     pub fn where_not_in_query<N>(self, column: &str, query: Query<N>) -> Self {
-        self.condition(|r| Condition::InQuery { column: r.resolve(column), query: r.nest_keys(query.relation), negated: true })
+        self.condition(|r| Condition::InQuery { column: r.resolve(column), query: r.nest_keys(*query.relation), negated: true })
     }
 
     /// `WHERE EXISTS (subquery)`; connect the two with
     /// `.filter("comments.post_id = posts.id", ())` on the inner query.
     pub fn where_exists<N>(self, query: Query<N>) -> Self {
-        self.condition(|r| Condition::Exists { query: r.nest(query.relation), negated: false })
+        self.condition(|r| Condition::Exists { query: r.nest(*query.relation), negated: false })
     }
 
     pub fn where_not_exists<N>(self, query: Query<N>) -> Self {
-        self.condition(|r| Condition::Exists { query: r.nest(query.relation), negated: true })
+        self.condition(|r| Condition::Exists { query: r.nest(*query.relation), negated: true })
     }
 
     /// Records that have at least one associated record (`where.associated(:comments)`).
@@ -288,9 +289,9 @@ impl<M> Query<M> {
 
     /// `NOT (...)` around several conditions: `.not(|q| q.where_eq("a", 1).where_eq("b", 2))`.
     pub fn not(self, conditions: impl FnOnce(Query<M>) -> Query<M>) -> Self {
-        let mut blank = self.relation.clone();
-        blank.conditions.clear();
-        let inner = conditions(self.with_relation(blank)).relation;
+        let mut blank = self.clone();
+        blank.relation.conditions.clear();
+        let inner = conditions(blank).relation;
         self.edit(|r| {
             r.take_error(&inner);
             if !inner.conditions.is_empty() {
@@ -326,7 +327,7 @@ impl<M> Query<M> {
     /// `Post::query().joins("comments").merge(Comment::query().where_eq("approved", true))`.
     /// Its conditions replace those on the same column.
     pub fn merge<N>(self, other: Query<N>) -> Self {
-        self.edit(|r| r.merge(other.relation))
+        self.edit(|r| r.merge(*other.relation))
     }
 
     /// A query without results (`Post.none`).
@@ -488,13 +489,13 @@ impl<M> Query<M> {
 
     /// Read from a subquery that goes by the name of the table (`from(subquery, :posts)`).
     pub fn from_query<N>(self, query: Query<N>) -> Self {
-        self.edit(|r| r.from = Some(r.nest(query.relation)))
+        self.edit(|r| r.from = Some(r.nest(*query.relation)))
     }
 
     /// A common table expression: `WITH name AS (query)`.
     pub fn with<N>(self, name: &str, query: Query<N>) -> Self {
         self.edit(|r| {
-            let query = r.nest(query.relation);
+            let query = r.nest(*query.relation);
             r.with.push(With::Query(name.to_string(), query));
         })
     }

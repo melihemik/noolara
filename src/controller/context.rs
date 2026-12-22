@@ -453,8 +453,9 @@ impl Context {
 
     // ----- i18n -----------------------------------------------------------
 
+    /// The language of the request, or that of [`i18n::with_locale`](crate::i18n::with_locale).
     pub fn locale(&self) -> String {
-        self.state().locale.clone()
+        crate::support::current::locale_here().unwrap_or_else(|| self.state().locale.clone())
     }
 
     /// `I18n.locale = ...` for this request (ignored when not available).

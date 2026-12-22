@@ -793,3 +793,48 @@ async fn headers() {
     assert_eq!((embed.header("content-security-policy"), embed.header("referrer-policy")), (Some("frame-ancestors *"), None));
     assert_eq!(embed.header("x-request-id"), Some("from-the-proxy-1"));
 }
+
+/// A model that sends mail knows the app without being handed it.
+#[derive(Model, Debug, Clone, Default, Serialize)]
+struct Signup {
+    id: Id,
+    email: String,
+}
+
+impl Model for Signup {
+    async fn after_create_commit(&self, _db: &Db) -> noolara::Result<()> {
+        let app = App::current()?;
+        let subject = app.i18n().t(&noolara::i18n::locale(), "welcome", &[]);
+        app.mailer().deliver(app.mailer().mail().to(&self.email).subject(subject).text("Hi")).await
+    }
+}
+
+#[tokio::test]
+async fn the_current_app() {
+    let locales = [("config/locales/en.yml", "en:\n  welcome: Welcome"), ("config/locales/tr.yml", "tr:\n  welcome: Hoş geldiniz")];
+    let database = |config: &mut Config| config.database.url = "sqlite::memory:".into();
+    let site = site_with(&locales, database, |app| {
+        app.routes(|r| {
+            r.post("/signups", |c: Context| async move {
+                let signup = Signup { email: c.param("email").unwrap_or_default(), ..Default::default() };
+                noolara::i18n::with_locale("tr", async { Signup::create(c.db()?, signup).await.map(|_| ()) }).await?;
+                let inside = noolara::i18n::with_locale("tr", async { c.t("welcome") }).await;
+                Ok(Response::text(format!("{inside}, {}", c.t("welcome"))))
+            });
+        })
+    })
+    .await;
+    let db = site.app().db().unwrap();
+    db.execute_batch("CREATE TABLE signups (id INTEGER PRIMARY KEY, email TEXT)").await.unwrap();
+    let response = site.post_form("/signups", &[("email", "ada@example.com")]).await.assert_ok();
+    assert_eq!(response.body, "Hoş geldiniz, Welcome");
+    let mail = &site.app().mailer().deliveries()[0];
+    assert_eq!((mail.subject.as_str(), mail.to.as_slice()), ("Hoş geldiniz", &["ada@example.com".to_string()][..]));
+
+    // Tests and tasks are on their own.
+    assert!(App::current().is_err());
+    assert!(Signup::create(db, Signup::default()).await.is_err());
+    let app = site.app().clone();
+    let task = tokio::spawn(app.scope(async { App::current().map(|app| app.config().env) }));
+    assert_eq!(task.await.unwrap().unwrap(), Environment::Test);
+}

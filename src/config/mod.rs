@@ -391,6 +391,11 @@ mod tests {
         assert!(!c.security.csrf_protection);
         assert_eq!(c.get::<String>("payments.api_url").as_deref(), Some("https://pay"));
         assert_eq!(c.mongodb.unwrap().db, "d");
+        assert_eq!(c.jobs.adapter, crate::jobs::Adapter::Test);
+        std::fs::write(dir.path().join("config/environments/test.toml"), "[jobs]\nadapter = \"sidekiq\"").unwrap();
+        let error = Config::load_from(dir.path(), Environment::Test).unwrap_err().to_string();
+        assert!(error.contains("sidekiq") && error.contains("`database`"), "{error}");
+        std::fs::remove_file(dir.path().join("config/environments/test.toml")).unwrap();
 
         let prod = Config::load_from(dir.path(), Environment::Production).unwrap();
         assert_eq!(prod.server.port, 8080);

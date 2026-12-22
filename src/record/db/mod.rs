@@ -5,6 +5,7 @@ mod dialect;
 mod driver;
 mod introspection;
 mod row;
+mod transaction;
 
 pub use dialect::Dialect;
 pub(crate) use dialect::skip_opaque;
@@ -12,38 +13,21 @@ pub use driver::PoolOptions;
 pub use introspection::{ColumnInfo, ForeignKeyInfo, IndexInfo};
 pub use row::{ExecResult, FromRow, Row};
 
-use super::BoxFuture;
 use super::value::{FromValue, Value};
 use crate::error::{Error, Result};
-use driver::{Command, Pool, Reply, Tx};
+use driver::{Command, Pool, Reply};
 use std::borrow::Cow;
-use std::future::Future;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
-
-type Hook = Box<dyn FnOnce(Db) -> BoxFuture<'static, Result<()>> + Send>;
-
-/// An open transaction, shared by the handles passed to its closure.
-struct Transaction {
-    connection: tokio::sync::Mutex<Option<Tx>>,
-    /// Work to do once everything is committed.
-    after_commit: Mutex<Vec<Hook>>,
-    savepoints: AtomicU32,
-}
-
-#[derive(Clone)]
-enum Handle {
-    Pool,
-    Transaction(Arc<Transaction>),
-}
+use transaction::Transaction;
 
 /// A database handle: a connection pool, or a transaction when obtained through
 /// [`Db::transaction`]. Cheap to clone.
 #[derive(Clone)]
 pub struct Db {
     pool: Pool,
-    handle: Handle,
+    /// The one that this handle belongs to, wherever it is used.
+    transaction: Option<Arc<Transaction>>,
     dialect: Dialect,
     url: Arc<str>,
     log_queries: bool,
@@ -92,11 +76,10 @@ impl Db {
     pub async fn connect_with(url: &str, options: PoolOptions) -> Result<Db> {
         let dialect = Dialect::from_url(url)?;
         let pool = Pool::connect(dialect, url, &options).await?;
-        Ok(Db { pool, handle: Handle::Pool, dialect, url: url.into(), log_queries: false })
+        Ok(Db { pool, transaction: None, dialect, url: url.into(), log_queries: false })
     }
 
-    /// A fresh in-memory SQLite database (great for tests). It has a single connection, so
-    /// inside [`Db::transaction`] use the handle passed to the closure, not the outer one.
+    /// A fresh in-memory SQLite database (great for tests).
     pub async fn memory() -> Result<Db> {
         Self::connect("sqlite::memory:").await
     }
@@ -113,10 +96,6 @@ impl Db {
 
     pub fn url(&self) -> &str {
         &self.url
-    }
-
-    pub fn in_transaction(&self) -> bool {
-        matches!(self.handle, Handle::Transaction(_))
     }
 
     /// Open and idle connections in the pool.
@@ -151,11 +130,11 @@ impl Db {
             }
         };
         let started = Instant::now();
-        let result = match &self.handle {
-            Handle::Pool => self.pool.run(command, &prepared, &values).await,
-            Handle::Transaction(t) => match t.connection.lock().await.as_mut() {
-                Some(tx) => tx.run(command, &prepared, &values).await,
-                None => Err(finished()),
+        let result = match self.open_transaction() {
+            None => self.pool.run(command, &prepared, &values).await,
+            Some(transaction) => match transaction.connection.lock().await.as_mut() {
+                Some(connection) => connection.run(command, &prepared, &values).await,
+                None => Err(transaction::finished()),
             },
         };
         let result = result.map_err(|e| e.in_statement(sql));
@@ -196,122 +175,6 @@ impl Db {
         let row = self.fetch_optional(sql, params).await?;
         T::from_value(row.and_then(|r| r.into_values().into_iter().next()).unwrap_or(Value::Null))
     }
-
-    /// Run `f` inside a transaction: committed when it returns `Ok`, rolled back on `Err` (or
-    /// when the future is dropped). [`Error::AfterCommit`] means that it was committed, but that
-    /// a hook that ran afterwards failed.
-    ///
-    /// Inside a transaction this opens a savepoint, so a nested block that fails is undone
-    /// without losing the work around it (`transaction(requires_new: true)`).
-    ///
-    /// ```no_run
-    /// # async fn demo(db: noolara::record::Db) -> noolara::Result<()> {
-    /// db.transaction(|tx| async move {
-    ///     tx.execute("UPDATE accounts SET balance = balance - 10 WHERE id = ?", &[1.into()]).await?;
-    ///     tx.execute("UPDATE accounts SET balance = balance + 10 WHERE id = ?", &[2.into()]).await?;
-    ///     Ok(())
-    /// }).await
-    /// # }
-    /// ```
-    pub async fn transaction<F, Fut, T>(&self, f: F) -> Result<T>
-    where
-        F: FnOnce(Db) -> Fut,
-        Fut: Future<Output = Result<T>>,
-    {
-        match &self.handle {
-            Handle::Transaction(t) => self.savepoint(t, f).await,
-            Handle::Pool => {
-                let transaction = Arc::new(Transaction {
-                    connection: tokio::sync::Mutex::new(Some(self.pool.begin().await?)),
-                    after_commit: Mutex::new(Vec::new()),
-                    savepoints: AtomicU32::new(0),
-                });
-                let inner = Db { handle: Handle::Transaction(transaction.clone()), ..self.clone() };
-                let result = f(inner).await;
-                let connection = transaction.connection.lock().await.take().ok_or_else(finished)?;
-                let value = match result {
-                    Ok(value) => value,
-                    Err(e) => {
-                        if let Err(rollback) = connection.rollback().await {
-                            log::error!("rollback failed: {rollback}");
-                        }
-                        return Err(e);
-                    }
-                };
-                connection.commit().await?;
-                let hooks = std::mem::take(&mut *lock(&transaction.after_commit));
-                self.run_hooks(hooks).await?;
-                Ok(value)
-            }
-        }
-    }
-
-    async fn savepoint<F, Fut, T>(&self, transaction: &Transaction, f: F) -> Result<T>
-    where
-        F: FnOnce(Db) -> Fut,
-        Fut: Future<Output = Result<T>>,
-    {
-        let name = format!("noolara_{}", transaction.savepoints.fetch_add(1, Ordering::Relaxed) + 1);
-        let hooks = lock(&transaction.after_commit).len();
-        self.execute_batch(&format!("SAVEPOINT {name}")).await?;
-        let result = f(self.clone()).await;
-        if result.is_err() {
-            lock(&transaction.after_commit).truncate(hooks);
-            self.execute_batch(&format!("ROLLBACK TO SAVEPOINT {name}")).await?;
-        }
-        self.execute_batch(&format!("RELEASE SAVEPOINT {name}")).await?;
-        result
-    }
-
-    /// Run `f` in the current transaction, opening one only when there is none (what a plain
-    /// `transaction do` does in Rails). Cheaper than a nested [`Db::transaction`], but a failure
-    /// must be passed on: the work done so far is not undone here.
-    pub async fn join_transaction<F, Fut, T>(&self, f: F) -> Result<T>
-    where
-        F: FnOnce(Db) -> Fut,
-        Fut: Future<Output = Result<T>>,
-    {
-        match &self.handle {
-            Handle::Transaction(_) => f(self.clone()).await,
-            Handle::Pool => self.transaction(f).await,
-        }
-    }
-
-    /// Do something once the surrounding transaction is committed, or right away outside of one
-    /// (`ActiveRecord.after_all_transactions_commit`). Dropped if the transaction rolls back.
-    pub async fn after_commit<F, Fut>(&self, f: F) -> Result<()>
-    where
-        F: FnOnce(Db) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<()>> + Send + 'static,
-    {
-        match &self.handle {
-            Handle::Pool => f(self.clone()).await,
-            Handle::Transaction(t) => {
-                lock(&t.after_commit).push(Box::new(move |db| Box::pin(f(db))));
-                Ok(())
-            }
-        }
-    }
-
-    /// Run every hook, then report the first failure.
-    async fn run_hooks(&self, hooks: Vec<Hook>) -> Result<()> {
-        let mut outcome = Ok(());
-        for hook in hooks {
-            if let Err(e) = hook(self.clone()).await {
-                log::error!("after_commit hook failed: {e}");
-                outcome = outcome.and(Err(Error::AfterCommit(Box::new(e))));
-            }
-        }
-        outcome
-    }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn finished() -> Error {
-    Error::msg("the transaction is already finished")
 }
 
 /// A parameter as it appears in the log: long values are cut short.
@@ -328,7 +191,7 @@ fn loggable(value: &Value) -> String {
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn urls() {
@@ -440,6 +303,72 @@ mod tests {
         assert_eq!(ran.load(Ordering::SeqCst), 11);
         db.after_commit(hook(&ran, 1000)).await.unwrap();
         assert_eq!(ran.load(Ordering::SeqCst), 1011);
+    }
+
+    /// `c.db()` inside of a transaction must not wait for the only connection, nor write past it.
+    #[tokio::test]
+    async fn all_handles_belong_to_the_transaction() {
+        let db = table().await;
+        let other = table().await;
+        let undone: Result<()> = db
+            .transaction(|tx| {
+                let (db, other) = (&db, &other);
+                async move {
+                    assert!(tx.in_transaction() && db.in_transaction() && !other.in_transaction());
+                    insert(db, "a").await;
+                    insert(other, "kept").await;
+                    let insert_b = async {
+                        insert(db, "b").await;
+                        Ok(())
+                    };
+                    db.transaction(|_| insert_b).await?;
+                    let nested = other.transaction(|_| async { Ok((count(db).await, count(other).await)) }).await?;
+                    assert_eq!((nested, count(&tx).await), ((2, 1), 2));
+                    Err(Error::msg("undo"))
+                }
+            })
+            .await;
+        assert_eq!(undone.unwrap_err().to_string(), "undo");
+        assert_eq!((count(&db).await, count(&other).await, db.in_transaction()), (0, 1, false));
+    }
+
+    #[tokio::test]
+    async fn rehearsals_leave_nothing_behind() {
+        let db = table().await;
+        let ran = Arc::new(AtomicUsize::new(0));
+        let hook = || {
+            let ran = ran.clone();
+            |db: Db| async move {
+                assert!(!db.in_transaction());
+                insert(&db, "after").await;
+                ran.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        };
+        let seen = || ran.load(Ordering::SeqCst);
+        db.rehearse(async {
+            assert!(!db.in_transaction());
+            db.after_commit(hook()).await?;
+            assert_eq!(seen(), 1);
+            let nested = async |fails: bool| -> Result<()> {
+                db.join_transaction(|tx| async move {
+                    assert!(tx.in_transaction());
+                    tx.after_commit(hook()).await?;
+                    insert(&tx, "x").await;
+                    if fails { Err(Error::msg("undo")) } else { Ok(()) }
+                })
+                .await
+            };
+            assert!(nested(true).await.is_err());
+            assert_eq!((seen(), count(&db).await), (1, 1));
+            nested(false).await?;
+            assert_eq!((seen(), count(&db).await), (2, 3));
+            assert!(db.rehearse(async { Ok(()) }).await.is_err());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!((count(&db).await, db.in_transaction()), (0, false));
     }
 
     #[tokio::test]

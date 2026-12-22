@@ -207,14 +207,45 @@ impl App {
         }
     }
 
-    /// Run something with the application's translations and room for values in
-    /// [`current`], as requests and jobs do.
-    pub async fn scope<F: Future>(&self, future: F) -> F::Output {
-        self.scope_for(current::id(), future).await
+    /// The app that the running request, job or seed belongs to. That way models can use it, for
+    /// example to send mail in an `after_commit`.
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # async fn f() -> noolara::Result<()> {
+    /// App::current()?.cable().broadcast("news", &"Something has happened");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Fails elsewhere, as in tests, scripts and tasks started with `tokio::spawn`. Those have to
+    /// be run with [`App::scope`].
+    pub fn current() -> Result<App> {
+        current::app().ok_or_else(|| Error::msg("this doesn't run in a request, a job or `app.scope`, so there is no current app"))
     }
 
-    async fn scope_for<F: Future>(&self, id: Option<Arc<str>>, future: F) -> F::Output {
-        current::scope_with(self.0.i18n.clone(), self.i18n().default_locale().to_string(), id, future).await
+    /// Run something with the application's translations, [`App::current`] and room for values in
+    /// [`current`], as requests and jobs do.
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # async fn count_words(app: App) {}
+    /// # fn f(app: App) {
+    /// tokio::spawn(app.scope(count_words(app.clone())));
+    /// # }
+    /// ```
+    pub fn scope<F: Future>(&self, future: F) -> impl Future<Output = F::Output> + use<F> {
+        self.scope_for(current::id(), None, future)
+    }
+
+    pub(crate) fn scope_for<F: Future>(
+        &self,
+        id: Option<Arc<str>>,
+        locale: Option<&str>,
+        future: F,
+    ) -> impl Future<Output = F::Output> + use<F> {
+        let locale = locale.unwrap_or(self.i18n().default_locale()).to_string();
+        current::scope_with(current::Surroundings { app: Some(self.clone()), i18n: self.0.i18n.clone(), locale, id }, future)
     }
 
     /// A migrator over the app's migrations plus the framework's own tables

@@ -22,8 +22,13 @@ Usage: cargo run -- <command> [options]
   db:setup                        db:create + db:migrate + db:seed
   db:prepare                      db:create (if needed) + db:migrate
   db:reset                        db:drop + db:setup
-  jobs:work                       Run the database job worker
-  jobs:stats | jobs:retry         Queue statistics / retry failed jobs
+  jobs:work [--queues a,b*] [--workers n]
+                                  Do the jobs that wait in the database
+  jobs:stats                      Show how many jobs there are
+  jobs:failed                     List failed jobs
+  jobs:retry [ID]                 Try all failed jobs again, or one of them
+  jobs:discard [ID]               Forget all failed jobs, or one of them
+  jobs:clear                      Remove finished jobs from the database
   credentials:show                Print decrypted credentials
   credentials:edit                Edit credentials with $EDITOR
   secret                          Generate a secret key base
@@ -117,10 +122,36 @@ pub async fn run(application: Application, args: Vec<String>) -> Result<()> {
             migrate(&app, None).await.map(|_| ())
         }
         _ => {
+            let application = with_options(application, &command, &rest)?;
             let app = application.build().await?;
-            run_app_command(&app, &command, &rest).await
+            let outcome = run_app_command(&app, &command, &rest).await;
+            // Jobs in memory would get lost.
+            app.jobs().stop().await;
+            outcome
         }
     }
+}
+
+/// Options that are for this process only and take precedence over the settings.
+fn with_options(application: Application, command: &str, rest: &[String]) -> Result<Application> {
+    if command != "jobs:work" {
+        return Ok(application);
+    }
+    let queues = flag(rest, "-q", "--queues").map(|names| names.split(',').map(|name| name.trim().to_string()).collect());
+    let workers = match flag(rest, "-w", "--workers") {
+        Some(count) => Some(count.parse().map_err(|_| Error::Config(format!("--workers: {count:?} is no number")))?),
+        None => None,
+    };
+    Ok(application.configure(|config| {
+        config.jobs.queues = queues.unwrap_or(std::mem::take(&mut config.jobs.queues));
+        config.jobs.workers = workers.unwrap_or(config.jobs.workers);
+    }))
+}
+
+/// The id of a failed job, or none for all of them.
+fn job_id(rest: &[String]) -> Result<Option<i64>> {
+    let id = |text: &String| text.trim_start_matches('#').parse().map_err(|_| Error::Config(format!("{text:?} is not the id of a job")));
+    rest.first().map(id).transpose()
 }
 
 async fn run_app_command(app: &App, command: &str, rest: &[String]) -> Result<()> {
@@ -166,19 +197,34 @@ async fn run_app_command(app: &App, command: &str, rest: &[String]) -> Result<()
             Ok(())
         }
         "db:seed" => app.seed().await,
-        "jobs:work" => {
-            if app.jobs().adapter() != crate::jobs::Adapter::Database {
-                log::warn!("jobs.adapter is {:?}; the worker only processes the database queue", app.jobs().adapter());
-            }
-            app.jobs().work().await
-        }
+        "jobs:work" => app.jobs().work().await,
         "jobs:stats" => {
-            let (p, f, x) = app.jobs().stats().await?;
-            println!("pending: {p}\nfinished: {f}\nfailed: {x}");
+            println!("{}", app.jobs().stats().await?);
+            Ok(())
+        }
+        "jobs:failed" => {
+            for job in app.jobs().failed().await? {
+                println!("#{} {} {}", job.id, job.name, job.arguments);
+                println!("  failed at {} after {} attempts: {}", job.failed_at.format("%Y-%m-%d %H:%M UTC"), job.attempts, job.error);
+            }
             Ok(())
         }
         "jobs:retry" => {
-            println!("re-queued {} failed jobs", app.jobs().retry_failed().await?);
+            match job_id(rest)? {
+                Some(id) => app.jobs().retry(id).await.map(|_| println!("Job #{id} will be tried again"))?,
+                None => println!("Failed jobs that will be tried again: {}", app.jobs().retry_failed().await?),
+            }
+            Ok(())
+        }
+        "jobs:discard" => {
+            match job_id(rest)? {
+                Some(id) => app.jobs().discard(id).await.map(|_| println!("Job #{id} is forgotten"))?,
+                None => println!("Failed jobs that are forgotten: {}", app.jobs().discard_failed().await?),
+            }
+            Ok(())
+        }
+        "jobs:clear" => {
+            println!("Finished jobs that were removed: {}", app.jobs().clear_finished().await?);
             Ok(())
         }
         "about" => {
@@ -189,7 +235,7 @@ async fn run_app_command(app: &App, command: &str, rest: &[String]) -> Result<()
             println!("Environment              {}", c.env.as_str());
             println!("Application root         {}", c.root.display());
             println!("Database                 {}", if c.database.url.is_empty() { "(none)".into() } else { redact_url(&c.database.url) });
-            println!("Job adapter              {}", c.jobs.adapter);
+            println!("Job adapter              {:?}", c.jobs.adapter);
             println!("Mail delivery            {}", c.mailer.delivery_method);
             println!("Routes                   {}", app.routes().routes().len());
             Ok(())
@@ -204,14 +250,6 @@ async fn serve_with(app: &App, host: Option<String>, port: Option<u16>) -> Resul
         if !pending.is_empty() {
             log::warn!("{} pending migration(s); run `cargo run -- db:migrate`", pending.len());
         }
-    }
-    if app.jobs().adapter() == crate::jobs::Adapter::Database && app.db().is_some() {
-        let worker = app.clone();
-        tokio::spawn(async move {
-            if let Err(e) = worker.jobs().work().await {
-                log::error!("jobs worker stopped: {e}");
-            }
-        });
     }
     let host = host.unwrap_or_else(|| app.config().server.host.clone());
     let port = port.unwrap_or(app.config().server.port);

@@ -1,0 +1,497 @@
+//! Background jobs (`ActiveJob` and `Solid Queue`): work that visitors don't have to wait for.
+//!
+//! ```no_run
+//! use noolara::prelude::*;
+//!
+//! #[derive(Serialize, Deserialize)]
+//! struct WelcomeJob { user_id: i64 }
+//!
+//! impl Job for WelcomeJob {
+//!     async fn perform(self, app: App) -> noolara::Result<()> {
+//!         log::info!("a warm welcome to user {}", self.user_id);
+//!         Ok(())
+//!     }
+//! }
+//!
+//! async fn create(c: Context) -> noolara::Result<Response> {
+//!     WelcomeJob { user_id: 1 }.perform_later().await?;
+//!     c.app().jobs().wait(1.days()).priority(10).perform_later(WelcomeJob { user_id: 1 }).await?;
+//!     Ok(c.redirect_to("/"))
+//! }
+//!
+//! fn application() -> noolara::Result<Application> {
+//!     Ok(Application::new()?.job::<WelcomeJob>().recurring("every monday at 9am", WelcomeJob { user_id: 1 }))
+//! }
+//! ```
+//!
+//! Where jobs wait depends on `jobs.adapter` in the settings:
+//!
+//! - `async`: in the memory of the process, which does them itself. Those that aren't done when
+//!   it ends are lost.
+//! - `database`: in the table `noolara_jobs`. The web server does them, and so do other processes
+//!   that run `cargo run -- jobs:work`.
+//! - `inline`: nowhere. `perform_later` does them at once.
+//! - `test`: in a list that tests can look at, see [`JobSystem::enqueued`].
+//!
+//! Jobs that are enqueued in a transaction don't run before it is committed, and not at all if it
+//! is rolled back. They run in the language of the request.
+//!
+//! A job that fails is tried again after some time, which gets longer with each attempt, see
+//! [`Job::after_failure`]. If a process vanishes, others do its jobs once more. So it can happen
+//! that a job runs twice, and it shouldn't matter. Long ones can go on where they have stopped,
+//! see [`Progress`].
+
+mod database;
+mod enqueue;
+mod memory;
+mod progress;
+mod queue;
+mod schedule;
+mod worker;
+
+pub use database::migrations;
+pub use enqueue::Enqueue;
+pub use progress::Progress;
+pub use queue::{EnqueuedJob, FailedJob, JobStats};
+pub(crate) use worker::Recurring;
+
+use crate::app::{App, AppInner};
+use crate::config::{Config, JobsConfig};
+use crate::error::{Error, Result};
+use crate::routing::BoxFuture;
+use crate::support::current;
+use crate::support::time::now;
+use chrono::Duration;
+use database::Database;
+use memory::Memory;
+use queue::{NewJob, Outcome, Queues, Store};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::any::TypeId;
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use tokio::sync::{Notify, watch};
+use tokio::task::JoinHandle;
+use worker::Worker;
+
+/// A background job. Its fields are what it needs to know, and they are stored as JSON.
+pub trait Job: Serialize + DeserializeOwned + Send + Sync + 'static {
+    /// Name stored in the queue (defaults to the type name).
+    fn job_name() -> String {
+        let full = std::any::type_name::<Self>();
+        full.rsplit("::").next().unwrap_or(full).to_string()
+    }
+
+    /// Queue name (`queue_as`).
+    fn queue() -> &'static str {
+        "default"
+    }
+
+    /// Jobs with a smaller number are done first (`queue_with_priority`).
+    fn priority() -> i32 {
+        0
+    }
+
+    /// How often to try before giving up.
+    fn max_attempts() -> u32 {
+        5
+    }
+
+    /// What to do when an attempt has failed (`retry_on` and `discard_on`). The first one has the
+    /// number 1.
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # use noolara::jobs::Retry;
+    /// # #[derive(Serialize, Deserialize)]
+    /// # struct ReminderJob { user_id: i64 }
+    /// # impl Job for ReminderJob {
+    /// # async fn perform(self, app: App) -> noolara::Result<()> { Ok(()) }
+    /// fn after_failure(error: &Error, attempt: u32) -> Retry {
+    ///     match error {
+    ///         // Whoever isn't there anymore needs no reminder.
+    ///         Error::RecordNotFound(_) => Retry::Discard,
+    ///         _ if attempt < 3 => Retry::In(10.minutes()),
+    ///         _ => Retry::Never,
+    ///     }
+    /// }
+    /// # }
+    /// ```
+    fn after_failure(_error: &Error, attempt: u32) -> Retry {
+        if attempt < Self::max_attempts() { Retry::later(attempt) } else { Retry::Never }
+    }
+
+    /// Of all jobs of this type that have the same key, only [`Job::concurrency`] run at the same
+    /// time, whichever process they are in (`limits_concurrency`). The others wait.
+    fn concurrency_key(&self) -> Option<String> {
+        None
+    }
+
+    fn concurrency() -> u32 {
+        1
+    }
+
+    fn perform(self, app: App) -> impl Future<Output = Result<()>> + Send;
+
+    /// Enqueue the job of the app that is running, see [`App::current`].
+    fn perform_later(self) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            let app = App::current()?;
+            app.jobs().perform_later(self).await
+        }
+    }
+}
+
+/// What becomes of a job that has failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retry {
+    /// Try it again after this time.
+    In(Duration),
+    /// Keep it with its error. `cargo run -- jobs:retry` tries it again.
+    Never,
+    /// Forget it.
+    Discard,
+}
+
+impl Retry {
+    /// After 3 seconds, 18, 83, 258 and so on (`:polynomially_longer`). Jobs that have failed
+    /// together aren't tried again at the very same time.
+    pub fn later(attempt: u32) -> Retry {
+        let seconds = (attempt as f64).powi(4) + 2.0;
+        let seconds = seconds * (1.0 + 0.15 * rand::random::<f64>());
+        Retry::In(Duration::milliseconds((seconds.min(86_400.0) * 1000.0) as i64))
+    }
+
+    fn outcome(self, error: &Error) -> Outcome {
+        let error = error.to_string();
+        match self {
+            Retry::In(wait) => Outcome::Retry { at: now() + wait, error },
+            Retry::Never => Outcome::Failed(error),
+            Retry::Discard => Outcome::Discarded(error),
+        }
+    }
+}
+
+type Performer = fn(App, &str) -> Result<BoxFuture<Result<()>>>;
+
+#[derive(Clone, Copy)]
+struct JobType {
+    id: TypeId,
+    /// Fails if the job can't be read.
+    perform: Performer,
+    after_failure: fn(&Error, u32) -> Retry,
+    max_attempts: u32,
+}
+
+/// Known job types, by name.
+#[derive(Default)]
+pub(crate) struct JobRegistry(HashMap<String, JobType>);
+
+impl JobRegistry {
+    pub fn register<J: Job>(&mut self) -> Result<()> {
+        let (id, name) = (TypeId::of::<J>(), J::job_name());
+        if let Some(known) = self.0.get(&name) {
+            let problem = || Error::Config(format!("there are two job types with the name {name}. Give one of them another `job_name`"));
+            return if known.id == id { Ok(()) } else { Err(problem()) };
+        }
+        let perform: Performer = |app, arguments| {
+            let job: J = serde_json::from_str(arguments)?;
+            Ok(Box::pin(job.perform(app)))
+        };
+        self.0.insert(name, JobType { id, perform, after_failure: J::after_failure, max_attempts: J::max_attempts() });
+        Ok(())
+    }
+}
+
+/// Where jobs wait, see [the module](self).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Adapter {
+    #[default]
+    Async,
+    #[serde(alias = "db", alias = "solid_queue")]
+    Database,
+    Inline,
+    Test,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The jobs of an app: `app.jobs()`.
+pub struct JobSystem {
+    adapter: Mutex<Adapter>,
+    settings: JobsConfig,
+    registry: Mutex<JobRegistry>,
+    recurring: Arc<[Recurring]>,
+    app: OnceLock<Weak<AppInner>>,
+    memory: Arc<Memory>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    /// Tells the worker about new jobs.
+    wake: Arc<Notify>,
+    stop: watch::Sender<bool>,
+}
+
+impl JobSystem {
+    pub(crate) fn new(config: &Config, registry: JobRegistry, recurring: Vec<Recurring>) -> Self {
+        JobSystem {
+            adapter: Mutex::new(config.jobs.adapter),
+            settings: config.jobs.clone(),
+            registry: Mutex::new(registry),
+            recurring: recurring.into(),
+            app: OnceLock::new(),
+            memory: Arc::default(),
+            worker: Mutex::new(None),
+            wake: Arc::default(),
+            stop: watch::Sender::new(false),
+        }
+    }
+
+    pub(crate) fn attach(&self, app: &App) {
+        let _ = self.app.set(app.downgrade());
+    }
+
+    fn app(&self) -> Result<App> {
+        self.app.get().and_then(App::upgrade).ok_or_else(|| Error::msg("the app of these jobs has ended"))
+    }
+
+    pub fn adapter(&self) -> Adapter {
+        *lock(&self.adapter)
+    }
+
+    /// Switch adapters at runtime (e.g. `Inline` in a test).
+    pub fn set_adapter(&self, adapter: Adapter) {
+        *lock(&self.adapter) = adapter;
+    }
+
+    /// The names of all known job types.
+    pub fn registered(&self) -> Vec<String> {
+        let mut names: Vec<String> = lock(&self.registry).0.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    fn job_type(&self, name: &str) -> Result<JobType> {
+        let known = lock(&self.registry).0.get(name).copied();
+        known.ok_or_else(|| Error::msg(format!("there is no job type {name}. Add it with `Application::job`")))
+    }
+
+    fn store(&self) -> Result<Store> {
+        if self.adapter() != Adapter::Database {
+            return Ok(Store::Memory(self.memory.clone()));
+        }
+        let db = self.app()?.db().cloned().ok_or_else(|| Error::Config("jobs.adapter = \"database\" needs a database".into()))?;
+        Ok(Store::Database(Database { db, keep_finished: Duration::hours(self.settings.keep_finished_hours.into()) }))
+    }
+
+    /// Do a job now, and wait for it.
+    pub async fn perform_now<J: Job>(&self, job: J) -> Result<()> {
+        let app = self.app()?;
+        match current::app() {
+            Some(_) => job.perform(app).await,
+            None => app.scope(job.perform(app.clone())).await,
+        }
+    }
+
+    async fn push(&self, jobs: Vec<NewJob>) -> Result<()> {
+        let (app, wake) = (self.app()?, self.wake.clone());
+        for job in &jobs {
+            let later = if job.run_at > now() { format!(" for {}", job.run_at.format("%Y-%m-%d %H:%M:%S UTC")) } else { String::new() };
+            log::info!("Enqueued {} in the queue {}{later}", job.name, job.queue);
+        }
+        let memory = match self.store()? {
+            Store::Memory(memory) => memory,
+            Store::Database(database) => {
+                database.push(jobs).await?;
+                let wake_up = async move {
+                    wake.notify_one();
+                    Ok(())
+                };
+                return database.db.after_commit(|_| wake_up).await;
+            }
+        };
+        if self.adapter() == Adapter::Async {
+            self.start();
+        }
+        let push = async move {
+            memory.push(jobs);
+            wake.notify_one();
+            Ok(())
+        };
+        match app.db() {
+            Some(db) => db.after_commit(|_| push).await,
+            None => push.await,
+        }
+    }
+
+    // ----- workers ------------------------------------------------------------
+
+    /// Do jobs in the background, unless that goes on already. The web server, `jobs:work` and the
+    /// `async` adapter do this on their own.
+    pub fn start(&self) {
+        let mut worker = lock(&self.worker);
+        let Some(app) = self.app.get().filter(|_| worker.as_ref().is_none_or(JoinHandle::is_finished)) else { return };
+        self.stop.send_replace(false);
+        let new = Worker {
+            app: app.clone(),
+            name: Worker::new_name(),
+            queues: Queues(self.settings.queues.clone()),
+            limit: self.settings.workers.max(1),
+            poll: std::time::Duration::from_millis(self.settings.poll_interval_ms.max(10)),
+            patience: std::time::Duration::from_secs(self.settings.shutdown_timeout),
+            recurring: self.recurring.clone(),
+            wake: self.wake.clone(),
+            stop: self.stop.subscribe(),
+        };
+        *worker = Some(tokio::spawn(new.run()));
+    }
+
+    /// What the web server has to do for its jobs.
+    pub(crate) fn start_in_server(&self) {
+        let is_needed = match self.adapter() {
+            Adapter::Async => true,
+            Adapter::Database => self.settings.in_server && self.app().is_ok_and(|app| app.db().is_some()),
+            Adapter::Inline | Adapter::Test => false,
+        };
+        if is_needed {
+            self.start();
+        }
+    }
+
+    /// End what [`JobSystem::start`] has begun: take no more jobs, and give those that are running
+    /// some time (`jobs.shutdown_timeout`).
+    pub async fn stop(&self) {
+        self.stop.send_replace(true);
+        let worker = lock(&self.worker).take();
+        if let Some(worker) = worker {
+            let _ = worker.await;
+        }
+        let JobStats { ready, scheduled, running, .. } = self.memory.stats();
+        let lost = ready + scheduled + running;
+        if self.adapter() == Adapter::Async && lost > 0 {
+            log::warn!("Unfinished jobs are lost, because jobs.adapter is \"async\": {lost}");
+        }
+    }
+
+    /// Do jobs until the process is asked to end, by Ctrl-C or SIGTERM (`jobs:work`).
+    pub async fn work(&self) -> Result<()> {
+        if self.adapter() != Adapter::Database {
+            return Err(Error::Config("jobs.adapter must be \"database\". With others, each process does its own jobs".into()));
+        }
+        self.store()?;
+        let queues = if self.settings.queues.is_empty() { "all queues".into() } else { self.settings.queues.join(", ") };
+        log::info!("Up to {} jobs at the same time, from {queues}. Use Ctrl-C to stop", self.settings.workers.max(1));
+        self.start();
+        crate::server::asked_to_end().await;
+        tokio::select! {
+            _ = self.stop() => {}
+            _ = crate::server::asked_to_end() => log::warn!("Stopped at once"),
+        }
+        Ok(())
+    }
+
+    // ----- what became of them --------------------------------------------------
+
+    pub async fn stats(&self) -> Result<JobStats> {
+        self.store()?.stats().await
+    }
+
+    /// Jobs that aren't tried again on their own, the newest first.
+    pub async fn failed(&self) -> Result<Vec<FailedJob>> {
+        self.store()?.failed().await
+    }
+
+    /// Try a failed job again.
+    pub async fn retry(&self, id: i64) -> Result<()> {
+        self.store()?.resolve_failed(Some(id), true).await?;
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// Try all failed jobs again. Returns how many there were.
+    pub async fn retry_failed(&self) -> Result<u64> {
+        let count = self.store()?.resolve_failed(None, true).await?;
+        self.wake.notify_one();
+        Ok(count)
+    }
+
+    /// Forget a failed job.
+    pub async fn discard(&self, id: i64) -> Result<()> {
+        self.store()?.resolve_failed(Some(id), false).await.map(|_| ())
+    }
+
+    /// Forget all failed jobs. Returns how many there were.
+    pub async fn discard_failed(&self) -> Result<u64> {
+        self.store()?.resolve_failed(None, false).await
+    }
+
+    /// Remove finished jobs from the database now, instead of after `jobs.keep_finished_hours`.
+    pub async fn clear_finished(&self) -> Result<u64> {
+        match self.store()? {
+            Store::Database(database) => database.clear_finished(true).await,
+            Store::Memory(_) => Ok(0),
+        }
+    }
+
+    // ----- tests ------------------------------------------------------------------
+
+    /// Jobs that wait in the `test` adapter (`enqueued_jobs`).
+    pub fn enqueued(&self) -> Vec<EnqueuedJob> {
+        self.memory.waiting().into_iter().map(|job| EnqueuedJob::new(job, now())).collect()
+    }
+
+    /// Those of one type.
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    /// # struct WelcomeJob { user_id: i64 }
+    /// # impl Job for WelcomeJob { async fn perform(self, _: App) -> noolara::Result<()> { Ok(()) } }
+    /// # fn f(app: App) {
+    /// assert_eq!(app.jobs().enqueued_of::<WelcomeJob>(), [WelcomeJob { user_id: 1 }]);
+    /// # }
+    /// ```
+    pub fn enqueued_of<J: Job>(&self) -> Vec<J> {
+        let jobs = self.enqueued().into_iter().filter(|job| job.name == J::job_name());
+        jobs.map(|job| job.to_job().unwrap_or_else(|e| panic!("the arguments of {} can't be read: {e}", job.name))).collect()
+    }
+
+    pub fn clear_enqueued(&self) {
+        self.memory.clear();
+    }
+
+    /// `perform_enqueued_jobs`: do every job that waits in the `test` adapter, also those that are
+    /// meant for later. Stops at the first that fails.
+    pub async fn perform_enqueued(&self) -> Result<usize> {
+        let app = &self.app()?;
+        let count = self.memory.waiting().len();
+        for _ in 0..count {
+            let Some(job) = self.memory.take_first() else { break };
+            let work = (self.job_type(&job.name)?.perform)(app.clone(), &job.arguments)?;
+            app.scope_for(None, job.locale.as_deref(), work).await?;
+        }
+        Ok(count)
+    }
+}
+
+impl NewJob {
+    fn from_job<J: Job>(job: &J) -> Result<Self> {
+        let limited = |text: String| match text.len() {
+            0..=200 => text,
+            _ => format!("{} {}", J::job_name(), crate::security::sha256_hex(text.as_bytes())),
+        };
+        let limit = job.concurrency_key().map(|key| (limited(format!("{} {key}", J::job_name())), J::concurrency().max(1)));
+        Ok(NewJob {
+            name: J::job_name(),
+            queue: J::queue().into(),
+            priority: J::priority(),
+            arguments: serde_json::to_string(job)?,
+            run_at: now(),
+            locale: current::app().map(|_| current::locale()),
+            limit,
+            occasion: None,
+        })
+    }
+}

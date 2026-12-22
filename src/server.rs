@@ -27,7 +27,7 @@ pub async fn serve_on(app: App, host: &str, port: u16) -> Result<()> {
         env!("CARGO_PKG_VERSION"),
         config.env,
     );
-    let data = web::Data::new(app);
+    let data = web::Data::new(app.clone());
     let server = actix_web::HttpServer::new(move || {
         actix_web::App::new()
             .app_data(data.clone())
@@ -39,7 +39,24 @@ pub async fn serve_on(app: App, host: &str, port: u16) -> Result<()> {
         let reason = if e.kind() == std::io::ErrorKind::AddrInUse { "another program is using this port".into() } else { e.to_string() };
         Error::Config(format!("can't listen on {host}:{port}: {reason}"))
     })?;
-    Ok(server.run().await?)
+    // Jobs run here instead of between the requests of one of the server's threads.
+    app.jobs().start_in_server();
+    let outcome = server.run().await;
+    app.jobs().stop().await;
+    Ok(outcome?)
+}
+
+/// Wait for Ctrl-C, or for SIGTERM, which is how servers are asked to end.
+pub(crate) async fn asked_to_end() {
+    #[cfg(unix)]
+    if let Ok(mut terminate) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 async fn dispatch(http: HttpRequest, payload: web::Payload, app: web::Data<App>) -> HttpResponse {

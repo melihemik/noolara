@@ -242,7 +242,7 @@ mod tests {
     async fn messages_follow_the_locale() {
         let mut i18n = I18n::new("en");
         i18n.add_translations("tr", serde_json::json!({"activerecord": {"attributes": {"post": {"title": "Başlık"}}}}));
-        current::scope_with(i18n.into(), "tr".into(), None, async {
+        current::scope_with(current::Surroundings { app: None, i18n: i18n.into(), locale: "tr".into(), id: None }, async {
             let mut e = Errors::of_model("post".into(), "create");
             e.add_kind_with("title", "too_short", &[("count", "3")]);
             e.report("title", "blank", Some("%{count} kere boş"), &[("count", "2")]);

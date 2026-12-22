@@ -3,6 +3,9 @@
 
 use crate::http::Response;
 use crate::record::Errors;
+use futures_util::FutureExt;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
 
 /// Result alias used throughout noolara.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -243,6 +246,14 @@ impl Error {
             other => other,
         }
     }
+}
+
+/// Turn a panic into an error, so that it only ends what has caused it.
+pub(crate) async fn catch_panic<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    AssertUnwindSafe(work).catch_unwind().await.unwrap_or_else(|panic| {
+        let message = panic.downcast_ref::<String>().map(String::as_str).or(panic.downcast_ref::<&str>().copied());
+        Err(Error::Panicked(message.unwrap_or("without a message").to_string()))
+    })
 }
 
 impl From<sqlx::Error> for Error {

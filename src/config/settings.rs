@@ -1,6 +1,7 @@
 //! The sections of `config/settings.toml`, with their defaults.
 
 use crate::http::SameSite;
+use crate::jobs::Adapter;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -245,16 +246,37 @@ impl Default for MailerConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct JobsConfig {
-    /// `async` (in-process), `inline` (run immediately), `database` (persistent queue) or `test`.
-    pub adapter: String,
-    /// Concurrent workers for the `database` adapter.
+    /// `async` (in the memory of the process), `database` (for all processes, and still there
+    /// after a restart), `inline` (do them at once) or `test` (only remember them).
+    pub adapter: Adapter,
+    /// How many jobs run at the same time in one process.
     pub workers: usize,
+    /// The queues that this process looks after, the most important first: `["urgent", "mail*",
+    /// "*"]`. All when empty.
+    pub queues: Vec<String>,
+    /// Whether the web server does jobs of the `database` adapter as well. If not, run
+    /// `cargo run -- jobs:work` next to it.
+    pub in_server: bool,
+    /// How often to look for jobs that other processes have enqueued.
     pub poll_interval_ms: u64,
+    /// For how many seconds running jobs may go on when the process has to stop. After that they
+    /// are left to others.
+    pub shutdown_timeout: u64,
+    /// For how many hours finished jobs are kept in the database. Not at all for 0.
+    pub keep_finished_hours: u32,
 }
 
 impl Default for JobsConfig {
     fn default() -> Self {
-        JobsConfig { adapter: "async".into(), workers: 2, poll_interval_ms: 1000 }
+        JobsConfig {
+            adapter: Adapter::Async,
+            workers: 3,
+            queues: Vec::new(),
+            in_server: true,
+            poll_interval_ms: 1000,
+            shutdown_timeout: 5,
+            keep_finished_hours: 24,
+        }
     }
 }
 

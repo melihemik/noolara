@@ -2,6 +2,7 @@
 //! mailers, storage and ActionCable.
 
 use noolara::config::Config;
+use noolara::jobs::JobStats;
 use noolara::prelude::*;
 use noolara::testing::TestClient;
 use std::path::Path;
@@ -257,9 +258,9 @@ async fn jobs_mail_storage_and_cable() {
 
     app.jobs().set_adapter(noolara::jobs::Adapter::Database);
     app.jobs().perform_later(ArticleCreated { id: 8 }).await.unwrap();
-    assert_eq!(app.jobs().stats().await.unwrap(), (1, 0, 0));
+    assert_eq!(app.jobs().stats().await.unwrap(), JobStats { ready: 1, ..Default::default() });
     assert_eq!(app.jobs().work_off().await.unwrap(), 1);
-    assert_eq!(app.jobs().stats().await.unwrap(), (0, 1, 0));
+    assert_eq!(app.jobs().stats().await.unwrap(), JobStats { finished: 1, ..Default::default() });
     assert_eq!(app.mailer().deliveries().len(), 2);
 
     // Mailer templates.

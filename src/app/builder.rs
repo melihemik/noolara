@@ -21,7 +21,7 @@ use std::sync::atomic::AtomicBool;
 
 /// Builder for an [`App`] (`config/application.rb` + `config/routes.rb`).
 pub struct Application {
-    config: Config,
+    config: Box<Config>,
     router: Router,
     migrations: Vec<Box<dyn Migration>>,
     seeds: Option<SeedFn>,
@@ -31,6 +31,9 @@ pub struct Application {
     i18n_setup: Vec<Box<dyn FnOnce(&mut I18n) + Send>>,
     helpers: Vec<Extension>,
     jobs: crate::jobs::JobRegistry,
+    recurring: Vec<crate::jobs::Recurring>,
+    /// What can't work. [`Application::build`] tells.
+    problems: Vec<Error>,
     channels: crate::cable::ChannelRegistry,
     db: Option<Db>,
 }
@@ -43,7 +46,7 @@ impl Application {
 
     pub fn with_config(config: Config) -> Self {
         Application {
-            config,
+            config: config.into(),
             router: Router::new(),
             migrations: Vec::new(),
             seeds: None,
@@ -53,6 +56,8 @@ impl Application {
             i18n_setup: Vec::new(),
             helpers: Vec::new(),
             jobs: Default::default(),
+            recurring: Vec::new(),
+            problems: Vec::new(),
             channels: Default::default(),
             db: None,
         }
@@ -143,8 +148,33 @@ impl Application {
 
     /// Register a background job type (needed by the `database` adapter and `jobs:work`).
     pub fn job<J: crate::jobs::Job>(mut self) -> Self {
-        self.jobs.register::<J>();
+        self.problems.extend(self.jobs.register::<J>().err());
         self
+    }
+
+    /// Enqueue a job again and again (`config/recurring.yml`).
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # #[derive(Serialize, Deserialize)]
+    /// # struct CleanupJob { days: u32 }
+    /// # impl Job for CleanupJob { async fn perform(self, _: App) -> noolara::Result<()> { Ok(()) } }
+    /// # fn f(app: Application) -> Application {
+    /// app.recurring("every day at 5am", CleanupJob { days: 30 })
+    ///     .recurring("every monday and thursday at 9:30, 17:00", CleanupJob { days: 1 })
+    ///     .recurring("every 10 minutes", CleanupJob { days: 7 })
+    ///     .recurring("30 2 1 * *", CleanupJob { days: 365 }) // as in a crontab
+    /// # }
+    /// ```
+    ///
+    /// Times are in UTC. It's up to the process that does the jobs, and if there are several,
+    /// each time only counts once.
+    pub fn recurring<J: crate::jobs::Job>(mut self, schedule: &str, job: J) -> Self {
+        match crate::jobs::Recurring::new(schedule, &job) {
+            Ok(job) => self.recurring.push(job),
+            Err(problem) => self.problems.push(problem),
+        }
+        self.job::<J>()
     }
 
     /// Register an ActionCable channel.
@@ -164,6 +194,9 @@ impl Application {
         let config = self.config;
         for warning in &config.warnings {
             log::warn!("{warning}");
+        }
+        if let Some(problem) = self.problems.into_iter().next() {
+            return Err(problem);
         }
         config.validate()?;
         let allowed_hosts = AllowedHosts::parse(&config.security.allowed_hosts)?;
@@ -230,12 +263,12 @@ impl Application {
             seeds: self.seeds,
             middleware: self.middleware,
             extensions: self.extensions,
-            jobs: crate::jobs::JobSystem::new(&config, self.jobs),
+            jobs: crate::jobs::JobSystem::new(&config, self.jobs, self.recurring),
             mailer: crate::mailer::Mailer::new(&config),
             cable: crate::cable::Cable::new(self.channels),
             storage: crate::storage::Storage::new(config.path(&config.storage.root)),
             db,
-            config,
+            config: *config,
         }));
         app.0.jobs.attach(&app);
         for initializer in self.initializers {

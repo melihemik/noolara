@@ -145,6 +145,7 @@ impl<'a> Migrator<'a> {
 
     /// Let only one process migrate the database at a time.
     async fn exclusively<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        let work = Box::pin(work);
         let lock = match self.db.dialect() {
             // Every migration locks the whole database anyway.
             Dialect::Sqlite => {
@@ -215,7 +216,7 @@ impl<'a> Migrator<'a> {
         let version: [Value; 1] = [migration.version().into()];
         let body = |db: Db| {
             let (schema, version) = (&schema, &version);
-            async move {
+            Box::pin(async move {
                 let applied = db.scalar::<i64>("SELECT COUNT(*) FROM schema_migrations WHERE version = ?", version).await? > 0;
                 if applied == up {
                     return Ok(false);
@@ -230,7 +231,7 @@ impl<'a> Migrator<'a> {
                     db.execute("DELETE FROM schema_migrations WHERE version = ?", version).await?;
                 }
                 Ok(true)
-            }
+            })
         };
         if rebuilds && !self.db.in_transaction() {
             return without_foreign_keys(self.db, |db| async move { db.transaction(body).await }).await;

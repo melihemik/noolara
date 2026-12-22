@@ -156,12 +156,12 @@ impl<M> Query<M> {
     }
 
     async fn by<K: FromRow, V: FromValue>(&self, db: &Db, columns: &str, value: String) -> Result<Vec<(K, V)>> {
-        let mut query = self.relation.clone();
+        let mut query = Relation::clone(&self.relation);
         query.lock = None;
         query.group = query.expressions(columns);
         query.select = query.group.clone();
         query.select.push(Expr::Raw(value));
-        let grouped = Query::<M> { relation: query, _model: std::marker::PhantomData };
+        let grouped = Query::<M>::from(query);
         let query = if grouped.relation.order.is_empty() { grouped.order_by_groups() } else { grouped };
         let split = |row: Row| {
             let columns = row.columns().to_vec();

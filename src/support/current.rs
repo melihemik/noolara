@@ -18,17 +18,26 @@
 //! Every request and every job starts without values. Tasks started with `tokio::spawn` don't
 //! see them.
 
+use crate::app::App;
 use crate::i18n::I18n;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
-use std::future::Future;
+use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
+/// What a scope starts with.
+#[derive(Clone)]
+pub(crate) struct Surroundings {
+    pub app: Option<App>,
+    pub i18n: Arc<I18n>,
+    pub locale: String,
+    pub id: Option<Arc<str>>,
+}
+
 struct Current {
-    i18n: Arc<I18n>,
-    locale: String,
-    id: Option<Arc<str>>,
+    surroundings: Surroundings,
     statistics: Statistics,
     panicked_at: Option<(String, usize)>,
     values: HashMap<TypeId, Box<dyn Any + Send>>,
@@ -59,19 +68,28 @@ fn with<T>(f: impl FnOnce(&mut Current) -> T) -> Option<T> {
 
 /// Run a future with room for values of its own. Requests and jobs have it already; this is for
 /// scripts and tests.
-pub async fn scope<F: Future>(future: F) -> F::Output {
-    let (i18n, locale) = translations();
-    scope_with(i18n, locale, id(), future).await
+pub fn scope<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    scope_with(surroundings(), future)
 }
 
-pub(crate) async fn scope_with<F: Future>(i18n: Arc<I18n>, locale: String, id: Option<Arc<str>>, future: F) -> F::Output {
-    let current = Current { i18n, locale, id, statistics: Statistics::default(), panicked_at: None, values: HashMap::new() };
-    CURRENT.scope(Mutex::new(current), future).await
+pub(crate) fn scope_with<F: Future>(surroundings: Surroundings, future: F) -> impl Future<Output = F::Output> {
+    let current = Current { surroundings, statistics: Statistics::default(), panicked_at: None, values: HashMap::new() };
+    CURRENT.scope(Mutex::new(current), future)
+}
+
+fn surroundings() -> Surroundings {
+    let default = || Surroundings { app: None, i18n: DEFAULT_I18N.clone(), locale: "en".into(), id: None };
+    with(|c| c.surroundings.clone()).unwrap_or_else(default)
+}
+
+/// The app that the current request or job belongs to.
+pub(crate) fn app() -> Option<App> {
+    with(|c| c.surroundings.app.clone()).flatten()
 }
 
 /// The id of the request, which is also in its log lines and its `X-Request-Id` header.
 pub fn id() -> Option<Arc<str>> {
-    with(|c| c.id.clone()).flatten()
+    with(|c| c.surroundings.id.clone()).flatten()
 }
 
 /// How many statements and how much time the current request or job has needed so far.
@@ -89,6 +107,24 @@ pub fn id() -> Option<Arc<str>> {
 /// ```
 pub fn statistics() -> Statistics {
     with(|c| c.statistics).unwrap_or_default()
+}
+
+/// `12.3ms (Views: 3.1ms | Database: 1.2ms, 4 queries)`
+pub(crate) fn summary(elapsed: Duration) -> String {
+    let milliseconds = |time: Duration| format!("{:.1}ms", time.as_secs_f64() * 1000.0);
+    let done = statistics();
+    let mut parts = Vec::new();
+    if !done.view_time.is_zero() {
+        parts.push(format!("Views: {}", milliseconds(done.view_time)));
+    }
+    if done.queries > 0 {
+        let queries = if done.queries == 1 { "query" } else { "queries" };
+        parts.push(format!("Database: {}, {} {queries}", milliseconds(done.query_time), done.queries));
+    }
+    match parts.is_empty() {
+        true => milliseconds(elapsed),
+        false => format!("{} ({})", milliseconds(elapsed), parts.join(" | ")),
+    }
 }
 
 pub(crate) fn count_query(time: Duration) {
@@ -131,7 +167,8 @@ pub fn take<T: 'static>() -> Option<T> {
 
 /// The application's translations and the current locale; built-in English outside of a request.
 pub(crate) fn translations() -> (Arc<I18n>, String) {
-    with(|c| (c.i18n.clone(), c.locale.clone())).unwrap_or_else(|| (DEFAULT_I18N.clone(), "en".into()))
+    let Surroundings { i18n, locale, .. } = surroundings();
+    (i18n, locale)
 }
 
 /// The language of the current request or job.
@@ -139,8 +176,31 @@ pub fn locale() -> String {
     translations().1
 }
 
+/// The same, or none outside of requests and jobs.
+pub(crate) fn locale_here() -> Option<String> {
+    with(|c| c.surroundings.locale.clone())
+}
+
 pub(crate) fn set_locale(locale: &str) {
-    with(|c| c.locale = locale.to_string());
+    with(|c| c.surroundings.locale = locale.to_string());
+}
+
+/// See [`crate::i18n::with_locale`].
+pub(crate) async fn with_locale<F: Future>(locale: &str, work: F) -> F::Output {
+    let mut locale = locale.to_string();
+    if locale_here().is_none() {
+        return scope_with(Surroundings { locale, ..surroundings() }, work).await;
+    }
+    // Others may run in between, as with `join!`.
+    let mut work = pin!(work);
+    poll_fn(|cx| {
+        in_locale(&locale.clone(), || {
+            let poll = work.as_mut().poll(cx);
+            locale = self::locale();
+            poll
+        })
+    })
+    .await
 }
 
 /// Run something in another language than that of the request.
@@ -150,11 +210,11 @@ pub(crate) fn in_locale<T>(locale: &str, f: impl FnOnce() -> T) -> T {
     impl Drop for Back {
         fn drop(&mut self) {
             if let Some(locale) = self.0.take() {
-                with(|c| c.locale = locale);
+                with(|c| c.surroundings.locale = locale);
             }
         }
     }
-    let _back = Back(with(|c| std::mem::replace(&mut c.locale, locale.to_string())));
+    let _back = Back(with(|c| std::mem::replace(&mut c.surroundings.locale, locale.to_string())));
     f()
 }
 

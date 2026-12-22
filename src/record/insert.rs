@@ -112,28 +112,53 @@ pub(crate) async fn insert_all<M: Model>(db: &Db, records: Vec<M>, conflict: Con
         used.push(0);
     }
     let names: Vec<&'static str> = used.iter().map(|i| first[*i].0).collect();
+    let take = |mut row: Vec<(&'static str, Value)>| used.iter().map(|i| std::mem::replace(&mut row[*i].1, Value::Null)).collect();
+    let rows: Vec<Vec<Value>> = rows.into_iter().map(take).collect();
+    let null = if db.dialect() == Dialect::Sqlite { "NULL" } else { "DEFAULT" };
+    insert_rows(db, M::table_name(), &names, &rows, null, |sql| write_conflict::<M>(sql, &names, conflict)).await
+}
+
+/// Insert rows that have a value for each of these columns. `null` is written for missing ones,
+/// and `end` completes the statement.
+pub(super) async fn insert_rows(
+    db: &Db,
+    table: &str,
+    columns: &[&str],
+    rows: &[Vec<Value>],
+    null: &str,
+    end: impl Fn(&mut Sql) + Send + Sync,
+) -> Result<()> {
+    let statement = |rows: &[Vec<Value>]| {
+        let mut sql = Sql::new(db.dialect());
+        sql.push("INSERT INTO ").name(table).push(" (").list(columns, ", ", |sql, column| {
+            sql.name(column);
+        });
+        sql.push(") VALUES ").list(rows, ", ", |sql, row| {
+            sql.push("(").list(row, ", ", |sql, value| {
+                if value.is_null() {
+                    sql.push(null)
+                } else {
+                    sql.bind(value)
+                };
+            });
+            sql.push(")");
+        });
+        end(&mut sql);
+        sql.finish()
+    };
     // Databases limit the number of parameters of a statement; SQLite's limit is the lowest.
-    let size = (30_000 / used.len()).max(1);
-    let (rows, used, names) = (&rows, &used, &names);
+    let size = (30_000 / columns.len().max(1)).max(1);
+    if rows.len() <= size {
+        if !rows.is_empty() {
+            let (sql, params) = statement(rows);
+            db.execute(&sql, &params).await?;
+        }
+        return Ok(());
+    }
+    let statement = &statement;
     db.join_transaction(|tx| async move {
-        for chunk in rows.chunks(size) {
-            let mut sql = Sql::new(tx.dialect());
-            sql.push("INSERT INTO ").name(M::table_name()).push(" (").list(names, ", ", |sql, column| {
-                sql.name(column);
-            });
-            sql.push(") VALUES ").list(chunk, ", ", |sql, row| {
-                sql.push("(").list(used, ", ", |sql, i| match &row[*i].1 {
-                    Value::Null if tx.dialect() != Dialect::Sqlite => {
-                        sql.push("DEFAULT");
-                    }
-                    value => {
-                        sql.bind(value);
-                    }
-                });
-                sql.push(")");
-            });
-            write_conflict::<M>(&mut sql, names, conflict);
-            let (sql, params) = sql.finish();
+        for rows in rows.chunks(size) {
+            let (sql, params) = statement(rows);
             tx.execute(&sql, &params).await?;
         }
         Ok(())

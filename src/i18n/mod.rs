@@ -18,6 +18,7 @@ use crate::support::{current, humanize};
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::Path;
 
 const BUILT_IN: [&str; 2] = [include_str!("locales/en.yml"), include_str!("locales/tr.yml")];
@@ -309,6 +310,24 @@ pub fn t(key: &str, vars: &[(&str, &str)]) -> String {
 /// The locale of the current request or job.
 pub fn locale() -> String {
     current::translations().1
+}
+
+/// Run something in another language (`I18n.with_locale`), for example to write to somebody who
+/// speaks another one than the visitor.
+///
+/// ```
+/// use noolara::i18n;
+/// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+///
+/// i18n::with_locale("tr", async {
+///     assert_eq!(i18n::locale(), "tr");
+/// })
+/// .await;
+/// assert_eq!(i18n::locale(), "en");
+/// # });
+/// ```
+pub async fn with_locale<F: Future>(locale: &str, work: F) -> F::Output {
+    current::with_locale(locale, work).await
 }
 
 /// A message from `errors.messages` in the current locale.
