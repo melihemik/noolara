@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width">
+  <title>{% if name %}{{ name }} &ndash; {% endif %}Mails</title>
+  <style>
+    :root { color-scheme: light dark; --box: light-dark(#f4f4f5, #27272a); --line: light-dark(#d4d4d8, #3f3f46); }
+    * { box-sizing: border-box; }
+    body { display: flex; flex-wrap: wrap; font: 16px/1.5 system-ui, sans-serif; margin: 0; min-height: 100vh; }
+    a { color: light-dark(#1d4ed8, #93c5fd); }
+    nav { background: var(--box); flex: 1 0 14rem; padding: 1rem; }
+    nav h1 { font-size: 1.1rem; margin: 0 0 .5rem; }
+    ul { list-style: none; margin: 0; padding: 0; }
+    main { display: flex; flex: 999 1 30rem; flex-direction: column; min-width: 0; padding: 1rem; }
+    dl { display: grid; gap: .1rem 1rem; grid-template-columns: max-content 1fr; margin: 0 0 1rem; }
+    dt { opacity: .65; }
+    dd { margin: 0; overflow-wrap: anywhere; }
+    .choices { border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: .25rem 1rem; padding-bottom: .5rem; }
+    .choices span { margin-left: auto; }
+    [aria-current] { color: inherit; font-weight: 600; text-decoration: none; }
+    iframe { background: #fff; border: 0; color-scheme: light; flex: 1; min-height: 70vh; width: 100%; }
+    pre { margin: 1rem 0; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+    code { background: var(--box); border-radius: .25rem; padding: .1rem .3rem; }
+  </style>
+</head>
+<body>
+  <nav>
+    <h1>Mails</h1>
+    <ul>
+      {%- for preview, url in previews %}
+      <li><a href="{{ url }}"{% if preview == name %} aria-current="page"{% endif %}>{{ preview }}</a></li>
+      {%- endfor %}
+    </ul>
+  </nav>
+  <main>
+    {%- if name %}
+    <dl>
+      {%- for header, value in headers %}
+      <dt>{{ header }}</dt><dd>{{ value }}</dd>
+      {%- endfor %}
+      {%- if files %}
+      <dt>Attachments</dt><dd>{% for file in files %}<a href="{{ file.url }}">{{ file.name }}</a> ({{ file.size }}){% if not loop.last %}, {% endif %}{% endfor %}</dd>
+      {%- endif %}
+    </dl>
+    <div class="choices">
+      {%- for choice, url in parts %}
+      <a href="{{ url }}"{% if choice == part %} aria-current="true"{% endif %}>{{ {"html": "HTML", "text": "Text", "source": "Source"}[choice] }}</a>
+      {%- endfor %}
+      <span>
+        {%- for choice, url in locales %}
+        <a href="{{ url }}"{% if choice == locale %} aria-current="true"{% endif %}>{{ choice }}</a>
+        {%- endfor %}
+      </span>
+    </div>
+    {%- if part == "html" %}
+    <iframe src="{{ frame }}" title="{{ name }}"></iframe>
+    {%- else %}
+    <pre>{{ content }}</pre>
+    {%- endif %}
+    {%- elif previews %}
+    <p>Choose a mail to see what it looks like.</p>
+    {%- else %}
+    <p>There are no previews yet. Add them to the application:</p>
+    <pre><code>app.mail_preview("user_mailer/welcome", |_app| async { UserMailer::welcome("Ada") })</code></pre>
+    {%- endif %}
+  </main>
+</body>
+</html>

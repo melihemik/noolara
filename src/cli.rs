@@ -236,7 +236,7 @@ async fn run_app_command(app: &App, command: &str, rest: &[String]) -> Result<()
             println!("Application root         {}", c.root.display());
             println!("Database                 {}", if c.database.url.is_empty() { "(none)".into() } else { redact_url(&c.database.url) });
             println!("Job adapter              {:?}", c.jobs.adapter);
-            println!("Mail delivery            {}", c.mailer.delivery_method);
+            println!("Mail delivery            {:?}", c.mailer.delivery_method);
             println!("Routes                   {}", app.routes().routes().len());
             Ok(())
         }

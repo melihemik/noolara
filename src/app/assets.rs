@@ -60,9 +60,10 @@ impl Assets {
     }
 
     /// `asset_path("application.css")`: `/assets/application.css?v=1a2b3c4d`. Paths from the root
-    /// (`/logo.png` in `public/`) and URLs stay as they are.
+    /// (`/logo.png` in `public/`) and URLs stay as they are, and so do files in mails
+    /// (`cid:logo.png`).
     pub fn path(&self, name: &str) -> String {
-        if name.starts_with('/') || name.contains("://") || name.starts_with("data:") {
+        if name.starts_with('/') || name.contains("://") || name.starts_with("data:") || name.starts_with("cid:") {
             return name.to_string();
         }
         let version = self.digest(name).map(|digest| format!("?v={digest}")).unwrap_or_default();
@@ -124,7 +125,7 @@ mod tests {
         let version = format!("/assets/icons/a.svg?v={}", &sha256_hex("one")[..8]);
         assert_eq!(assets.path("icons/a.svg"), version);
         assert_eq!(assets.path("missing.css"), "/assets/missing.css");
-        for untouched in ["/logo.png", "https://cdn.com/a.js", "//cdn.com/a.js", "data:image/png;base64,x"] {
+        for untouched in ["/logo.png", "https://cdn.com/a.js", "//cdn.com/a.js", "data:image/png;base64,x", "cid:logo.png"] {
             assert_eq!(assets.path(untouched), untouched);
         }
         for outside in ["../outside.txt", "icons/../../outside.txt", "/etc/passwd", "", "icons"] {

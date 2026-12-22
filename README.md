@@ -62,7 +62,7 @@ cargo run --example ping_api --features mongodb  # real MongoDB ping
 | I18n | YAML/TOML/JSON locales, interpolation, pluralization, `l()` dates; English and Turkish built in |
 | Rails.cache | `Cache` (memory/null) with `fetch`, `increment`, TTLs |
 | ActiveJob | `Job` trait; `async`, `inline`, `database` (persistent queue, `jobs:work`) and `test` adapters with retries |
-| ActionMailer | `Mail`, templates in `app/views/<mailer>/`, `deliver`/`deliver_later`; `log`, `test`, `file`, `smtp` |
+| ActionMailer | `Mail`, templates in `app/views/<mailer>/`, `deliver_now`/`deliver_later`, attachments, previews at `/noolara/mailers`, interceptors; `log`, `test`, `file`, `smtp` or your own delivery |
 | ActionCable / Turbo | `Channel` trait speaking `actioncable-v1-json`; `turbo_stream_from`, `TurboStream` responses and broadcasts |
 | ActiveStorage | Disk service with blobs, attachments and signed URLs |
 | Credentials | `config/credentials.toml.enc` + `config/master.key`, `credentials:edit` |
@@ -226,15 +226,14 @@ Helpers include `link_to`, `button_to`, `mail_to`, `image_tag`, `asset_path`,
 struct WelcomeJob { user_id: i64 }
 
 impl Job for WelcomeJob {
-    async fn perform(self, app: App) -> noolara::Result<()> {
-        let mail = app.mailer().compose(&app, "user_mailer/welcome", context! { id => self.user_id })?
-            .to("ada@example.com")
-            .subject("Welcome!");
-        app.mailer().deliver(mail).await
+    async fn perform(self, _app: App) -> noolara::Result<()> {
+        // app/views/user_mailer/welcome.html and app/views/user_mailer/welcome.text
+        let mail = Mail::render("user_mailer/welcome", context! { id => self.user_id })?;
+        mail.to("ada@example.com").subject("Welcome!").deliver_now().await
     }
 }
 
-c.app().jobs().perform_later(WelcomeJob { user_id: 1 }).await?;
+WelcomeJob { user_id: 1 }.perform_later().await?;
 c.app().cable().broadcast("chat_1", &serde_json::json!({ "text": "hi" }));
 let blob = c.app().storage().upload(c.db()?, c.file("post[cover]").unwrap()).await?;
 ```
@@ -254,11 +253,13 @@ async fn creating_a_post() {
 ## Configuration
 
 Settings are layered: built-in environment defaults → `config/settings.toml` →
-`config/environments/<env>.toml` → environment variables (`DATABASE_URL`,
-`SECRET_KEY_BASE`, `HOST`, `PORT`, `WEB_CONCURRENCY`). The environment comes from
+`config/environments/<env>.toml` → the credentials → environment variables (`DATABASE_URL`,
+`SECRET_KEY_BASE`, `HOST`, `PORT`, `WEB_CONCURRENCY`, and for any other setting its path:
+`NOOLARA__MAILER__SMTP__PASSWORD`). The environment comes from
 `NOOLARA_ENV` (`development`, `test`, `production`). Secrets belong in encrypted
-credentials (`cargo run -- credentials:edit`), unlocked by `config/master.key` or
-`NOOLARA_MASTER_KEY`.
+credentials (`cargo run -- credentials:edit`), which `config/master.key` or
+`NOOLARA_MASTER_KEY` unlocks. There, `[mailer.smtp] password = "..."` is the setting of that
+name.
 
 ```toml
 app_name = "Blog"

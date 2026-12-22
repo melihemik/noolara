@@ -78,10 +78,6 @@ fn build(page: &RenderState, route: &str, positional: Vec<String>, named: Vec<(S
     page.services.routes.build_path(route, &PathArgs { positional, named, defaults }).map_err(|e| error(e.to_string()))
 }
 
-fn absolute(page: &RenderState, path: String) -> String {
-    if path.starts_with('/') && !path.starts_with("//") { format!("{}{path}", page.base_url) } else { path }
-}
-
 fn route_helper(state: &State, route: &str, is_url: bool, args: &[Value]) -> Result<String, Error> {
     let (positional, kwargs): (&[Value], Kwargs) = from_args(args)?;
     let mut named = Vec::new();
@@ -90,7 +86,7 @@ fn route_helper(state: &State, route: &str, is_url: bool, args: &[Value]) -> Res
     }
     let page = RenderState::of(state)?;
     let path = build(&page, route, positional.iter().map(param_of).collect::<Result<_, _>>()?, named)?;
-    Ok(if is_url { absolute(&page, path) } else { path })
+    Ok(if is_url { page.absolute(path) } else { page.reachable(path) })
 }
 
 /// Where something is: a URL is itself, a record has a route of its own, and `["admin", post]`
@@ -125,7 +121,7 @@ fn url_of_all(page: &RenderState, parts: &[Value]) -> Result<String, Error> {
             None => names.push(text_of(part)),
         }
     }
-    build(page, &names.join("_"), args, Vec::new())
+    build(page, &names.join("_"), args, Vec::new()).map(|path| page.reachable(path))
 }
 
 /// `url_for(post)`, `url_for(["admin", post], only_path=false)`
@@ -134,7 +130,7 @@ fn url_for(state: &State, target: Value, kwargs: Kwargs) -> Result<String, Error
     let url = url_of(&page, &target)?;
     let only_path = kwargs.get::<Option<bool>>("only_path")?.unwrap_or(true);
     kwargs.assert_all_used()?;
-    Ok(if only_path { url } else { absolute(&page, url) })
+    Ok(if only_path { url } else { page.absolute(url) })
 }
 
 /// The page that the visitor comes from, if it is one of this site: `link_to("Back", back_url())`.

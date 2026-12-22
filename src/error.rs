@@ -123,6 +123,11 @@ pub enum Error {
     #[error("Database error: {0}")]
     Database(sqlx::Error),
 
+    /// A mail that can't be sent, now or later: something is wrong with it, or the server of the
+    /// recipient doesn't take it -> 500
+    #[error("The mail can't be delivered: {0}")]
+    Undeliverable(String),
+
     #[error("Migration error: {0}")]
     Migration(String),
 
@@ -226,6 +231,7 @@ impl Error {
             Error::AfterCommit(_) => "after_commit",
             Error::StatementInvalid { .. } => "statement_invalid",
             Error::Database(_) => "database_error",
+            Error::Undeliverable(_) => "undeliverable",
             Error::Migration(_) => "migration_error",
             Error::Template(_) => "template_error",
             Error::Config(_) => "config_error",

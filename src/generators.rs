@@ -764,7 +764,7 @@ fn mailer(g: &Gen, name: &str, methods: &[String]) -> Result<()> {
     for m in methods {
         let m = underscore(m);
         src.push_str(&format!(
-            "    /// Deliver with `app.mailer().deliver_later(&app, {class}::{m}(&app, \"to@example.org\")?).await`.\n    pub fn {m}(app: &App, to: &str) -> noolara::Result<Mail> {{\n        let greeting = \"Hi\";\n        Ok(app.mailer().compose(app, \"{file}/{m}\", context! {{ greeting }})?.to(to).subject(\"{}\"))\n    }}\n\n",
+            "    /// Send it with `{class}::{m}(\"to@example.org\")?.deliver_later().await?`. Its subject is the\n    /// translation of `{file}.{m}.subject`, or \"{}\".\n    pub fn {m}(to: &str) -> noolara::Result<Mail> {{\n        let greeting = \"Hi\";\n        Ok(Mail::render(\"{file}/{m}\", context! {{ greeting }})?.to(to))\n    }}\n\n",
             humanize(&m)
         ));
         g.create(

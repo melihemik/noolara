@@ -805,7 +805,7 @@ impl Model for Signup {
     async fn after_create_commit(&self, _db: &Db) -> noolara::Result<()> {
         let app = App::current()?;
         let subject = app.i18n().t(&noolara::i18n::locale(), "welcome", &[]);
-        app.mailer().deliver(app.mailer().mail().to(&self.email).subject(subject).text("Hi")).await
+        Mail::new().to(&self.email).subject(subject).text("Hi").deliver_now().await
     }
 }
 

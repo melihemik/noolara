@@ -330,6 +330,21 @@ pub async fn with_locale<F: Future>(locale: &str, work: F) -> F::Output {
     current::with_locale(locale, work).await
 }
 
+/// The same as [`with_locale`] for code that isn't async, such as the functions of a mailer.
+///
+/// ```no_run
+/// # use noolara::prelude::*;
+/// use noolara::i18n::in_locale;
+///
+/// # struct User { email: String, locale: String }
+/// fn welcome(user: &User) -> noolara::Result<Mail> {
+///     in_locale(&user.locale, || Ok(Mail::render("user_mailer/welcome", context! {})?.to(&user.email)))
+/// }
+/// ```
+pub fn in_locale<T>(locale: &str, work: impl FnOnce() -> T) -> T {
+    current::in_locale(locale, work)
+}
+
 /// A message from `errors.messages` in the current locale.
 pub(crate) fn error_message(kind: &str, vars: &[(&str, &str)]) -> String {
     let (i18n, locale) = current::translations();

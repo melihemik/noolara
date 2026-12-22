@@ -13,9 +13,7 @@ pub(super) fn register(env: &mut Environment<'static>) {
     {
         env.add_function(format!("{name}_path"), move |state: &State, file: Value| path_of(state, &file, extension));
         env.add_function(format!("{name}_url"), move |state: &State, file: Value| {
-            let path = path_of(state, &file, extension)?;
-            let page = RenderState::of(state)?;
-            Ok::<_, Error>(if path.starts_with('/') && !path.starts_with("//") { format!("{}{path}", page.base_url) } else { path })
+            Ok::<_, Error>(RenderState::of(state)?.absolute(path_of(state, &file, extension)?))
         });
     }
     env.add_function("stylesheet_link_tag", stylesheet_link_tag);
@@ -49,7 +47,8 @@ fn path_of(state: &State, file: &Value, extension: &str) -> Result<String, Error
     if !file_name.ends_with(extension) && !name.contains("://") && !name.starts_with("//") {
         name.push_str(extension);
     }
-    Ok(RenderState::of(state)?.services.assets.path(&name))
+    let page = RenderState::of(state)?;
+    Ok(page.reachable(page.services.assets.path(&name)))
 }
 
 /// Attributes for a script or style: `nonce=true` is the nonce of the page.

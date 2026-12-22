@@ -92,7 +92,7 @@ struct ArticleCreated {
 
 impl Job for ArticleCreated {
     async fn perform(self, app: App) -> noolara::Result<()> {
-        let mail = app.mailer().mail().to("editor@example.com").subject(format!("Article {} created", self.id)).text("New article");
+        let mail = Mail::new().to("editor@example.com").subject(format!("Article {} created", self.id)).text("New article");
         app.mailer().deliver(mail).await
     }
 }
@@ -262,14 +262,6 @@ async fn jobs_mail_storage_and_cable() {
     assert_eq!(app.jobs().work_off().await.unwrap(), 1);
     assert_eq!(app.jobs().stats().await.unwrap(), JobStats { finished: 1, ..Default::default() });
     assert_eq!(app.mailer().deliveries().len(), 2);
-
-    // Mailer templates.
-    write(dir.path(), "app/views/user_mailer/welcome.text", "Hi {{ name }}!");
-    write(dir.path(), "app/views/user_mailer/welcome.html", "<p>Hi {{ name }}!</p>");
-    write(dir.path(), "app/views/layouts/mailer.html", "<html><body>{{ content }}</body></html>");
-    let mail = app.mailer().compose(&app, "user_mailer/welcome", context! { name => "Ada" }).unwrap().to("ada@example.com");
-    assert_eq!(mail.text_body.as_deref(), Some("Hi Ada!"));
-    assert_eq!(mail.html_body.as_deref(), Some("<html><body><p>Hi Ada!</p></body></html>"));
 
     // Storage: upload, attach, serve through a signed URL.
     let storage = app.storage();

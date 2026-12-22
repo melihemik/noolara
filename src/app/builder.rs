@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 use crate::http::Response;
 use crate::http::network::TrustedProxies;
 use crate::i18n::I18n;
+use crate::mailer::Mail;
 use crate::record::{Db, Migration};
 use crate::routing::Router;
 use crate::security::{KeyGenerator, MessageEncryptor, MessageVerifier};
@@ -35,6 +36,7 @@ pub struct Application {
     /// What can't work. [`Application::build`] tells.
     problems: Vec<Error>,
     channels: crate::cable::ChannelRegistry,
+    mail: crate::mailer::Hooks,
     db: Option<Db>,
 }
 
@@ -55,10 +57,11 @@ impl Application {
             initializers: Vec::new(),
             i18n_setup: Vec::new(),
             helpers: Vec::new(),
-            jobs: Default::default(),
+            jobs: crate::jobs::JobRegistry::new(),
             recurring: Vec::new(),
             problems: Vec::new(),
             channels: Default::default(),
+            mail: Default::default(),
             db: None,
         }
     }
@@ -177,6 +180,58 @@ impl Application {
         self.job::<J>()
     }
 
+    /// Change mails before they are delivered (`register_interceptor`), or hold them back with
+    /// `None`. On a server for tests, for example:
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # fn f(app: Application) -> Application {
+    /// app.intercept_mail(|mail| Some(Mail { to: vec!["team@example.com".into()], cc: vec![], bcc: vec![], ..mail }))
+    /// # }
+    /// ```
+    pub fn intercept_mail(mut self, f: impl Fn(Mail) -> Option<Mail> + Send + Sync + 'static) -> Self {
+        self.mail.interceptors.push(Box::new(f));
+        self
+    }
+
+    /// Hear about mails that were delivered (`register_observer`).
+    pub fn observe_mail(mut self, f: impl Fn(&Mail) + Send + Sync + 'static) -> Self {
+        self.mail.observers.push(Box::new(f));
+        self
+    }
+
+    /// Deliver mails yourself, for example with the API of a service. That's what
+    /// `mailer.delivery_method = "custom"` does.
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # async fn post_to_service(message: String) -> noolara::Result<()> { Ok(()) }
+    /// # fn f(app: Application) -> Application {
+    /// app.deliver_mail_with(|mail| async move { post_to_service(mail.to_rfc822()?).await })
+    /// # }
+    /// ```
+    ///
+    /// [`Error::Undeliverable`] means that there is no use in trying again.
+    pub fn deliver_mail_with<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(Mail) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.mail.delivery = Some(Arc::new(move |mail| Box::pin(f(mail))));
+        self
+    }
+
+    /// Show what a mail looks like at `/noolara/mailers`. What the function saves in the database
+    /// is undone. See [previews](crate::mailer#previews).
+    pub fn mail_preview<F, Fut>(mut self, name: &str, f: F) -> Self
+    where
+        F: Fn(App) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Mail>> + Send + 'static,
+    {
+        self.mail.previews.push(crate::mailer::preview::Preview::new(name, f));
+        self
+    }
+
     /// Register an ActionCable channel.
     pub fn channel<C: crate::cable::Channel>(mut self) -> Self {
         self.channels.register::<C>();
@@ -247,9 +302,13 @@ impl Application {
             extensions: self.helpers,
         };
 
-        let app = App(Arc::new(AppInner {
+        let mailer = crate::mailer::Mailer::new(&config, self.mail)?;
+        let views = ViewEngine::new(&config, services);
+
+        // The parts that need the whole app get to know it before it's complete.
+        let app = App(Arc::new_cyclic(|app| AppInner {
             routes,
-            views: ViewEngine::new(&config, services),
+            views,
             assets,
             i18n,
             cache,
@@ -263,14 +322,13 @@ impl Application {
             seeds: self.seeds,
             middleware: self.middleware,
             extensions: self.extensions,
-            jobs: crate::jobs::JobSystem::new(&config, self.jobs, self.recurring),
-            mailer: crate::mailer::Mailer::new(&config),
+            jobs: crate::jobs::JobSystem::new(&config, self.jobs, self.recurring, app.clone()),
+            mailer: mailer.of_app(app.clone()),
             cable: crate::cable::Cable::new(self.channels),
             storage: crate::storage::Storage::new(config.path(&config.storage.root)),
             db,
             config: *config,
         }));
-        app.0.jobs.attach(&app);
         for initializer in self.initializers {
             initializer(&app);
         }

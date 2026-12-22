@@ -104,9 +104,7 @@ impl App {
             headers,
             request_id => c.request_id(),
         };
-        let mut env = minijinja::Environment::new();
-        env.set_formatter(crate::view::write_value);
-        let page = env.render_named_str("debug_page.html", DEBUG_PAGE, data);
+        let page = crate::view::render_own("debug_page.html", DEBUG_PAGE, data);
         Response::html(page.unwrap_or_else(|e| format!("<pre>{}\n{}</pre>", escape_html(&error.to_string()), escape_html(&e.to_string()))))
             .with_header("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'")
     }

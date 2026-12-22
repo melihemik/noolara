@@ -46,6 +46,7 @@ serde_yaml = "0.9"
 toml = "0.8"
 form_urlencoded = "1"
 percent-encoding = "2"
+idna = "1"
 
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "chrono", "json", "rust_decimal", "uuid"] }
 rust_decimal = "1"
@@ -67,7 +68,7 @@ rand = "0.8"
 subtle = "2"
 hex = "0.4"
 
-lettre = { version = "0.11", optional = true, default-features = false, features = ["tokio1", "smtp-transport", "builder", "tokio1-rustls-tls"] }
+lettre = { version = "0.11", optional = true, default-features = false, features = ["tokio1", "smtp-transport", "pool", "tokio1-rustls-tls"] }
 mongodb = { version = "3", optional = true }
 
 [dev-dependencies]

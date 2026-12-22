@@ -42,6 +42,8 @@ pub(crate) struct RenderState {
     pub variant: Option<String>,
     /// `https://example.com`, for URLs.
     pub base_url: String,
+    /// Whether the page is shown elsewhere, as mails are, where paths lead nowhere.
+    pub is_mail: bool,
     /// The variables that partials see as well.
     pub base: OnceLock<Value>,
     content_for: Mutex<HashMap<String, String>>,
@@ -81,6 +83,16 @@ impl RenderState {
         policy.contains("{nonce}").then(|| c.csp_nonce())
     }
 
+    /// The URL for a path.
+    pub fn absolute(&self, path: String) -> String {
+        if path.starts_with('/') && !path.starts_with("//") { format!("{}{path}", self.base_url) } else { path }
+    }
+
+    /// The path itself, or in mails its URL.
+    pub fn reachable(&self, path: String) -> String {
+        if self.is_mail { self.absolute(path) } else { path }
+    }
+
     pub fn content_for(&self) -> MutexGuard<'_, HashMap<String, String>> {
         lock(&self.content_for)
     }
@@ -110,7 +122,7 @@ impl RenderState {
 
 /// Write the value of `{{ ... }}`: nothing for `none`, `true` and `false` in small letters, and in
 /// HTML only what is needed escaped, so that addresses stay legible.
-pub(crate) fn write_value(out: &mut Output, state: &State, value: &Value) -> std::result::Result<(), minijinja::Error> {
+fn write_value(out: &mut Output, state: &State, value: &Value) -> std::result::Result<(), minijinja::Error> {
     let is_html = matches!(state.auto_escape(), AutoEscape::Html) && !value.is_safe();
     let written = match value.kind() {
         _ if matches!(state.auto_escape(), AutoEscape::Json) => return escape_formatter(out, state, value),
@@ -122,6 +134,13 @@ pub(crate) fn write_value(out: &mut Output, state: &State, value: &Value) -> std
         _ => return escape_formatter(out, state, value),
     };
     written.map_err(minijinja::Error::from)
+}
+
+/// Render a page of the framework itself.
+pub(crate) fn render_own(name: &str, source: &str, data: Value) -> Result<String> {
+    let mut environment = Environment::new();
+    environment.set_formatter(write_value);
+    Ok(environment.render_named_str(name, source, data)?)
 }
 
 /// A rendered template and its format.
@@ -231,18 +250,21 @@ pub struct ViewEngine {
     default_layout: String,
     /// For URLs in pages that aren't rendered for a request.
     default_base_url: String,
+    env: String,
+    app_name: String,
 }
 
 impl ViewEngine {
     pub(crate) fn new(config: &Config, services: Services) -> Self {
-        let host = config.mailer.default_url_host.trim_end_matches('/');
         ViewEngine {
             dir: config.path(&config.views.path),
             reload: config.views.reload,
             templates: OnceLock::new(),
             services: Arc::new(services),
             default_layout: config.views.default_layout.clone(),
-            default_base_url: if host.contains("://") { host.to_string() } else { format!("https://{host}") },
+            default_base_url: config.default_base_url(),
+            env: config.env.to_string(),
+            app_name: config.app_name.clone(),
         }
     }
 
@@ -305,6 +327,7 @@ impl ViewEngine {
             locale,
             variant: request.and_then(|c| c.variant()),
             base_url: request.map_or_else(|| self.default_base_url.clone(), |c| c.request().base_url()),
+            is_mail: false,
             request: request.cloned(),
             base: OnceLock::new(),
             content_for: Mutex::default(),
@@ -339,9 +362,28 @@ impl ViewEngine {
         layout: Option<&str>,
         locale: &str,
     ) -> Result<String> {
+        self.render_alone(self.page(None, locale.to_string()), template, format, data, layout)
+    }
+
+    /// Render a part of a mail, or nothing if it has no such template.
+    pub(crate) fn render_mail(&self, template: &str, format: &str, data: &Value, locale: &str) -> Result<Option<String>> {
+        let page = RenderState { is_mail: true, ..self.page(None, locale.to_string()) };
+        if page.templates.file(template, format, locale, None).is_none() {
+            return Ok(None);
+        }
+        self.render_alone(page, template, format, data, Some("mailer")).map(Some)
+    }
+
+    fn render_alone<S: Serialize>(
+        &self,
+        page: RenderState,
+        template: &str,
+        format: &str,
+        data: &S,
+        layout: Option<&str>,
+    ) -> Result<String> {
         let format = Format::Other(format.to_string());
-        let globals = crate::context! { locale => locale };
-        let page = self.page(None, locale.to_string());
+        let globals = crate::context! { locale => page.locale, env => self.env, app_name => self.app_name };
         self.render_in(page, std::slice::from_ref(&format), template, data, globals, layout, &format).map(|page| page.body)
     }
 

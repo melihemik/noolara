@@ -2,6 +2,7 @@
 
 use crate::http::SameSite;
 use crate::jobs::Adapter;
+use crate::mailer::DeliveryMethod;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -198,6 +199,19 @@ impl Default for I18nConfig {
     }
 }
 
+/// How mails are kept secret on their way to the server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SmtpSecurity {
+    /// The connection is encrypted after a greeting, usually on port 587.
+    #[default]
+    Starttls,
+    /// It is from the start, usually on port 465.
+    Tls,
+    /// It isn't, for servers on the same machine.
+    None,
+}
+
 /// `[mailer.smtp]`
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -206,13 +220,26 @@ pub struct SmtpConfig {
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
-    /// `starttls` (default), `tls` or `none`.
-    pub security: String,
+    /// `starttls`, `tls` or `none`.
+    pub security: SmtpSecurity,
+    /// The name with which the app introduces itself to the server. That of the machine if there
+    /// is none.
+    pub domain: Option<String>,
+    /// For how many seconds to wait for the server.
+    pub timeout: u64,
 }
 
 impl Default for SmtpConfig {
     fn default() -> Self {
-        SmtpConfig { host: String::new(), port: 587, username: None, password: None, security: "starttls".into() }
+        SmtpConfig {
+            host: String::new(),
+            port: 587,
+            username: None,
+            password: None,
+            security: SmtpSecurity::Starttls,
+            domain: None,
+            timeout: 30,
+        }
     }
 }
 
@@ -220,23 +247,27 @@ impl Default for SmtpConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MailerConfig {
-    /// `log`, `test`, `file` or `smtp`.
-    pub delivery_method: String,
+    /// `log`, `test`, `file`, `smtp` or `custom`.
+    pub delivery_method: DeliveryMethod,
+    /// The sender of mails that don't name one.
     pub default_from: String,
     /// Directory for the `file` delivery method.
     pub file_location: String,
-    /// Host used to build absolute URLs in emails.
+    /// Where links in mails lead: `https://example.com`. This computer, if it's empty.
     pub default_url_host: String,
+    /// Whether `/noolara/mailers` shows previews of mails. In development it does by default.
+    pub previews: bool,
     pub smtp: SmtpConfig,
 }
 
 impl Default for MailerConfig {
     fn default() -> Self {
         MailerConfig {
-            delivery_method: "log".into(),
+            delivery_method: DeliveryMethod::Log,
             default_from: "from@example.com".into(),
             file_location: "tmp/mails".into(),
-            default_url_host: "http://localhost:3000".into(),
+            default_url_host: String::new(),
+            previews: false,
             smtp: SmtpConfig::default(),
         }
     }

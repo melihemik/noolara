@@ -5,10 +5,12 @@
 //! 1. built-in defaults for the current environment,
 //! 2. `config/settings.toml`,
 //! 3. `config/environments/<env>.toml`,
-//! 4. environment variables (`DATABASE_URL`, `SECRET_KEY_BASE`, `HOST`, `PORT`, ...).
+//! 4. the encrypted [`Credentials`], where a `password` in the section `[mailer.smtp]` is that of
+//!    the settings,
+//! 5. environment variables: `DATABASE_URL`, `SECRET_KEY_BASE`, `HOST`, `PORT`, `WEB_CONCURRENCY`,
+//!    and `NOOLARA__MAILER__SMTP__PASSWORD` for `mailer.smtp.password`, as for all others.
 //!
-//! Secrets can live in encrypted [`Credentials`]. Sections that noolara doesn't know are yours,
-//! see [`Config::get`].
+//! Sections that noolara doesn't know are yours, see [`Config::get`] and [`Config::credential`].
 
 mod credentials;
 mod environment;
@@ -19,6 +21,7 @@ pub use environment::Environment;
 pub use settings::*;
 
 use crate::error::{Error, Result};
+use crate::mailer::DeliveryMethod;
 use crate::support::similar;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -93,6 +96,8 @@ fn env_defaults(env: Environment) -> toml::Value {
             allowed_hosts = [".localhost", ".test", "0.0.0.0/0", "::/0"]
             [views]
             reload = true
+            [mailer]
+            previews = true
             [log]
             level = "debug"
             "#
@@ -193,11 +198,20 @@ impl Config {
         if let Some(v) = read_toml(&root.join("config/environments").join(format!("{}.toml", env.as_str())))? {
             merge_toml(&mut doc, v);
         }
-        Self::apply_env_vars(&mut doc);
         let (credentials, warning) = match Credentials::new(root, env).read() {
             Ok(credentials) => (credentials, None),
             Err(e) => (None, Some(format!("could not read the credentials: {e}"))),
         };
+        let known = serde_json::to_value(FileConfig::default()).unwrap_or_default();
+        if let Some(settings) = credentials.as_ref().and_then(|credentials| settings_in(credentials, &known)) {
+            merge_toml(&mut doc, settings);
+        }
+        Self::apply_env_vars(&mut doc);
+        apply_overrides(
+            &mut doc,
+            &known,
+            std::env::vars_os().filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?))),
+        );
         let mut config = Self::from_toml(root, env, doc, credentials.unwrap_or(toml::Value::Table(Default::default())))?;
         config.warnings.extend(warning);
         Ok(config)
@@ -253,6 +267,11 @@ impl Config {
         if session.key.is_empty() {
             session.key = format!("_{}_session", crate::support::parameterize_with(&app_name, "_"));
         }
+        let mut warnings = unknown_settings(&doc);
+        let is_sent = !matches!(file.mailer.delivery_method, DeliveryMethod::Log | DeliveryMethod::Test);
+        if !env.is_local() && is_sent && file.mailer.default_url_host.is_empty() {
+            warnings.push("links in mails lead to this computer: mailer.default_url_host is missing".into());
+        }
         Ok(Config {
             env,
             root: root.to_path_buf(),
@@ -272,7 +291,7 @@ impl Config {
             assets: file.assets,
             log: file.log,
             mongodb: file.mongodb,
-            warnings: unknown_settings(&doc),
+            warnings,
             raw: doc,
             credentials,
         })
@@ -312,10 +331,53 @@ impl Config {
         let r = relative.as_ref();
         if r.is_absolute() { r.to_path_buf() } else { self.root.join(r) }
     }
+
+    /// Where URLs lead that aren't made for a request.
+    pub(crate) fn default_base_url(&self) -> String {
+        match self.mailer.default_url_host.trim_end_matches('/') {
+            "" => format!("http://localhost:{}", self.server.port),
+            url if url.contains("://") => url.to_string(),
+            host => format!("https://{host}"),
+        }
+    }
 }
 
 fn lookup<'a>(doc: &'a toml::Value, path: &str) -> Option<&'a toml::Value> {
     path.split('.').try_fold(doc, |cur, key| cur.get(key))
+}
+
+/// The part of the credentials that are settings of the framework: `[mailer.smtp] password = "..."`
+/// is the password of that section.
+fn settings_in(credentials: &toml::Value, known: &serde_json::Value) -> Option<toml::Value> {
+    let (Some(credentials), Some(known)) = (credentials.as_table(), known.as_object().filter(|known| !known.is_empty())) else {
+        return Some(credentials.clone());
+    };
+    let known = credentials.iter().filter_map(|(key, value)| Some((key.clone(), settings_in(value, known.get(key)?)?)));
+    Some(toml::Value::Table(known.collect())).filter(|settings| settings.as_table().is_some_and(|table| !table.is_empty()))
+}
+
+/// `NOOLARA__MAILER__SMTP__PASSWORD` is the setting `mailer.smtp.password`.
+fn apply_overrides(doc: &mut toml::Value, known: &serde_json::Value, variables: impl Iterator<Item = (String, String)>) {
+    for (name, text) in variables {
+        let Some(path) = name.strip_prefix("NOOLARA__").map(str::to_lowercase) else { continue };
+        let path: Vec<&str> = path.split("__").collect();
+        let default = path.iter().try_fold(known, |known, key| known.get(key));
+        let value = match default {
+            Some(serde_json::Value::Bool(_)) => match text.as_str() {
+                "true" | "1" => Some(true.into()),
+                "false" | "0" | "" => Some(false.into()),
+                _ => None,
+            },
+            Some(serde_json::Value::Number(_)) => text.parse::<i64>().map(Into::into).or(text.parse::<f64>().map(Into::into)).ok(),
+            Some(serde_json::Value::Array(_)) => {
+                let items = text.split(',').map(str::trim).filter(|item| !item.is_empty());
+                Some(items.map(toml::Value::from).collect::<Vec<_>>().into())
+            }
+            _ => None,
+        };
+        // What doesn't fit is reported when the settings are read.
+        set_path(doc, &path, value.unwrap_or(toml::Value::String(text)));
+    }
 }
 
 /// Development secret persisted in `tmp/local_secret.txt` so sessions survive restarts.
@@ -403,6 +465,43 @@ mod tests {
         let staging = Config::load_from(dir.path(), Environment::parse("Staging")).unwrap();
         assert_eq!((staging.env.as_str(), staging.database.url.as_str()), ("staging", "sqlite://db/staging.sqlite3"));
         assert!(staging.session.secure && !staging.security.expose_detailed_errors && staging.validate().is_err());
+    }
+
+    #[test]
+    fn secrets_in_other_places() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("config")).unwrap();
+        std::fs::write(dir.path().join("config/settings.toml"), "[mailer.smtp]\nhost = \"a\"\npassword = \"public\"").unwrap();
+        let secrets = "[mailer.smtp]\npassword = \"secret\"\nnote = 1\n[payments]\nkey = \"k\"\n[security.headers]\nx = \"y\"";
+        Credentials::shared(dir.path()).write_plaintext(secrets).unwrap();
+        let config = Config::load_from(dir.path(), Environment::Test).unwrap();
+        let smtp = &config.mailer.smtp;
+        assert_eq!((smtp.host.as_str(), smtp.password.as_deref()), ("a", Some("secret")));
+        assert_eq!(config.security.headers.get("x").map(String::as_str), Some("y"));
+        assert_eq!((config.get::<String>("payments.key"), config.credential::<String>("payments.key")), (None, Some("k".into())));
+        assert_eq!(config.warnings, Vec::<String>::new());
+
+        let variables = [
+            ("NOOLARA__MAILER__SMTP__PASSWORD", "12345"),
+            ("NOOLARA__MAILER__SMTP__PORT", "25"),
+            ("NOOLARA__JOBS__QUEUES", "urgent, mail*"),
+            ("NOOLARA__SECURITY__FORCE_SSL", "1"),
+            ("NOOLARA__PAYMENTS__URL", "https://pay"),
+            ("NOOLARA_ENV", "test"),
+        ];
+        let mut doc = env_defaults(Environment::Test);
+        let known = serde_json::to_value(FileConfig::default()).unwrap();
+        apply_overrides(&mut doc, &known, variables.iter().map(|(name, value)| (name.to_string(), value.to_string())));
+        let mut config = Config::from_toml(dir.path(), Environment::Test, doc.clone(), toml::Value::Table(Default::default())).unwrap();
+        assert_eq!((config.mailer.smtp.password.as_deref(), config.mailer.smtp.port), (Some("12345"), 25));
+        assert_eq!(config.default_base_url(), format!("http://localhost:{}", config.server.port));
+        config.mailer.default_url_host = "shop.example.com/".into();
+        assert_eq!(config.default_base_url(), "https://shop.example.com");
+        assert_eq!((&config.jobs.queues, config.security.force_ssl), (&vec!["urgent".to_string(), "mail*".into()], true));
+        assert_eq!(config.get::<String>("payments.url").as_deref(), Some("https://pay"));
+        apply_overrides(&mut doc, &known, [("NOOLARA__SERVER__PORT".to_string(), "x".to_string())].into_iter());
+        let error = Config::from_toml(dir.path(), Environment::Test, doc, toml::Value::Table(Default::default())).unwrap_err();
+        assert!(error.to_string().contains("port"), "{error}");
     }
 
     #[test]

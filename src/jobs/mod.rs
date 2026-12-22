@@ -70,7 +70,7 @@ use serde::{Deserialize, Serialize};
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use worker::Worker;
@@ -185,10 +185,17 @@ struct JobType {
 }
 
 /// Known job types, by name.
-#[derive(Default)]
 pub(crate) struct JobRegistry(HashMap<String, JobType>);
 
 impl JobRegistry {
+    /// With the jobs of the framework. Another process than the one that enqueues them has to know
+    /// them as well.
+    pub fn new() -> Self {
+        let mut registry = JobRegistry(HashMap::new());
+        registry.register::<crate::mailer::DeliverMailJob>().expect("it's the only one of that name");
+        registry
+    }
+
     pub fn register<J: Job>(&mut self) -> Result<()> {
         let (id, name) = (TypeId::of::<J>(), J::job_name());
         if let Some(known) = self.0.get(&name) {
@@ -226,7 +233,7 @@ pub struct JobSystem {
     settings: JobsConfig,
     registry: Mutex<JobRegistry>,
     recurring: Arc<[Recurring]>,
-    app: OnceLock<Weak<AppInner>>,
+    app: Weak<AppInner>,
     memory: Arc<Memory>,
     worker: Mutex<Option<JoinHandle<()>>>,
     /// Tells the worker about new jobs.
@@ -235,13 +242,13 @@ pub struct JobSystem {
 }
 
 impl JobSystem {
-    pub(crate) fn new(config: &Config, registry: JobRegistry, recurring: Vec<Recurring>) -> Self {
+    pub(crate) fn new(config: &Config, registry: JobRegistry, recurring: Vec<Recurring>, app: Weak<AppInner>) -> Self {
         JobSystem {
             adapter: Mutex::new(config.jobs.adapter),
             settings: config.jobs.clone(),
             registry: Mutex::new(registry),
             recurring: recurring.into(),
-            app: OnceLock::new(),
+            app,
             memory: Arc::default(),
             worker: Mutex::new(None),
             wake: Arc::default(),
@@ -249,12 +256,8 @@ impl JobSystem {
         }
     }
 
-    pub(crate) fn attach(&self, app: &App) {
-        let _ = self.app.set(app.downgrade());
-    }
-
     fn app(&self) -> Result<App> {
-        self.app.get().and_then(App::upgrade).ok_or_else(|| Error::msg("the app of these jobs has ended"))
+        App::upgrade(&self.app).ok_or_else(|| Error::msg("the app of these jobs has ended"))
     }
 
     pub fn adapter(&self) -> Adapter {
@@ -332,10 +335,12 @@ impl JobSystem {
     /// `async` adapter do this on their own.
     pub fn start(&self) {
         let mut worker = lock(&self.worker);
-        let Some(app) = self.app.get().filter(|_| worker.as_ref().is_none_or(JoinHandle::is_finished)) else { return };
+        if worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
+            return;
+        }
         self.stop.send_replace(false);
         let new = Worker {
-            app: app.clone(),
+            app: self.app.clone(),
             name: Worker::new_name(),
             queues: Queues(self.settings.queues.clone()),
             limit: self.settings.workers.max(1),

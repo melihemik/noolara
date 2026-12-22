@@ -138,6 +138,9 @@ impl App {
             let target = Target { controller: "noolara/blobs".into(), action: "show".into(), ..Default::default() };
             return (target, handler(crate::storage::show));
         }
+        if let Some(preview) = crate::mailer::preview::find(self, request) {
+            return preview;
+        }
         if request.path == MIGRATE_PATH && request.method == "POST" && self.config().env.is_development() {
             return (Target::default(), settle(handler(run_migrations)));
         }

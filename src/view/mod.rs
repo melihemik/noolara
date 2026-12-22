@@ -54,7 +54,7 @@ mod turbo;
 mod value;
 
 pub use crate::context;
-pub(crate) use engine::{Extension, Services, write_value};
+pub(crate) use engine::{Extension, Services, render_own};
 pub use engine::{Page, ViewEngine};
 pub use turbo::TurboStream;
 pub(crate) use value::{Unsaved, offer, report_key, report_unsaved};
