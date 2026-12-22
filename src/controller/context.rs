@@ -76,7 +76,6 @@ pub struct Context {
     app: App,
     request: Arc<Request>,
     params: Arc<Params>,
-    files: Arc<Vec<UploadedFile>>,
     cookies_in: Arc<HashMap<String, String>>,
     state: Arc<Mutex<RequestState>>,
     target: Arc<Target>,
@@ -86,11 +85,11 @@ pub struct Context {
 
 impl Context {
     /// Build a context (normally done by the dispatcher).
-    pub fn new(app: App, request: Request, params: Params, files: Vec<UploadedFile>) -> Context {
-        Self::for_target(app, Arc::new(request), params, files, Target::default())
+    pub fn new(app: App, request: Request, params: Params) -> Context {
+        Self::for_target(app, Arc::new(request), params, Target::default())
     }
 
-    pub(crate) fn for_target(app: App, request: Arc<Request>, params: Params, files: Vec<UploadedFile>, target: Target) -> Context {
+    pub(crate) fn for_target(app: App, request: Arc<Request>, params: Params, target: Target) -> Context {
         let formats = match params.get_str("format") {
             Some(extension) => vec![Format::from_extension(&extension)],
             None => request.formats(),
@@ -104,7 +103,6 @@ impl Context {
         Context {
             app,
             params: Arc::new(params),
-            files: Arc::new(files),
             cookies_in: Arc::new(request.cookies()),
             state: Arc::new(Mutex::new(state)),
             target: Arc::new(target),
@@ -240,14 +238,15 @@ impl Context {
         self.params.parse(key)
     }
 
-    /// Uploaded file by form field name (`post[cover]`).
+    /// The uploaded file of a form field: `c.file("post[cover]")`. A record takes it from its
+    /// parameters, see [`storage`](crate::storage).
     pub fn file(&self, field: &str) -> Option<&UploadedFile> {
-        self.files.iter().find(|f| f.field == field)
+        self.params.file(field)
     }
 
-    /// All uploaded files, those of a multiple file field one by one.
+    /// All files that came with the request, those of a field with several one by one.
     pub fn files(&self) -> &[UploadedFile] {
-        &self.files
+        self.params.uploads()
     }
 
     // ----- database & services ------------------------------------------

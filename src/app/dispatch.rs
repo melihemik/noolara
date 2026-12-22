@@ -5,7 +5,7 @@ use crate::controller::{Context, Target, request_id, settle};
 use crate::error::{Error, Result, catch_panic};
 use crate::http::freshness::{is_fresh, parse_http_date};
 use crate::http::url::{decode, host_of};
-use crate::http::{Body, Params, Request, Response, UploadedFile, status_text};
+use crate::http::{Body, Params, Request, Response, status_text};
 use crate::routing::{Handler, handler};
 use crate::security::sha256_hex;
 use crate::support::current;
@@ -100,7 +100,7 @@ impl App {
     async fn process(&self, mut request: Arc<Request>, readable: Result<()>) -> Response {
         let level = self.log_level(&request);
         let mut problem = readable.err();
-        let (mut params, body, files) = read_params(&request, &mut problem).await;
+        let (mut params, body) = read_params(&request, &mut problem).await;
         if let Some(method) = overridden_method(&request, &body) {
             Arc::make_mut(&mut request).method = method;
         }
@@ -119,7 +119,7 @@ impl App {
             Some(error) => (Target::default(), failing(error)),
             None => self.find_action(&request, &mut params),
         };
-        let c = Context::for_target(self.clone(), request, params, files, target);
+        let c = Context::for_target(self.clone(), request, params, target);
         if !c.action_name().is_empty() {
             log::log!(level, "Processing by {}#{} as {}", c.controller_name(), c.action_name(), c.format().extension().to_uppercase());
         }
@@ -322,19 +322,19 @@ fn revalidate(request: &Request, response: &mut Response) {
 }
 
 /// The parameters of the query string and of the body, as far as they can be read.
-async fn read_params(request: &Request, problem: &mut Option<Error>) -> (Params, Params, Vec<UploadedFile>) {
+async fn read_params(request: &Request, problem: &mut Option<Error>) -> (Params, Params) {
     let query = request.query_params().unwrap_or_else(|e| {
         problem.get_or_insert(e);
         Params::new()
     });
     if problem.is_some() {
-        return (query, Params::new(), Vec::new());
+        return (query, Params::new());
     }
     match request.parse_body().await {
-        Ok((body, files)) => (query, body, files),
+        Ok(body) => (query, body),
         Err(e) => {
             *problem = Some(e);
-            (query, Params::new(), Vec::new())
+            (query, Params::new())
         }
     }
 }

@@ -3,6 +3,7 @@
 use super::cookies::parse_cookie_header;
 use super::format::{Format, accepted};
 use super::params::Params;
+use super::upload::UploadedFile;
 use super::url::without_port;
 use crate::error::{Error, Result};
 use base64::Engine;
@@ -13,22 +14,6 @@ use std::collections::HashMap;
 
 /// How many parameters a query string or a body can have, as in Rack.
 const MAX_PARAMS: usize = 4096;
-
-/// A file uploaded through a `multipart/form-data` form.
-#[derive(Debug, Clone)]
-pub struct UploadedFile {
-    /// Form field name, e.g. `post[cover]`.
-    pub field: String,
-    pub filename: String,
-    pub content_type: String,
-    pub data: Bytes,
-}
-
-impl UploadedFile {
-    pub fn size(&self) -> usize {
-        self.data.len()
-    }
-}
 
 /// An HTTP request.
 #[derive(Debug, Clone)]
@@ -219,12 +204,11 @@ impl Request {
         Some((user.to_string(), password.to_string()))
     }
 
-    /// Parse the query string and body (form, JSON or multipart) into params and files.
-    pub async fn parse_params(&self) -> Result<(Params, Vec<UploadedFile>)> {
+    /// The parameters of the query string and of the body: a form with or without files, or JSON.
+    pub async fn parse_params(&self) -> Result<Params> {
         let mut params = self.query_params()?;
-        let (body, files) = self.parse_body().await?;
-        params.merge(body);
-        Ok((params, files))
+        params.merge(self.parse_body().await?);
+        Ok(params)
     }
 
     /// The parameters of the query string.
@@ -232,28 +216,27 @@ impl Request {
         parse_form(&self.query)
     }
 
-    /// The parameters and files of the body.
-    pub(crate) async fn parse_body(&self) -> Result<(Params, Vec<UploadedFile>)> {
+    /// The parameters of the body.
+    pub(crate) async fn parse_body(&self) -> Result<Params> {
         if self.body.is_empty() {
-            return Ok(Default::default());
+            return Ok(Params::new());
         }
         if self.content_type().to_ascii_lowercase().starts_with("multipart/form-data") {
             return self.parse_multipart().await;
         }
-        let params = if self.is_form() {
-            parse_form(std::str::from_utf8(&self.body).map_err(bad_request)?)?
-        } else if self.is_json() {
-            match serde_json::from_slice(&self.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))? {
-                Value::Object(map) => Params::from_map(map),
-                other => Params::from_map([("_json".to_string(), other)].into_iter().collect()),
-            }
-        } else {
-            Params::new()
-        };
-        Ok((params, Vec::new()))
+        if self.is_form() {
+            return parse_form(std::str::from_utf8(&self.body).map_err(bad_request)?);
+        }
+        if !self.is_json() {
+            return Ok(Params::new());
+        }
+        Ok(match serde_json::from_slice(&self.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))? {
+            Value::Object(map) => Params::from_map(map),
+            other => Params::from_map([("_json".to_string(), other)].into_iter().collect()),
+        })
     }
 
-    async fn parse_multipart(&self) -> Result<(Params, Vec<UploadedFile>)> {
+    async fn parse_multipart(&self) -> Result<Params> {
         let (mut params, mut files) = (Params::new(), Vec::new());
         let boundary = multer::parse_boundary(self.content_type()).map_err(bad_request)?;
         let body = self.body.clone();
@@ -275,11 +258,11 @@ impl Request {
             if filename.is_empty() && data.is_empty() {
                 continue; // empty file input
             }
-            let description = serde_json::json!({ "filename": filename, "content_type": content_type, "size": data.len() });
-            params.insert_nested(&field, description);
-            files.push(UploadedFile { field, filename, content_type, data });
+            let file = UploadedFile { field, filename, content_type, data };
+            params.insert_nested(&file.field, file.describe(files.len()));
+            files.push(file);
         }
-        Ok((params, files))
+        Ok(params.with_files(files))
     }
 }
 
@@ -322,21 +305,22 @@ mod tests {
         let req = Request::new("post", "/posts?x=1")
             .with_header("Content-Type", "application/x-www-form-urlencoded")
             .with_body("post%5Btitle%5D=Hello+World");
-        let (p, _) = req.parse_params().await.unwrap();
+        let p = req.parse_params().await.unwrap();
         assert_eq!(p.get_str("post[title]").unwrap(), "Hello World");
         assert_eq!(p.get_str("x").unwrap(), "1");
 
         let req = Request::new("POST", "/api").with_header("content-type", "application/json").with_body(r#"{"a":{"b":2}}"#);
-        let (p, _) = req.parse_params().await.unwrap();
+        let p = req.parse_params().await.unwrap();
         assert_eq!(p.nested("a").unwrap().parse::<i64>("b"), Some(2));
 
         let body = "--XX\r\nContent-Disposition: form-data; name=\"doc[title]\"\r\n\r\nReport\r\n--XX\r\nContent-Disposition: form-data; name=\"doc[file]\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--XX--\r\n";
         let req = Request::new("POST", "/docs").with_header("content-type", "multipart/form-data; boundary=XX").with_body(body);
-        let (p, files) = req.parse_params().await.unwrap();
+        let p = req.parse_params().await.unwrap();
         assert_eq!(p.nested("doc").unwrap().get_str("title").unwrap(), "Report");
-        assert_eq!(files.len(), 1);
-        assert_eq!(&files[0].data[..], b"hello");
-        assert_eq!(files[0].field, "doc[file]");
+        assert_eq!(p.uploads().len(), 1);
+        assert_eq!(&p.uploads()[0].data[..], b"hello");
+        assert_eq!(p.uploads()[0].field, "doc[file]");
+        assert_eq!(p.require("doc").unwrap().file("file"), p.file("doc[file]"));
 
         let many = Request::new("GET", &format!("/?{}", "a=1&".repeat(5000)));
         assert_eq!(many.parse_params().await.unwrap_err().status(), 400);

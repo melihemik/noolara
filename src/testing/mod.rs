@@ -21,7 +21,7 @@ pub use cable::{TestCable, TestSubscription};
 use crate::app::{App, Application};
 use crate::error::Result;
 use crate::http::cookies::{cookie_pair, parse_set_cookie};
-use crate::http::{Body, Request, Response, url};
+use crate::http::{Body, Request, Response, UploadedFile, url};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
@@ -125,6 +125,31 @@ impl TestClient {
 
     pub async fn patch_form(&self, path: &str, fields: &[(&str, &str)]) -> TestResponse {
         self.form("PATCH", path, fields).await
+    }
+
+    /// Submit a form with files (`multipart/form-data`).
+    pub async fn multipart(&self, method: &str, path: &str, fields: &[(&str, &str)], files: &[(&str, UploadedFile)]) -> TestResponse {
+        let boundary = crate::support::secure_random_hex(16);
+        let escape = |text: &str| text.replace('"', "%22").replace('\r', "%0D").replace('\n', "%0A");
+        let mut body = Vec::new();
+        for (name, value) in fields {
+            let head = format!("--{boundary}\r\ncontent-disposition: form-data; name=\"{}\"\r\n\r\n", escape(name));
+            body.extend([head.as_bytes(), value.as_bytes(), b"\r\n"].concat());
+        }
+        for (name, file) in files {
+            let names = format!("name=\"{}\"; filename=\"{}\"", escape(name), escape(&file.filename));
+            let head = format!("--{boundary}\r\ncontent-disposition: form-data; {names}\r\ncontent-type: {}\r\n\r\n", file.content_type);
+            body.extend([head.as_bytes(), &file.data, b"\r\n"].concat());
+        }
+        body.extend(format!("--{boundary}--\r\n").into_bytes());
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+        self.request(Request::new(method, path).with_header("content-type", content_type).with_body(body)).await
+    }
+
+    /// The same with `POST`: `client.post_multipart("/users", &[("user[name]", "Ada")],
+    /// &[("user[avatar]", UploadedFile::from_path("tests/files/ada.png")?)])`.
+    pub async fn post_multipart(&self, path: &str, fields: &[(&str, &str)], files: &[(&str, UploadedFile)]) -> TestResponse {
+        self.multipart("POST", path, fields, files).await
     }
 
     pub async fn json<T: Serialize>(&self, method: &str, path: &str, body: &T) -> TestResponse {

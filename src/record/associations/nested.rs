@@ -2,11 +2,12 @@
 
 use super::fields::{HasMany, HasOne, Pending};
 use crate::error::{Error, Result};
+use crate::http::Param;
 use crate::record::dirty::assign_param;
 use crate::record::model::Model;
 use crate::record::value::{FromValue, Value};
 use crate::support::inflector::singularize;
-use serde_json::{Map, Value as Json};
+use serde_json::Value as Json;
 
 /// Options of `accepts_nested_attributes_for`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -40,24 +41,24 @@ fn is_blank(value: &Json) -> bool {
     }
 }
 
-fn all_blank(attributes: &Map<String, Json>) -> bool {
-    attributes.iter().all(|(name, value)| name == "_destroy" || is_blank(value))
+fn all_blank(attributes: Param<'_>) -> bool {
+    attributes.entries().all(|(name, value)| name == "_destroy" || is_blank(&value))
 }
 
-fn assign<T: Model>(record: &mut T, attributes: &Map<String, Json>) -> Result<()> {
-    let own = attributes.iter().filter(|(name, _)| *name != "id" && *name != "_destroy");
-    own.into_iter().try_for_each(|(name, value)| assign_param(record, name, value))
+fn assign<T: Model>(record: &mut T, attributes: Param<'_>) -> Result<()> {
+    let mut own = attributes.entries().filter(|(name, _)| *name != "id" && *name != "_destroy");
+    own.try_for_each(|(name, value)| assign_param(record, name, value))
 }
 
 /// `post[comments_attributes][0][body]=...` (`accepts_nested_attributes_for :comments`). An
 /// entry with an `id` changes that record, which has to be loaded.
-pub fn assign_nested_many<T: Model + Default>(field: &mut HasMany<T>, value: &Json, options: Nested) -> Result<()> {
-    let entries: Vec<&Json> = match value {
-        Json::Array(items) => items.iter().collect(),
-        Json::Object(map) => map.values().collect(),
+pub fn assign_nested_many<T: Model + Default>(field: &mut HasMany<T>, value: Param<'_>, options: Nested) -> Result<()> {
+    let entries: Vec<Param<'_>> = match value.value() {
+        Json::Array(_) => value.items().collect(),
+        Json::Object(_) => value.entries().map(|(_, entry)| entry).collect(),
         _ => return Err(Error::msg("nested attributes must be a list")),
     };
-    for attributes in entries.into_iter().filter_map(Json::as_object) {
+    for attributes in entries.into_iter().filter(|entry| entry.is_object()) {
         let destroy = truthy(attributes.get("_destroy"));
         match attributes.get("id").filter(|id| !is_blank(id)).map(Value::from_json) {
             Some(id) => {
@@ -89,8 +90,10 @@ pub fn assign_nested_many<T: Model + Default>(field: &mut HasMany<T>, value: &Js
 }
 
 /// `user[profile_attributes][bio]=...` (`accepts_nested_attributes_for :profile`).
-pub fn assign_nested_one<T: Model + Default>(field: &mut HasOne<T>, value: &Json, options: Nested) -> Result<()> {
-    let attributes = value.as_object().ok_or_else(|| Error::msg("nested attributes must be an object"))?;
+pub fn assign_nested_one<T: Model + Default>(field: &mut HasOne<T>, attributes: Param<'_>, options: Nested) -> Result<()> {
+    if !attributes.is_object() {
+        return Err(Error::msg("nested attributes must be an object"));
+    }
     let destroy = truthy(attributes.get("_destroy"));
     match field.loaded_mut() {
         Some(_) if destroy && options.allow_destroy => field.pending = Pending::Destroy,
@@ -109,12 +112,8 @@ pub fn assign_nested_one<T: Model + Default>(field: &mut HasOne<T>, value: &Json
 }
 
 /// `post.tag_ids = params[:tag_ids]`, as sent by checkboxes with a blank first entry.
-pub fn assign_ids<T: Model>(field: &mut HasMany<T>, value: &Json) -> Result<()> {
-    let ids = match value {
-        Json::Array(items) => items.iter().collect(),
-        one => vec![one],
-    };
-    let keys = ids.into_iter().filter(|id| !is_blank(id)).map(|id| T::Key::from_value(Value::from_json(id)));
+pub fn assign_ids<T: Model>(field: &mut HasMany<T>, value: Param<'_>) -> Result<()> {
+    let keys = value.items().filter(|id| !is_blank(id)).map(|id| T::Key::from_value(Value::from_json(&id)));
     field.set_ids(keys.collect::<Result<Vec<T::Key>>>()?);
     Ok(())
 }
@@ -128,7 +127,7 @@ mod tests {
         assert!(is_ids_param("category_ids", "categories"));
         assert!(!is_ids_param("tags_ids", "tags"));
         assert!(is_blank(&serde_json::json!(["", null])));
-        assert!(all_blank(serde_json::json!({"body": " ", "_destroy": "0"}).as_object().unwrap()));
-        assert!(!all_blank(serde_json::json!({"body": 0}).as_object().unwrap()));
+        assert!(all_blank(Param::new(&serde_json::json!({"body": " ", "_destroy": "0"}))));
+        assert!(!all_blank(Param::new(&serde_json::json!({"body": 0}))));
     }
 }

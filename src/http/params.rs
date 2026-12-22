@@ -1,15 +1,88 @@
 //! Request parameters with Rails' nested-key semantics and strong parameters
 //! (`require` / `permit`).
 
+use super::upload::UploadedFile;
 use crate::error::{Error, Result};
 use crate::support::Blank;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
+use std::ops::Deref;
+use std::sync::Arc;
 
 /// A bag of request parameters (path segments, query string, form body and JSON body
 /// merged together), mirroring `ActionController::Parameters`.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Params(Map<String, Value>);
+///
+/// The value of an uploaded file describes it, and [`Params::file`] returns the file itself:
+///
+/// ```
+/// use noolara::http::{Params, UploadedFile};
+/// let mut params = Params::parse_query("post[title]=Hi");
+/// params.insert_file("post[cover]", UploadedFile::new("cover.png", "image/png", vec![1, 2, 3]));
+/// let post = params.require("post")?.permit(&["title", "cover"]);
+/// assert_eq!(post.get_str("cover[filename]").unwrap(), "cover.png");
+/// assert_eq!(post.file("cover").unwrap().size(), 3);
+/// # Ok::<(), noolara::Error>(())
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct Params {
+    values: Map<String, Value>,
+    /// The files that some of the values stand for. All parts of a request's parameters share
+    /// them.
+    files: Arc<[UploadedFile]>,
+}
+
+/// The same values, whatever files they came with.
+impl PartialEq for Params {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values
+    }
+}
+
+/// One of the parameters: a JSON value that may be an uploaded file, or have some inside.
+#[derive(Debug, Clone, Copy)]
+pub struct Param<'a> {
+    value: &'a Value,
+    files: &'a [UploadedFile],
+}
+
+impl<'a> Param<'a> {
+    /// A parameter without files.
+    pub fn new(value: &'a Value) -> Self {
+        Param { value, files: &[] }
+    }
+
+    pub fn value(&self) -> &'a Value {
+        self.value
+    }
+
+    /// The uploaded file, if it's one.
+    pub fn file(&self) -> Option<&'a UploadedFile> {
+        UploadedFile::find(self.value, self.files)
+    }
+
+    /// The items of a list, and whatever isn't one itself.
+    pub fn items(&self) -> impl Iterator<Item = Param<'a>> + use<'a> {
+        let Param { value, files } = *self;
+        let items = match value {
+            Value::Array(items) => items.as_slice(),
+            single => std::slice::from_ref(single),
+        };
+        items.iter().map(move |value| Param { value, files })
+    }
+
+    /// The parameters inside of it, if there are any.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&'a str, Param<'a>)> + use<'a> {
+        let Param { value, files } = *self;
+        value.as_object().into_iter().flatten().map(move |(key, value)| (key.as_str(), Param { value, files }))
+    }
+}
+
+impl Deref for Param<'_> {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        self.value
+    }
+}
 
 /// Keys nested deeper than this are taken literally, as `a[b][c]`.
 const MAX_DEPTH: usize = 32;
@@ -18,8 +91,8 @@ const MAX_DEPTH: usize = 32;
 ///
 /// | | |
 /// |---|---|
-/// | `"title"` | a single value |
-/// | `"tags[]"` | a list of values |
+/// | `"title"` | a single value, or an uploaded file |
+/// | `"tags[]"` | a list of values or files |
 /// | `"address[street]"` | a value of a hash (`address: [:street]`) |
 /// | `"comments_attributes[][body]"` | a value of every hash in a list |
 /// | `"settings{}"` | a hash with any content |
@@ -57,19 +130,28 @@ impl From<&'static str> for Permit {
 
 impl Params {
     pub fn new() -> Self {
-        Params(Map::new())
+        Self::default()
     }
 
     pub fn from_map(map: Map<String, Value>) -> Self {
-        Params(map)
+        Params { values: map, files: Default::default() }
     }
 
     /// Build params from a JSON value (non-objects produce empty params).
     pub fn from_value(value: Value) -> Self {
         match value {
-            Value::Object(m) => Params(m),
+            Value::Object(map) => Params::from_map(map),
             _ => Params::new(),
         }
+    }
+
+    pub(super) fn with_files(self, files: Vec<UploadedFile>) -> Self {
+        Params { files: files.into(), ..self }
+    }
+
+    /// Other values with the files of these.
+    fn inside(&self, values: Map<String, Value>) -> Params {
+        Params { values, files: self.files.clone() }
     }
 
     /// Parse a URL-encoded string (`a=1&post[title]=x&tags[]=a`).
@@ -83,35 +165,37 @@ impl Params {
 
     /// Insert a value under a (possibly nested) key like `post[title]`.
     pub fn insert_nested(&mut self, key: &str, value: Value) {
-        let mut root = Value::Object(std::mem::take(&mut self.0));
+        let mut root = Value::Object(std::mem::take(&mut self.values));
         insert_nested(&mut root, key, value);
         if let Value::Object(m) = root {
-            self.0 = m;
+            self.values = m;
         }
     }
 
     pub fn insert(&mut self, key: impl Into<String>, value: impl Into<Value>) {
-        self.0.insert(key.into(), value.into());
+        self.values.insert(key.into(), value.into());
+    }
+
+    /// Add an uploaded file under a (possibly nested) key like `post[cover]` or `post[photos][]`.
+    pub fn insert_file(&mut self, key: &str, file: UploadedFile) {
+        self.insert_nested(key, file.describe(self.files.len()));
+        let file = UploadedFile { field: key.to_string(), ..file };
+        self.files = self.files.iter().cloned().chain([file]).collect();
     }
 
     pub fn remove(&mut self, key: &str) -> Option<Value> {
-        self.0.remove(key)
+        self.values.remove(key)
     }
 
     /// Deep merge `other` into `self` (other wins on conflicts).
-    pub fn merge(&mut self, other: Params) {
-        for (k, v) in other.0 {
-            match (self.0.get_mut(&k), v) {
-                (Some(Value::Object(existing)), Value::Object(incoming)) => {
-                    let mut p = Params(std::mem::take(existing));
-                    p.merge(Params(incoming));
-                    *existing = p.0;
-                }
-                (_, v) => {
-                    self.0.insert(k, v);
-                }
-            }
+    pub fn merge(&mut self, mut other: Params) {
+        if self.files.is_empty() {
+            self.files = other.files;
+        } else if !other.files.is_empty() && !Arc::ptr_eq(&self.files, &other.files) {
+            other.values.values_mut().for_each(|value| UploadedFile::shift(value, self.files.len()));
+            self.files = self.files.iter().chain(&*other.files).cloned().collect();
         }
+        merge(&mut self.values, other.values, &self.files);
     }
 
     /// A value, also from inside: `params.get("post[tags][0]")` (`params.dig`).
@@ -123,15 +207,34 @@ impl Params {
     /// assert_eq!(params.get("post[tags][1]").unwrap(), "b");
     /// ```
     pub fn get(&self, key: &str) -> Option<&Value> {
-        self.0.get(key).or_else(|| {
+        self.values.get(key).or_else(|| {
             let mut path = parse_key(key).into_iter();
-            let first = self.0.get(&path.next()?.name()?)?;
+            let first = self.values.get(&path.next()?.name()?)?;
             path.try_fold(first, |value, segment| match (value, segment.name()?) {
                 (Value::Object(map), key) => map.get(&key),
                 (Value::Array(items), index) => items.get(index.parse::<usize>().ok()?),
                 _ => None,
             })
         })
+    }
+
+    fn param<'a>(&'a self, value: &'a Value) -> Param<'a> {
+        Param { value, files: &self.files }
+    }
+
+    /// The uploaded file of a field: `params.file("post[cover]")`.
+    pub fn file(&self, key: &str) -> Option<&UploadedFile> {
+        self.param(self.get(key)?).file()
+    }
+
+    /// The uploaded files of a field that takes several: `params.files("post[photos]")`.
+    pub fn files(&self, key: &str) -> Vec<&UploadedFile> {
+        self.get(key).into_iter().flat_map(|value| self.param(value).items()).filter_map(|item| item.file()).collect()
+    }
+
+    /// All files that came with the request, also those of other parameters.
+    pub fn uploads(&self) -> &[UploadedFile] {
+        &self.files
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
@@ -169,7 +272,7 @@ impl Params {
     /// Nested params under `key`.
     pub fn nested(&self, key: &str) -> Option<Params> {
         match self.get(key) {
-            Some(Value::Object(m)) => Some(Params(m.clone())),
+            Some(Value::Object(map)) => Some(self.inside(map.clone())),
             _ => None,
         }
     }
@@ -177,11 +280,9 @@ impl Params {
     /// `params.require(:post)` – fails with `ParameterMissing` when absent or empty.
     pub fn require(&self, key: &str) -> Result<Params> {
         match self.get(key) {
-            Some(Value::Object(m)) if !m.is_empty() => Ok(Params(m.clone())),
-            Some(v) if !v.is_blank() && !v.is_object() => {
-                let mut p = Params::new();
-                p.insert(key, v.clone());
-                Ok(p)
+            Some(Value::Object(map)) if !map.is_empty() => Ok(self.inside(map.clone())),
+            Some(value) if !value.is_blank() && !value.is_object() => {
+                Ok(self.inside([(key.to_string(), value.clone())].into_iter().collect()))
             }
             _ => Err(Error::ParameterMissing(key.to_string())),
         }
@@ -199,12 +300,13 @@ impl Params {
     pub fn permit<P: Into<Permit> + Clone>(&self, keys: &[P]) -> Params {
         let rules = merge_rules(keys.iter().cloned().map(Into::into).collect());
         if log::log_enabled!(log::Level::Debug) {
-            let unpermitted: Vec<&str> = self.0.keys().filter(|key| !rules.iter().any(|r| r.key() == *key)).map(String::as_str).collect();
+            let is_permitted = |key: &&String| rules.iter().any(|rule| rule.key() == *key);
+            let unpermitted: Vec<&str> = self.values.keys().filter(|key| !is_permitted(key)).map(String::as_str).collect();
             if !unpermitted.is_empty() {
                 log::debug!("Unpermitted parameters: {}", unpermitted.join(", "));
             }
         }
-        Params(permit_map(&self.0, &rules))
+        self.inside(permit_map(&self.values, &rules, &self.files))
     }
 
     /// `params.expect(post: [:title, :body])` (Rails 8): require + permit in one call.
@@ -215,7 +317,7 @@ impl Params {
     /// Deserialize the parameters into a typed struct. Form strings are coerced
     /// (`"42"` -> `42`, `"1"` -> `true`, `""` -> `None`).
     pub fn deserialize<T: DeserializeOwned>(&self) -> Result<T> {
-        super::lenient::from_value(Value::Object(self.0.clone())).map_err(|e| Error::BadRequest(e.to_string()))
+        super::lenient::from_value(self.to_value()).map_err(|e| Error::BadRequest(e.to_string()))
     }
 
     /// Fetch and deserialize a single key.
@@ -225,36 +327,36 @@ impl Params {
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &String> {
-        self.0.keys()
+        self.values.keys()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&String, &Value)> {
-        self.0.iter()
+    pub fn iter(&self) -> impl Iterator<Item = (&str, Param<'_>)> {
+        self.values.iter().map(|(key, value)| (key.as_str(), self.param(value)))
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.values.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.values.len()
     }
 
     pub fn as_map(&self) -> &Map<String, Value> {
-        &self.0
+        &self.values
     }
 
     pub fn into_map(self) -> Map<String, Value> {
-        self.0
+        self.values
     }
 
     pub fn to_value(&self) -> Value {
-        Value::Object(self.0.clone())
+        Value::Object(self.values.clone())
     }
 
     /// A copy with sensitive values masked (`password` -> `[FILTERED]`), for logging.
     pub fn filtered(&self, filters: &[String]) -> Value {
-        filter_value(&Value::Object(self.0.clone()), filters)
+        filter_value(&self.to_value(), filters)
     }
 }
 
@@ -266,7 +368,7 @@ impl From<Value> for Params {
 
 impl serde::Serialize for Params {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        self.0.serialize(s)
+        self.values.serialize(s)
     }
 }
 
@@ -312,8 +414,19 @@ fn merge_rules(rules: Vec<Permit>) -> Vec<Permit> {
     merged
 }
 
-fn permit_map(map: &Map<String, Value>, rules: &[Permit]) -> Map<String, Value> {
-    let is_single = |value: &Value| !value.is_object() && !value.is_array();
+/// Hashes are merged, files and other values replaced.
+fn merge(into: &mut Map<String, Value>, from: Map<String, Value>, files: &[UploadedFile]) {
+    let is_file = |value: &Value| UploadedFile::find(value, files).is_some();
+    for (key, value) in from {
+        match into.get_mut(&key).filter(|existing| !is_file(existing) && !is_file(&value)) {
+            Some(Value::Object(existing)) if value.is_object() => merge(existing, Params::from_value(value).values, files),
+            _ => drop(into.insert(key, value)),
+        }
+    }
+}
+
+fn permit_map(map: &Map<String, Value>, rules: &[Permit], files: &[UploadedFile]) -> Map<String, Value> {
+    let is_single = |value: &Value| !value.is_array() && (!value.is_object() || UploadedFile::find(value, files).is_some());
     let mut permitted = Map::new();
     for rule in rules {
         let value = match (rule, map.get(rule.key())) {
@@ -321,13 +434,13 @@ fn permit_map(map: &Map<String, Value>, rules: &[Permit]) -> Map<String, Value> 
             (Permit::Array(_), Some(Value::Array(items))) => items.iter().filter(|item| is_single(item)).cloned().collect(),
             (Permit::Hash(_), Some(value @ Value::Object(_))) => value.clone(),
             (Permit::Nested(_, inner), Some(Value::Array(items))) => {
-                items.iter().filter_map(Value::as_object).map(|item| permit_map(item, inner)).collect()
+                items.iter().filter_map(Value::as_object).map(|item| permit_map(item, inner, files)).collect()
             }
             (Permit::Nested(_, inner), Some(Value::Object(nested))) if is_numbered(nested) => {
-                let permit = |(key, item): (&String, &Value)| Some((key.clone(), permit_map(item.as_object()?, inner).into()));
+                let permit = |(key, item): (&String, &Value)| Some((key.clone(), permit_map(item.as_object()?, inner, files).into()));
                 Value::Object(nested.iter().filter_map(permit).collect())
             }
-            (Permit::Nested(_, inner), Some(Value::Object(nested))) => permit_map(nested, inner).into(),
+            (Permit::Nested(_, inner), Some(Value::Object(nested))) => permit_map(nested, inner, files).into(),
             _ => continue,
         };
         permitted.insert(rule.key().to_string(), value);
@@ -514,6 +627,38 @@ mod tests {
         assert_eq!((id("7"), id("-7"), id("x"), id(""), id("--5"), id("5x")), (Some(7), Some(-7), None, None, None, None));
         assert_eq!(Params::parse_query("id=ab").id_as::<String>().unwrap(), "ab");
         assert_eq!(Params::new().id_as::<i64>().unwrap_err().status(), 404);
+    }
+
+    #[test]
+    fn uploaded_files() {
+        let file = |name: &str| UploadedFile::new(name, "text/plain", name.to_string());
+        let mut params = Params::parse_query("post[title]=Hi&post[cover][upload]=0&post[cover][x]=1");
+        assert_eq!(params.file("post[cover]"), None, "a form can't pretend to have files");
+        for (key, name) in [("post[cover]", "a"), ("post[photos][]", "b"), ("post[photos][]", "c"), ("other", "d")] {
+            params.insert_file(key, file(name));
+        }
+        let post = params.expect("post", &["title", "cover", "photos[]"]).unwrap();
+        let names = |files: Vec<&UploadedFile>| files.iter().map(|file| file.filename.clone()).collect::<String>();
+        assert_eq!(
+            (names(post.files("cover")), names(post.files("photos")), names(post.files("title"))),
+            ("a".into(), "bc".into(), "".into())
+        );
+        assert_eq!(post.get("cover").unwrap(), &json!({"filename": "a", "content_type": "text/plain", "size": 1, "upload": 0}));
+        assert_eq!((params.uploads().len(), params.file("other").unwrap().field.as_str()), (4, "other"));
+        assert_eq!(params.permit(&["post", "other[]"]), Params::new());
+
+        // Of two forms, each with a list of files.
+        let mut more = Params::new();
+        more.insert_file("photos[]", file("e"));
+        more.insert_file("cover", file("f"));
+        let mut both = post.clone();
+        both.merge(more);
+        assert_eq!((names(both.files("photos")), names(both.files("cover")), both.uploads().len()), ("e".into(), "f".into(), 6));
+        both.merge(post);
+        assert_eq!((names(both.files("photos")), both.uploads().len()), ("bc".into(), 10));
+        both.merge(Params::parse_query("cover[x]=1"));
+        assert_eq!((both.file("cover"), both.get("cover").unwrap()), (None, &json!({"x": "1"})));
+        assert_eq!(Params::from_value(json!({"a": {"upload": 0}})).permit(&["a"]), Params::new());
     }
 
     #[test]

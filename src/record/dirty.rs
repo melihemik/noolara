@@ -5,6 +5,7 @@ use super::key::{Change, History, Refused};
 use super::model::{Model, ModelSchema};
 use super::value::Value;
 use crate::error::{Error, Result};
+use crate::http::Param;
 
 pub(crate) const LOCK_VERSION: &str = "lock_version";
 
@@ -87,7 +88,7 @@ pub(crate) fn mark_saved<M: Model>(record: &mut M, created: bool) {
 
 /// Set an attribute from a request parameter. If that isn't possible, the record remembers it for
 /// the validations.
-pub(crate) fn assign_param<M: ModelSchema>(record: &mut M, name: &str, param: &serde_json::Value) -> Result<()> {
+pub(crate) fn assign_param<M: ModelSchema>(record: &mut M, name: &str, param: Param<'_>) -> Result<()> {
     let error = match record.assign_attribute(name, param) {
         Ok(_) => None,
         Err(missing @ Error::RecordNotFound(_)) => return Err(missing),
@@ -100,7 +101,9 @@ pub(crate) fn assign_param<M: ModelSchema>(record: &mut M, name: &str, param: &s
     let refused = error.map(|error| {
         log::debug!("{} can't take {name}: {error}", M::model_name());
         let kind = error.validation_errors().and_then(|errors| errors.iter().next()).map_or("invalid", |error| &error.kind);
-        Refused { attribute: name.to_string(), kind: kind.to_string(), param: param.clone(), kept }
+        // Nobody can put a file into a form for the visitor.
+        let param = if param.file().is_some() { serde_json::Value::Null } else { param.value().clone() };
+        Refused { attribute: name.to_string(), kind: kind.to_string(), param, kept }
     });
     if let Some(history) = record.history_mut() {
         history.set_refused(name, refused);

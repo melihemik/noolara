@@ -10,6 +10,7 @@ use super::query::Query;
 use super::validations::UniquenessRule;
 use super::value::{ToValue, Value};
 use crate::error::Result;
+use crate::http::Param;
 use crate::support::time::format_db_timestamp;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use std::future::Future;
@@ -58,7 +59,7 @@ pub trait ModelSchema: Sized + Send + Sync + Unpin + Clone + 'static {
     /// Set the field of a column. `Ok(false)` if there is none.
     fn set_attribute(&mut self, column: &str, value: Value) -> Result<bool>;
     /// Assign a request parameter. `Ok(false)` for unknown and protected attributes.
-    fn assign_attribute(&mut self, name: &str, param: &serde_json::Value) -> Result<bool>;
+    fn assign_attribute(&mut self, name: &str, param: Param<'_>) -> Result<bool>;
 
     /// Give a value the type of a column's field.
     #[doc(hidden)]

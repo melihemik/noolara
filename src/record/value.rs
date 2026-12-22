@@ -2,6 +2,7 @@
 
 use super::errors::Errors;
 use crate::error::{Error, Result};
+use crate::http::Param;
 use crate::support::time::{format_db_timestamp, parse_timestamp};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use rust_decimal::Decimal;
@@ -182,10 +183,13 @@ pub trait FromValue: Sized {
 }
 
 /// Convert a request parameter into the type of the field with this name. An empty form field
-/// stands for "nothing" where the type has such a value: `None`, `false` or an empty list. It is
-/// a validation error if the value doesn't fit.
-pub fn cast_param<T: FromValue>(name: &str, param: &serde_json::Value) -> Result<T> {
-    let value = Value::from_json(param);
+/// stands for "nothing" where the type has such a value: `None`, `false` or an empty list. Of an
+/// uploaded file, the field gets the content. It is a validation error if the value doesn't fit.
+pub fn cast_param<T: FromValue>(name: &str, param: Param<'_>) -> Result<T> {
+    let value = match param.file() {
+        Some(file) => Value::Bytes(file.data.to_vec()),
+        None => Value::from_json(&param),
+    };
     let is_blank = value.is_null() || value.as_str().is_some_and(|text| text.trim().is_empty());
     if is_blank && let Ok(nothing) = T::from_value(Value::Null) {
         return Ok(nothing);
@@ -193,7 +197,7 @@ pub fn cast_param<T: FromValue>(name: &str, param: &serde_json::Value) -> Result
     T::from_value(value).map_err(|error| {
         log::debug!("{name}: {error}");
         let mut errors = Errors::new();
-        errors.add_kind(name, if is_blank { "blank" } else { T::refusal(&Value::from_json(param)) });
+        errors.add_kind(name, if is_blank { "blank" } else { T::refusal(&Value::from_json(&param)) });
         Error::RecordInvalid(errors)
     })
 }
@@ -674,15 +678,15 @@ mod tests {
     #[test]
     fn params_of_empty_form_fields() {
         let empty = json!("");
-        assert_eq!(cast_param::<Option<String>>("a", &empty).unwrap(), None);
-        assert_eq!(cast_param::<String>("a", &empty).unwrap(), "");
-        assert_eq!(cast_param::<Option<i64>>("a", &empty).unwrap(), None);
-        assert!(!cast_param::<bool>("a", &empty).unwrap());
-        assert_eq!(cast_param::<Vec<String>>("a", &empty).unwrap(), Vec::<String>::new());
-        assert_eq!(cast_param::<Option<String>>("a", &json!("a")).unwrap().as_deref(), Some("a"));
+        assert_eq!(cast_param::<Option<String>>("a", Param::new(&empty)).unwrap(), None);
+        assert_eq!(cast_param::<String>("a", Param::new(&empty)).unwrap(), "");
+        assert_eq!(cast_param::<Option<i64>>("a", Param::new(&empty)).unwrap(), None);
+        assert!(!cast_param::<bool>("a", Param::new(&empty)).unwrap());
+        assert_eq!(cast_param::<Vec<String>>("a", Param::new(&empty)).unwrap(), Vec::<String>::new());
+        assert_eq!(cast_param::<Option<String>>("a", Param::new(&json!("a"))).unwrap().as_deref(), Some("a"));
 
         fn refusal<T: FromValue + Debug>(param: serde_json::Value) -> String {
-            let error = cast_param::<T>("size", &param).unwrap_err();
+            let error = cast_param::<T>("size", Param::new(&param)).unwrap_err();
             error.validation_errors().unwrap().full_messages().join(", ")
         }
         assert_eq!(refusal::<i64>(empty), "Size can't be blank");

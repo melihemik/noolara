@@ -182,7 +182,7 @@ fn assignment(model: &Model, associations: TokenStream) -> TokenStream {
     });
     quote! {
         #[allow(unused_variables, unreachable_code)]
-        fn assign_attribute(&mut self, name: &str, param: &::noolara::serde_json::Value) -> ::noolara::Result<bool> {
+        fn assign_attribute(&mut self, name: &str, param: ::noolara::http::Param<'_>) -> ::noolara::Result<bool> {
             match name {
                 #(#arms)*
                 #password

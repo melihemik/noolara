@@ -20,7 +20,7 @@ impl App {
     pub(crate) fn context_for_cable(&self, request: Request) -> Context {
         let params = Params::parse_query(&request.query);
         let target = Target { controller: "noolara/cable".into(), action: "connect".into(), ..Default::default() };
-        let c = Context::for_target(self.clone(), Arc::new(request), params, Vec::new(), target);
+        let c = Context::for_target(self.clone(), Arc::new(request), params, target);
         self.load_session(&c);
         c
     }

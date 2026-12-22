@@ -11,14 +11,16 @@ pub(crate) mod network;
 pub mod params;
 pub mod request;
 pub mod response;
+mod upload;
 pub mod url;
 
 pub use body::Body;
 pub use cookies::{CookieOptions, SameSite, SetCookie};
 pub use format::Format;
-pub use params::{Params, Permit};
-pub use request::{Request, UploadedFile};
+pub use params::{Param, Params, Permit};
+pub use request::Request;
 pub use response::Response;
+pub use upload::UploadedFile;
 
 /// Reason phrase for common status codes (`200 OK`, `404 Not Found`).
 pub fn status_text(status: u16) -> &'static str {
@@ -142,6 +144,9 @@ pub fn mime_for_extension(extension: &str) -> &'static str {
         "webm" => "video/webm",
         "mov" => "video/quicktime",
         "mpeg" | "mpg" => "video/mpeg",
+        "avi" => "video/x-msvideo",
+        "mkv" => "video/x-matroska",
+        "ogv" => "video/ogg",
         "mp3" => "audio/mpeg",
         "m4a" => "audio/mp4",
         "ogg" | "oga" => "audio/ogg",
@@ -150,6 +155,11 @@ pub fn mime_for_extension(extension: &str) -> &'static str {
         "pdf" => "application/pdf",
         "zip" => "application/zip",
         "gz" => "application/gzip",
+        "bz2" => "application/x-bzip2",
+        "xz" => "application/x-xz",
+        "zst" => "application/zstd",
+        "7z" => "application/x-7z-compressed",
+        "rar" => "application/vnd.rar",
         "tar" => "application/x-tar",
         "wasm" => "application/wasm",
         "doc" => "application/msword",
@@ -158,6 +168,12 @@ pub fn mime_for_extension(extension: &str) -> &'static str {
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "ppt" => "application/vnd.ms-powerpoint",
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "odp" => "application/vnd.oasis.opendocument.presentation",
+        "epub" => "application/epub+zip",
+        "rtf" => "application/rtf",
+        "psd" => "image/vnd.adobe.photoshop",
         _ => "application/octet-stream",
     }
 }
