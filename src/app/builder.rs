@@ -1,0 +1,220 @@
+//! Putting an application together.
+
+use super::hosts::AllowedHosts;
+use super::{App, AppInner, Assets, Middleware, Next, SeedFn};
+use crate::cache::{Cache, RateLimiter};
+use crate::config::Config;
+use crate::controller::Context;
+use crate::error::{Error, Result};
+use crate::http::Response;
+use crate::http::network::TrustedProxies;
+use crate::i18n::I18n;
+use crate::record::{Db, Migration};
+use crate::routing::Router;
+use crate::security::{KeyGenerator, MessageEncryptor};
+use crate::view::ViewEngine;
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+/// Builder for an [`App`] (`config/application.rb` + `config/routes.rb`).
+pub struct Application {
+    config: Config,
+    router: Router,
+    migrations: Vec<Box<dyn Migration>>,
+    seeds: Option<SeedFn>,
+    middleware: Vec<Middleware>,
+    extensions: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
+    initializers: Vec<Box<dyn FnOnce(&App) + Send>>,
+    i18n_setup: Vec<Box<dyn FnOnce(&mut I18n) + Send>>,
+    jobs: crate::jobs::JobRegistry,
+    channels: crate::cable::ChannelRegistry,
+    db: Option<Db>,
+}
+
+impl Application {
+    /// Load the configuration for the current environment (`NOOLARA_ENV`).
+    pub fn new() -> Result<Self> {
+        Ok(Self::with_config(Config::load()?))
+    }
+
+    pub fn with_config(config: Config) -> Self {
+        Application {
+            config,
+            router: Router::new(),
+            migrations: Vec::new(),
+            seeds: None,
+            middleware: Vec::new(),
+            extensions: HashMap::new(),
+            initializers: Vec::new(),
+            i18n_setup: Vec::new(),
+            jobs: Default::default(),
+            channels: Default::default(),
+            db: None,
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Change configuration in code (`config.x = ...`).
+    pub fn configure(mut self, f: impl FnOnce(&mut Config)) -> Self {
+        f(&mut self.config);
+        self
+    }
+
+    /// Draw routes (`config/routes.rb`).
+    pub fn routes(mut self, f: impl FnOnce(&mut Router)) -> Self {
+        self.router.draw(f);
+        self
+    }
+
+    /// Register the app's migrations (`db/migrate`).
+    pub fn migrations(mut self, migrations: Vec<Box<dyn Migration>>) -> Self {
+        self.migrations.extend(migrations);
+        self
+    }
+
+    /// `db/seeds.rb`.
+    pub fn seeds<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(App) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.seeds = Some(Arc::new(move |app| Box::pin(f(app))));
+        self
+    }
+
+    /// Add a middleware (outermost first). It surrounds all requests that aren't for files, also
+    /// those without a route.
+    pub fn middleware<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(Context, Next) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Response>> + Send + 'static,
+    {
+        self.middleware.push(Arc::new(move |c, next| Box::pin(f(c, next))));
+        self
+    }
+
+    /// Share a value with every request (`c.app().state::<T>()`).
+    pub fn manage<T: Any + Send + Sync>(mut self, value: T) -> Self {
+        self.extensions.insert(TypeId::of::<T>(), Arc::new(value));
+        self
+    }
+
+    /// Run code once the app is built (`config/initializers`).
+    pub fn initializer(mut self, f: impl FnOnce(&App) + Send + 'static) -> Self {
+        self.initializers.push(Box::new(f));
+        self
+    }
+
+    /// Add translations in code.
+    pub fn i18n(mut self, f: impl FnOnce(&mut I18n) + Send + 'static) -> Self {
+        self.i18n_setup.push(Box::new(f));
+        self
+    }
+
+    /// Register a background job type (needed by the `database` adapter and `jobs:work`).
+    pub fn job<J: crate::jobs::Job>(mut self) -> Self {
+        self.jobs.register::<J>();
+        self
+    }
+
+    /// Register an ActionCable channel.
+    pub fn channel<C: crate::cable::Channel>(mut self) -> Self {
+        self.channels.register::<C>();
+        self
+    }
+
+    /// Use an existing database handle instead of connecting to `database.url`.
+    pub fn database(mut self, db: Db) -> Self {
+        self.db = Some(db);
+        self
+    }
+
+    /// Connect services and compile routes.
+    pub async fn build(self) -> Result<App> {
+        let config = self.config;
+        for warning in &config.warnings {
+            log::warn!("{warning}");
+        }
+        config.validate()?;
+        let allowed_hosts = AllowedHosts::parse(&config.security.allowed_hosts)?;
+        let trusted_proxies = TrustedProxies::parse(&config.server.trusted_proxies)?;
+        let routes = Arc::new(self.router.build()?);
+        if config.env.is_test() {
+            crate::security::password::set_min_cost(true);
+        }
+        if config.security.expose_detailed_errors {
+            super::errors::watch_panics();
+        }
+
+        let db = match self.db {
+            Some(db) => Some(db),
+            None if !config.database.url.is_empty() => {
+                let db = Db::connect_with(&config.database.url, config.database.pool_options()).await?;
+                Some(db.with_query_logging(config.database.log_queries))
+            }
+            None => None,
+        };
+
+        let mut i18n = I18n::new(&config.i18n.default_locale);
+        i18n.set_available_locales(config.i18n.available_locales.clone());
+        let locales_dir = config.path("config/locales");
+        if locales_dir.is_dir() {
+            i18n.load_dir(&locales_dir)?;
+        }
+        for setup in self.i18n_setup {
+            setup(&mut i18n);
+        }
+        let i18n = Arc::new(i18n);
+
+        let assets = Arc::new(Assets::new(&config));
+        let views = ViewEngine::new(&config, assets.clone(), routes.clone(), i18n.clone());
+        let cache = match config.cache.store.as_str() {
+            "null" => Cache::null(),
+            "memory" => Cache::memory(config.cache.max_entries),
+            other => return Err(Error::Config(format!("cache.store: there is no {other:?}, only \"memory\" and \"null\""))),
+        };
+        let keys = KeyGenerator::new(&config.secret_key_base);
+
+        let app = App(Arc::new(AppInner {
+            routes,
+            views,
+            assets,
+            i18n,
+            cache,
+            rate_limiter: RateLimiter::default(),
+            cookie_encryptor: MessageEncryptor::new(keys.generate_key("authenticated encrypted cookie")),
+            keys,
+            allowed_hosts,
+            trusted_proxies,
+            migrations: self.migrations,
+            migrated: AtomicBool::new(false),
+            seeds: self.seeds,
+            middleware: self.middleware,
+            extensions: self.extensions,
+            jobs: crate::jobs::JobSystem::new(&config, self.jobs),
+            mailer: crate::mailer::Mailer::new(&config),
+            cable: crate::cable::Cable::new(self.channels),
+            storage: crate::storage::Storage::new(config.path(&config.storage.root)),
+            db,
+            config,
+        }));
+        app.0.jobs.attach(&app);
+        app.0.views.set_stream_signer(app.message_verifier("turbo-stream"));
+        for initializer in self.initializers {
+            initializer(&app);
+        }
+        Ok(app)
+    }
+
+    /// Build the app and run the command-line interface (`server`, `db:migrate`, `routes`, ...).
+    pub async fn run(self) -> Result<()> {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        crate::cli::run(self, args).await
+    }
+}

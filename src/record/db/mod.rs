@@ -159,6 +159,7 @@ impl Db {
             },
         };
         let result = result.map_err(|e| e.in_statement(sql));
+        crate::support::current::count_query(started.elapsed());
         self.log(sql, params, started, result.as_ref().err());
         result
     }

@@ -35,6 +35,17 @@ pub fn expand(model: &Model) -> Result<TokenStream> {
             #passwords
             #associations
         }
+
+        #[automatically_derived]
+        impl ::noolara::controller::CacheKey for #ident {
+            fn to_cache_key(&self) -> ::std::string::String {
+                ::noolara::record::cache_key(self)
+            }
+
+            fn changed_at(&self) -> ::std::option::Option<::noolara::chrono::DateTime<::noolara::chrono::Utc>> {
+                ::noolara::record::changed_at(self)
+            }
+        }
         #secure_password
         #methods
     })

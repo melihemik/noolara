@@ -47,6 +47,17 @@ en:
       last_word_connector: ", and "
   errors:
     format: "%{attribute} %{message}"
+    pages:
+      "400": "Your browser sent something that we couldn't understand. Please check it and try again."
+      "401": "Please sign in to see this page."
+      "403": "You are not allowed to see this page."
+      "404": "The page you were looking for doesn't exist. You may have mistyped the address, or the page may have moved."
+      "409": "Someone else has made a change that conflicts with yours. Please reload the page and try again."
+      "413": "What you are sending is too large."
+      "422": "The change you wanted was rejected. Please go back, reload the page and try again."
+      "429": "Too many requests. Please try again later."
+      "500": "We're sorry, but something went wrong."
+      "503": "We are down for maintenance. Please try again later."
     messages:
       accepted: must be accepted
       blank: can't be blank

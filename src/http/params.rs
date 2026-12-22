@@ -11,20 +11,47 @@ use serde_json::{Map, Value};
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Params(Map<String, Value>);
 
-/// A key accepted by [`Params::permit`]: either a scalar field or a nested list/object.
-#[derive(Debug, Clone)]
+/// Keys nested deeper than this are taken literally, as `a[b][c]`.
+const MAX_DEPTH: usize = 32;
+
+/// A key accepted by [`Params::permit`]. Written as in a form's field names:
+///
+/// | | |
+/// |---|---|
+/// | `"title"` | a single value |
+/// | `"tags[]"` | a list of values |
+/// | `"address[street]"` | a value of a hash (`address: [:street]`) |
+/// | `"comments_attributes[][body]"` | a value of every hash in a list |
+/// | `"settings{}"` | a hash with any content |
+#[derive(Debug, Clone, PartialEq)]
 pub enum Permit {
-    /// A scalar value: `"title"`.
+    /// A single value: `"title"`.
     Field(&'static str),
-    /// An array of scalars: `tags: []`.
+    /// A list of values: `tags: []`.
     Array(&'static str),
-    /// A nested hash with its own permitted keys: `address: [:street, :city]`.
+    /// A hash, or a list of hashes, with its own permitted keys: `address: [:street, :city]`.
     Nested(&'static str, Vec<Permit>),
+    /// A hash with any content: `settings: {}`.
+    Hash(&'static str),
 }
 
 impl From<&'static str> for Permit {
-    fn from(s: &'static str) -> Self {
-        if let Some(name) = s.strip_suffix("[]") { Permit::Array(name) } else { Permit::Field(s) }
+    fn from(key: &'static str) -> Self {
+        if let Some(name) = key.strip_suffix("{}") {
+            return Permit::Hash(name);
+        }
+        let Some((name, inner)) = key.split_once('[').and_then(|(name, rest)| Some((name, rest.strip_suffix(']')?))) else {
+            return Permit::Field(key);
+        };
+        if inner.is_empty() {
+            return Permit::Array(name);
+        }
+        // From the inside out: `a[][b][c]` has the keys `c`, `b` and `a`.
+        let is_list = inner.ends_with("][");
+        let mut keys = inner.split("][").filter(|key| !key.is_empty()).collect::<Vec<_>>().into_iter().rev();
+        let Some(last) = keys.next() else { return Permit::Array(name) };
+        let innermost = if is_list { Permit::Array(last) } else { Permit::Field(last) };
+        Permit::Nested(name, vec![keys.fold(innermost, |rule, key| Permit::Nested(key, vec![rule]))])
     }
 }
 
@@ -87,17 +114,33 @@ impl Params {
         }
     }
 
+    /// A value, also from inside: `params.get("post[tags][0]")` (`params.dig`).
+    ///
+    /// ```
+    /// use noolara::http::Params;
+    /// let params = Params::parse_query("post[title]=Hi&post[tags][]=a&post[tags][]=b");
+    /// assert_eq!(params.get("post[title]").unwrap(), "Hi");
+    /// assert_eq!(params.get("post[tags][1]").unwrap(), "b");
+    /// ```
     pub fn get(&self, key: &str) -> Option<&Value> {
-        self.0.get(key)
+        self.0.get(key).or_else(|| {
+            let mut path = parse_key(key).into_iter();
+            let first = self.0.get(&path.next()?.name()?)?;
+            path.try_fold(first, |value, segment| match (value, segment.name()?) {
+                (Value::Object(map), key) => map.get(&key),
+                (Value::Array(items), index) => items.get(index.parse::<usize>().ok()?),
+                _ => None,
+            })
+        })
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
-        self.0.contains_key(key)
+        self.get(key).is_some()
     }
 
     /// The value as a string (numbers and booleans are stringified).
     pub fn get_str(&self, key: &str) -> Option<String> {
-        self.0.get(key).and_then(value_to_string)
+        self.get(key).and_then(value_to_string)
     }
 
     /// Parse a value into any `FromStr` type: `params.parse::<i64>("page")`.
@@ -105,14 +148,27 @@ impl Params {
         self.get_str(key).and_then(|s| s.trim().parse().ok())
     }
 
-    /// The `:id` parameter as an integer, or a 404 when missing / malformed.
+    /// The `:id` parameter as an integer, or a 404 when missing / malformed. Something readable
+    /// may follow the number: `12-my-title` is 12.
     pub fn id(&self) -> Result<i64> {
-        self.parse::<i64>("id").ok_or_else(|| Error::RecordNotFound(format!("record with id={:?}", self.get_str("id"))))
+        let id = self.get_str("id").unwrap_or_default();
+        let number = id.trim_start_matches('-').split('-').next().unwrap_or_default();
+        let sign = &id[..id.len() - id.trim_start_matches('-').len()];
+        format!("{sign}{number}").parse().map_err(|_| self.no_id())
+    }
+
+    /// The `:id` parameter as another type: `params.id_as::<Uuid>()`.
+    pub fn id_as<T: std::str::FromStr>(&self) -> Result<T> {
+        self.parse("id").ok_or_else(|| self.no_id())
+    }
+
+    fn no_id(&self) -> Error {
+        Error::RecordNotFound(format!("a record with 'id'={}", self.get_str("id").unwrap_or_default()))
     }
 
     /// Nested params under `key`.
     pub fn nested(&self, key: &str) -> Option<Params> {
-        match self.0.get(key) {
+        match self.get(key) {
             Some(Value::Object(m)) => Some(Params(m.clone())),
             _ => None,
         }
@@ -120,7 +176,7 @@ impl Params {
 
     /// `params.require(:post)` – fails with `ParameterMissing` when absent or empty.
     pub fn require(&self, key: &str) -> Result<Params> {
-        match self.0.get(key) {
+        match self.get(key) {
             Some(Value::Object(m)) if !m.is_empty() => Ok(Params(m.clone())),
             Some(v) if !v.is_blank() && !v.is_object() => {
                 let mut p = Params::new();
@@ -131,12 +187,23 @@ impl Params {
         }
     }
 
-    /// `params.permit(:title, :body, tags: [])` – keep only the listed keys.
+    /// `params.permit(:title, tags: [], address: [:street])` – keep only the listed keys, see
+    /// [`Permit`].
     ///
-    /// Strings ending in `[]` permit arrays of scalars. Use [`Permit::Nested`]
-    /// for nested hashes.
+    /// ```
+    /// use noolara::http::Params;
+    /// let params = Params::parse_query("title=Hi&admin=1&tags[]=a&address[street]=x&address[secret]=y");
+    /// let permitted = params.permit(&["title", "tags[]", "address[street]"]);
+    /// assert_eq!(permitted.to_value(), serde_json::json!({"title": "Hi", "tags": ["a"], "address": {"street": "x"}}));
+    /// ```
     pub fn permit<P: Into<Permit> + Clone>(&self, keys: &[P]) -> Params {
-        let rules: Vec<Permit> = keys.iter().cloned().map(Into::into).collect();
+        let rules = merge_rules(keys.iter().cloned().map(Into::into).collect());
+        if log::log_enabled!(log::Level::Debug) {
+            let unpermitted: Vec<&str> = self.0.keys().filter(|key| !rules.iter().any(|r| r.key() == *key)).map(String::as_str).collect();
+            if !unpermitted.is_empty() {
+                log::debug!("Unpermitted parameters: {}", unpermitted.join(", "));
+            }
+        }
         Params(permit_map(&self.0, &rules))
     }
 
@@ -153,7 +220,7 @@ impl Params {
 
     /// Fetch and deserialize a single key.
     pub fn fetch<T: DeserializeOwned>(&self, key: &str) -> Result<T> {
-        let v = self.0.get(key).cloned().ok_or_else(|| Error::ParameterMissing(key.into()))?;
+        let v = self.get(key).cloned().ok_or_else(|| Error::ParameterMissing(key.into()))?;
         super::lenient::from_value(v).map_err(|e| Error::BadRequest(format!("{key}: {e}")))
     }
 
@@ -212,37 +279,65 @@ pub(crate) fn value_to_string(v: &Value) -> Option<String> {
     }
 }
 
-fn permit_map(map: &Map<String, Value>, rules: &[Permit]) -> Map<String, Value> {
-    let mut out = Map::new();
-    for rule in rules {
-        match rule {
-            Permit::Field(k) => {
-                if let Some(v) = map.get(*k)
-                    && !v.is_object()
-                    && !v.is_array()
-                {
-                    out.insert(k.to_string(), v.clone());
-                }
-            }
-            Permit::Array(k) => {
-                if let Some(Value::Array(items)) = map.get(*k) {
-                    let scalars: Vec<Value> = items.iter().filter(|v| !v.is_object() && !v.is_array()).cloned().collect();
-                    out.insert(k.to_string(), Value::Array(scalars));
-                }
-            }
-            Permit::Nested(k, inner) => match map.get(*k) {
-                Some(Value::Object(m)) => {
-                    out.insert(k.to_string(), Value::Object(permit_map(m, inner)));
-                }
-                Some(Value::Array(items)) => {
-                    let list = items.iter().filter_map(|i| i.as_object().map(|m| Value::Object(permit_map(m, inner)))).collect();
-                    out.insert(k.to_string(), Value::Array(list));
-                }
-                _ => {}
-            },
+impl Permit {
+    fn key(&self) -> &'static str {
+        match self {
+            Permit::Field(key) | Permit::Array(key) | Permit::Nested(key, _) | Permit::Hash(key) => key,
         }
     }
-    out
+}
+
+/// `address[street]` and `address[city]` are about the same hash.
+fn merge_rules(rules: Vec<Permit>) -> Vec<Permit> {
+    let mut merged: Vec<Permit> = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let Permit::Nested(key, inner) = rule else {
+            merged.push(rule);
+            continue;
+        };
+        let known = merged.iter_mut().find_map(|known| match known {
+            Permit::Nested(other, known) if *other == key => Some(known),
+            _ => None,
+        });
+        match known {
+            Some(known) => known.extend(inner),
+            None => merged.push(Permit::Nested(key, inner)),
+        }
+    }
+    for rule in &mut merged {
+        if let Permit::Nested(_, inner) = rule {
+            *inner = merge_rules(std::mem::take(inner));
+        }
+    }
+    merged
+}
+
+fn permit_map(map: &Map<String, Value>, rules: &[Permit]) -> Map<String, Value> {
+    let is_single = |value: &Value| !value.is_object() && !value.is_array();
+    let mut permitted = Map::new();
+    for rule in rules {
+        let value = match (rule, map.get(rule.key())) {
+            (Permit::Field(_), Some(value)) if is_single(value) => value.clone(),
+            (Permit::Array(_), Some(Value::Array(items))) => items.iter().filter(|item| is_single(item)).cloned().collect(),
+            (Permit::Hash(_), Some(value @ Value::Object(_))) => value.clone(),
+            (Permit::Nested(_, inner), Some(Value::Array(items))) => {
+                items.iter().filter_map(Value::as_object).map(|item| permit_map(item, inner)).collect()
+            }
+            (Permit::Nested(_, inner), Some(Value::Object(nested))) if is_numbered(nested) => {
+                let permit = |(key, item): (&String, &Value)| Some((key.clone(), permit_map(item.as_object()?, inner).into()));
+                Value::Object(nested.iter().filter_map(permit).collect())
+            }
+            (Permit::Nested(_, inner), Some(Value::Object(nested))) => permit_map(nested, inner).into(),
+            _ => continue,
+        };
+        permitted.insert(rule.key().to_string(), value);
+    }
+    permitted
+}
+
+/// Whether this is a list as nested forms send it: `comments[0][body]`.
+fn is_numbered(map: &Map<String, Value>) -> bool {
+    !map.is_empty() && map.iter().all(|(key, value)| value.is_object() && key.parse::<i64>().is_ok())
 }
 
 fn filter_value(v: &Value, filters: &[String]) -> Value {
@@ -251,7 +346,7 @@ fn filter_value(v: &Value, filters: &[String]) -> Value {
             m.iter()
                 .map(|(k, v)| {
                     let lk = k.to_lowercase();
-                    if filters.iter().any(|f| lk.contains(f.as_str())) {
+                    if filters.iter().any(|f| lk.contains(&f.to_lowercase())) {
                         (k.clone(), Value::String("[FILTERED]".into()))
                     } else {
                         (k.clone(), filter_value(v, filters))
@@ -264,83 +359,84 @@ fn filter_value(v: &Value, filters: &[String]) -> Value {
     }
 }
 
-enum Seg {
+/// A step into nested parameters.
+enum Segment {
     Key(String),
+    /// `[]`: another item of a list.
     Push,
 }
 
-fn parse_key(key: &str) -> Vec<Seg> {
-    let mut segs = Vec::new();
-    let (base, mut rest) = match key.find('[') {
-        Some(i) if i > 0 => (&key[..i], &key[i..]),
-        _ => return vec![Seg::Key(key.to_string())],
-    };
-    segs.push(Seg::Key(base.to_string()));
-    while let Some(stripped) = rest.strip_prefix('[') {
-        match stripped.find(']') {
-            Some(end) => {
-                let inner = &stripped[..end];
-                if inner.is_empty() {
-                    segs.push(Seg::Push);
-                } else {
-                    segs.push(Seg::Key(inner.to_string()));
-                }
-                rest = &stripped[end + 1..];
-            }
+impl Segment {
+    fn name(self) -> Option<String> {
+        match self {
+            Segment::Key(name) => Some(name),
+            Segment::Push => None,
+        }
+    }
+
+    /// What a value must be for this step.
+    fn container(&self) -> Value {
+        match self {
+            Segment::Key(_) => Value::Object(Map::new()),
+            Segment::Push => Value::Array(Vec::new()),
+        }
+    }
+}
+
+/// The steps of `post[comments][][body]`. A key that isn't well-formed is one step.
+fn parse_key(key: &str) -> Vec<Segment> {
+    let literally = || vec![Segment::Key(key.to_string())];
+    let Some((base, rest)) = key.split_once('[').filter(|(base, _)| !base.is_empty()) else { return literally() };
+    let mut segments = vec![Segment::Key(base.to_string())];
+    for part in rest.split('[') {
+        if segments.len() > MAX_DEPTH {
+            return literally();
+        }
+        match part.split_once(']') {
+            Some(("", _)) => segments.push(Segment::Push),
+            Some((name, _)) => segments.push(Segment::Key(name.to_string())),
             None => break,
         }
     }
-    segs
+    segments
+}
+
+/// Whether there is a value already. There is always room for another item of a list.
+fn has_path(value: &Value, path: &[Segment]) -> bool {
+    match path.split_first() {
+        None => true,
+        Some((Segment::Key(key), rest)) => value.get(key).is_some_and(|value| has_path(value, rest)),
+        Some((Segment::Push, _)) => false,
+    }
 }
 
 fn insert_nested(root: &mut Value, key: &str, value: Value) {
-    let segs = parse_key(key);
-    insert_segs(root, &segs, value);
+    insert_at(root, &parse_key(key), value);
 }
 
-fn insert_segs(target: &mut Value, segs: &[Seg], value: Value) {
-    let Some((first, rest)) = segs.split_first() else { return };
+fn insert_at(target: &mut Value, segments: &[Segment], value: Value) {
+    let Some((first, rest)) = segments.split_first() else {
+        *target = value;
+        return;
+    };
     match first {
-        Seg::Key(k) => {
-            if !target.is_object() {
-                *target = Value::Object(Map::new());
-            }
-            let obj = target.as_object_mut().expect("object");
-            if rest.is_empty() {
-                obj.insert(k.clone(), value);
-                return;
-            }
-            let child = obj.entry(k.clone()).or_insert_with(|| match rest[0] {
-                Seg::Push => Value::Array(vec![]),
-                Seg::Key(_) => Value::Object(Map::new()),
-            });
-            insert_segs(child, rest, value);
-        }
-        Seg::Push => {
-            if !target.is_array() {
-                *target = Value::Array(vec![]);
-            }
-            let arr = target.as_array_mut().expect("array");
-            if rest.is_empty() {
-                arr.push(value);
-                return;
-            }
-            // items[][name]=a&items[][price]=1 -> start a new hash when the key repeats.
-            let next_key = match &rest[0] {
-                Seg::Key(k) => Some(k.clone()),
-                Seg::Push => None,
-            };
-            let reuse = match (arr.last(), &next_key) {
-                (Some(Value::Object(m)), Some(k)) => !m.contains_key(k),
-                _ => false,
-            };
-            if !reuse {
-                arr.push(Value::Object(Map::new()));
-            }
-            let last = arr.last_mut().expect("just pushed");
-            insert_segs(last, rest, value);
-        }
+        Segment::Key(_) if !target.is_object() => *target = first.container(),
+        Segment::Push if !target.is_array() => *target = first.container(),
+        _ => {}
     }
+    let child = match (target, first) {
+        (Value::Object(map), Segment::Key(key)) => map.entry(key.clone()).or_insert(Value::Null),
+        (Value::Array(items), _) => {
+            // `items[][name]=a&items[][price]=1` is one item, until a key comes again.
+            let continues = matches!(rest.first(), Some(Segment::Key(_))) && items.last().is_some_and(|last| !has_path(last, rest));
+            if !continues {
+                items.push(Value::Null);
+            }
+            items.last_mut().expect("there is an item")
+        }
+        _ => unreachable!("the target has the kind that the segment needs"),
+    };
+    insert_at(child, rest, value);
 }
 
 #[cfg(test)]
@@ -370,6 +466,54 @@ mod tests {
         assert_eq!(nested.to_value(), json!({"title": "Hi", "meta": {"x": "1"}}));
         assert!(matches!(p.require("user"), Err(Error::ParameterMissing(_))));
         assert!(p.expect("post", &["title"]).is_ok());
+    }
+
+    #[test]
+    fn permitted_forms() {
+        use Permit::{Array, Field, Hash, Nested};
+        let rule = |key: &'static str| Permit::from(key);
+        assert_eq!(rule("a[]"), Array("a"));
+        assert_eq!(rule("a{}"), Hash("a"));
+        assert_eq!(rule("a[b]"), Nested("a", vec![Field("b")]));
+        assert_eq!(rule("a[][b]"), Nested("a", vec![Field("b")]));
+        assert_eq!(rule("a[b][]"), Nested("a", vec![Array("b")]));
+        assert_eq!(rule("a[][b][][c]"), Nested("a", vec![Nested("b", vec![Field("c")])]));
+        assert_eq!((rule("a[][]"), rule("a[b")), (Array("a"), Field("a[b")));
+
+        let form =
+            "title=x&comments[0][id]=1&comments[0][body]=Hi&comments[0][admin]=1&comments[1][body]=Yo&author[name]=Ada&author[role]=x";
+        let permitted = Params::parse_query(form).permit(&["title", "comments[][id]", "comments[][body]", "author[name]"]);
+        let expected = json!({"title": "x", "comments": {"0": {"id": "1", "body": "Hi"}, "1": {"body": "Yo"}}, "author": {"name": "Ada"}});
+        assert_eq!(permitted.to_value(), expected);
+        let list = Params::from_value(json!({"comments": [{"body": "Hi", "admin": true}, 5], "settings": {"a": {"b": 1}}, "x": [1, {}]}));
+        let permitted = list.permit(&["comments[][body]", "settings{}", "x[]"]);
+        assert_eq!(permitted.to_value(), json!({"comments": [{"body": "Hi"}], "settings": {"a": {"b": 1}}, "x": [1]}));
+    }
+
+    #[test]
+    fn unusual_keys() {
+        let parse = |query: &str| Params::parse_query(query).to_value();
+        assert_eq!(parse("a[b=1&[c]=2&=3"), json!({"a": "1", "[c]": "2", "": "3"}));
+        assert_eq!(parse("a=1&a[b]=2"), json!({"a": {"b": "2"}}));
+        assert_eq!(parse("a[][b][c]=1&a[][b][d]=2&a[][b][c]=3"), json!({"a": [{"b": {"c": "1", "d": "2"}}, {"b": {"c": "3"}}]}));
+        assert_eq!(parse("a[][t][]=1&a[][t][]=2&a[][n]=3&a[][n]=4"), json!({"a": [{"t": ["1", "2"], "n": "3"}, {"n": "4"}]}));
+        assert_eq!(parse("a[][]=1&a[][]=2"), json!({"a": [["1"], ["2"]]}));
+        let deep = format!("a{}=1", "[b]".repeat(100_000));
+        assert_eq!(Params::parse_query(&deep).len(), 1);
+        assert_eq!(Params::parse_query(&deep).keys().next().unwrap().len(), deep.len() - 2);
+    }
+
+    #[test]
+    fn values_inside() {
+        let p = Params::parse_query("post[tags][]=x&post[tags][]=y&post[a][b]=5&id=12-my-title");
+        assert_eq!(p.get_str("post[tags][1]").as_deref(), Some("y"));
+        assert_eq!(p.parse::<i64>("post[a][b]"), Some(5));
+        assert_eq!((p.get("post[tags][9]"), p.get("post[none][b]"), p.get("post[tags][]")), (None, None, None));
+        assert_eq!(p.id().unwrap(), 12);
+        let id = |id: &str| Params::parse_query(&format!("id={id}")).id().ok();
+        assert_eq!((id("7"), id("-7"), id("x"), id(""), id("--5"), id("5x")), (Some(7), Some(-7), None, None, None, None));
+        assert_eq!(Params::parse_query("id=ab").id_as::<String>().unwrap(), "ab");
+        assert_eq!(Params::new().id_as::<i64>().unwrap_err().status(), 404);
     }
 
     #[test]

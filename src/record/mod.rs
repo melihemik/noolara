@@ -70,6 +70,8 @@ pub use key::{Change, Id, KeyField, PrimaryKey};
 pub use migration::{ColumnDef, ColumnType, IndexDef, Migration, MigrationStatus, Migrator, OnDelete, Schema, TableBuilder};
 pub use model::{HasSecurePassword, Model, ModelSchema};
 pub use persistence::Record;
+#[doc(hidden)]
+pub use persistence::{cache_key, changed_at};
 pub use query::{Clause, Order, Page, Query};
 pub use validations::UniquenessRule;
 pub use value::{FromValue, IntoValues, Json, ToValue, Value};

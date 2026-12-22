@@ -1,10 +1,12 @@
 //! The application command line (`bin/rails`): `cargo run -- <command>`.
 
 use crate::app::{App, Application};
-use crate::config::{Config, Credentials};
+use crate::config::{Config, Credentials, LogConfig};
 use crate::error::{Error, Result};
 use crate::record::Db;
 use crate::record::db::{Dialect, redact_url, sqlite_path};
+use crate::support::current;
+use std::io::Write;
 
 const HELP: &str = "\
 Usage: cargo run -- <command> [options]
@@ -47,16 +49,28 @@ fn flag(args: &[String], short: &str, long: &str) -> Option<String> {
     None
 }
 
-fn init_logging() {
-    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-        .format_timestamp(None)
-        .format_target(false)
+fn init_logging(settings: &LogConfig) {
+    let mut filter = settings.level.clone();
+    if matches!(filter.as_str(), "info" | "debug" | "trace") {
+        // What goes on inside of the libraries is rarely of interest.
+        filter.push_str(",actix_server=warn,actix_http=info,actix_web=info,mio=info,hyper=info,sqlx=warn");
+    }
+    let shows_id = settings.request_id;
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(filter))
+        .format(move |line, record| {
+            let style = line.default_level_style(record.level());
+            write!(line, "[{style}{:<5}{style:#}] ", record.level())?;
+            if let Some(id) = current::id().filter(|_| shows_id) {
+                write!(line, "[{id}] ")?;
+            }
+            writeln!(line, "{}", record.args())
+        })
         .try_init();
 }
 
 /// Run a command against an application.
 pub async fn run(application: Application, args: Vec<String>) -> Result<()> {
-    init_logging();
+    init_logging(&application.config().log);
     let command = args.first().cloned().unwrap_or_else(|| "server".into());
     let rest: Vec<String> = args.iter().skip(1).cloned().collect();
     match command.as_str() {

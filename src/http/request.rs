@@ -1,60 +1,18 @@
 //! An owned HTTP request.
 
 use super::cookies::parse_cookie_header;
+use super::format::{Format, accepted};
 use super::params::Params;
+use super::url::without_port;
 use crate::error::{Error, Result};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
+use serde_json::Value;
 use std::collections::HashMap;
 
-/// Response formats understood by `respond_to`-style branching.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Format {
-    Html,
-    Json,
-    TurboStream,
-    Xml,
-    Text,
-    Csv,
-    Other(String),
-}
-
-impl Format {
-    pub fn from_extension(ext: &str) -> Format {
-        match ext.to_ascii_lowercase().as_str() {
-            "html" | "htm" => Format::Html,
-            "json" => Format::Json,
-            "turbo_stream" => Format::TurboStream,
-            "xml" => Format::Xml,
-            "txt" | "text" => Format::Text,
-            "csv" => Format::Csv,
-            other => Format::Other(other.to_string()),
-        }
-    }
-
-    pub fn extension(&self) -> &str {
-        match self {
-            Format::Html => "html",
-            Format::Json => "json",
-            Format::TurboStream => "turbo_stream",
-            Format::Xml => "xml",
-            Format::Text => "txt",
-            Format::Csv => "csv",
-            Format::Other(s) => s,
-        }
-    }
-
-    pub fn mime(&self) -> &'static str {
-        match self {
-            Format::Html => "text/html; charset=utf-8",
-            Format::Json => "application/json",
-            Format::TurboStream => "text/vnd.turbo-stream.html; charset=utf-8",
-            Format::Xml => "application/xml",
-            Format::Text => "text/plain; charset=utf-8",
-            Format::Csv => "text/csv",
-            Format::Other(_) => "application/octet-stream",
-        }
-    }
-}
+/// How many parameters a query string or a body can have, as in Rack.
+const MAX_PARAMS: usize = 4096;
 
 /// A file uploaded through a `multipart/form-data` form.
 #[derive(Debug, Clone)]
@@ -83,25 +41,31 @@ pub struct Request {
     pub body: Bytes,
     pub remote_ip: Option<String>,
     pub scheme: String,
+    /// With the port, if there is one: `localhost:3000`.
     pub host: String,
 }
 
 impl Request {
-    /// Build a request from a method and a URI such as `/posts?page=2`.
+    /// Build a request from a method and a URI such as `/posts?page=2`, or a whole URL.
     pub fn new(method: &str, uri: &str) -> Self {
-        let (path, query) = match uri.split_once('?') {
-            Some((p, q)) => (p.to_string(), q.to_string()),
-            None => (uri.to_string(), String::new()),
+        let (scheme, host, uri) = match uri.split_once("://") {
+            Some((scheme, rest)) if !scheme.contains(['/', '?']) => {
+                let end = rest.find(['/', '?']).unwrap_or(rest.len());
+                (scheme, &rest[..end], &rest[end..])
+            }
+            _ => ("http", "localhost", uri),
         };
+        let uri = uri.split('#').next().unwrap_or_default();
+        let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
         Request {
             method: method.to_ascii_uppercase(),
-            path: if path.is_empty() { "/".into() } else { path },
-            query,
+            path: if path.is_empty() { "/".into() } else { path.to_string() },
+            query: query.to_string(),
             headers: Vec::new(),
             body: Bytes::new(),
             remote_ip: Some("127.0.0.1".into()),
-            scheme: "http".into(),
-            host: "localhost".into(),
+            scheme: scheme.to_string(),
+            host: host.to_string(),
         }
     }
 
@@ -122,16 +86,34 @@ impl Request {
 
     /// First value of a header (case-insensitive).
     pub fn header(&self, name: &str) -> Option<&str> {
-        let name = name.to_ascii_lowercase();
-        self.headers.iter().find(|(k, _)| *k == name).map(|(_, v)| v.as_str())
+        self.headers.iter().find(|(known, _)| known.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
+    }
+
+    /// All values of a header that comes more than once.
+    pub fn header_values<'a>(&'a self, name: &'a str) -> impl DoubleEndedIterator<Item = &'a str> {
+        self.headers.iter().filter(move |(known, _)| known.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
     }
 
     pub fn content_type(&self) -> &str {
         self.header("content-type").unwrap_or("")
     }
 
+    pub fn user_agent(&self) -> &str {
+        self.header("user-agent").unwrap_or("")
+    }
+
+    /// Where the request came from, if the browser says so.
+    pub fn referer(&self) -> Option<&str> {
+        self.header("referer").filter(|url| !url.is_empty())
+    }
+
     pub fn cookies(&self) -> HashMap<String, String> {
-        self.headers.iter().filter(|(k, _)| k == "cookie").flat_map(|(_, v)| parse_cookie_header(v)).collect()
+        // The most specific cookie comes first.
+        let mut cookies = HashMap::new();
+        for (name, value) in self.header_values("cookie").flat_map(parse_cookie_header) {
+            cookies.entry(name).or_insert(value);
+        }
+        cookies
     }
 
     /// Full URL path including the query string.
@@ -139,85 +121,196 @@ impl Request {
         if self.query.is_empty() { self.path.clone() } else { format!("{}?{}", self.path, self.query) }
     }
 
+    /// `https://example.com`
+    pub fn base_url(&self) -> String {
+        format!("{}://{}", self.scheme, self.host)
+    }
+
     pub fn url(&self) -> String {
-        format!("{}://{}{}", self.scheme, self.host, self.fullpath())
+        format!("{}{}", self.base_url(), self.fullpath())
+    }
+
+    /// Whether the connection is encrypted (`request.ssl?`).
+    pub fn is_ssl(&self) -> bool {
+        self.scheme == "https"
+    }
+
+    /// The host without its port, in lower case.
+    pub fn host_name(&self) -> String {
+        without_port(&self.host)
+    }
+
+    /// What was registered: `example.com` for `api.example.com`.
+    pub fn domain(&self) -> String {
+        let host = self.host_name();
+        let subdomain = subdomain_of(&host);
+        host[subdomain.len()..].trim_start_matches('.').to_string()
+    }
+
+    /// What comes before the domain: `api` for `api.example.com`, and nothing for `example.com`.
+    pub fn subdomain(&self) -> String {
+        subdomain_of(&self.host_name()).to_string()
     }
 
     /// `request.xhr?`
     pub fn is_xhr(&self) -> bool {
-        self.header("x-requested-with").map(|v| v.eq_ignore_ascii_case("XMLHttpRequest")).unwrap_or(false)
+        self.header("x-requested-with").is_some_and(|value| value.eq_ignore_ascii_case("XMLHttpRequest"))
     }
 
     pub fn is_get(&self) -> bool {
         self.method == "GET" || self.method == "HEAD"
     }
 
-    /// Format requested through the `Accept` header.
-    pub fn accepted_format(&self) -> Format {
-        let accept = self.header("accept").unwrap_or("");
-        if accept.contains("text/vnd.turbo-stream.html") {
-            Format::TurboStream
-        } else if accept.starts_with("application/json") || (accept.contains("application/json") && !accept.contains("text/html")) {
-            Format::Json
-        } else if accept.contains("application/xml") && !accept.contains("text/html") {
-            Format::Xml
-        } else if self.content_type().starts_with("application/json") && !accept.contains("text/html") {
-            Format::Json
-        } else {
-            Format::Html
+    /// Whether the body comes from an HTML form.
+    pub fn is_form(&self) -> bool {
+        let content_type = self.content_type().to_ascii_lowercase();
+        content_type.starts_with("application/x-www-form-urlencoded") || content_type.starts_with("multipart/form-data")
+    }
+
+    fn is_json(&self) -> bool {
+        Format::from_mime(self.content_type()) == Some(Format::Json)
+    }
+
+    /// The formats that the client accepts, the preferred ones first (`request.formats`).
+    pub fn formats(&self) -> Vec<Format> {
+        let mut formats = accepted(self.header("accept").unwrap_or_default());
+        if formats.first().is_none_or(|first| *first == Format::Any) {
+            // It doesn't care, so the format of what it sent is the best guess.
+            formats.retain(|format| *format != Format::Any);
+            formats.insert(0, if self.is_json() { Format::Json } else { Format::Html });
+            formats.push(Format::Any);
         }
+        formats
+    }
+
+    /// The languages that the client prefers, in order: `["tr-TR", "tr", "en"]`.
+    pub fn languages(&self) -> Vec<String> {
+        let mut languages: Vec<(&str, f32)> = self
+            .header("accept-language")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|item| {
+                let (language, quality) = item.split_once(';').unwrap_or((item, "q=1"));
+                let quality = quality.trim().strip_prefix("q=").and_then(|q| q.parse::<f32>().ok())?;
+                let language = language.trim();
+                (quality > 0.0 && !language.is_empty() && language != "*").then_some((language, quality))
+            })
+            .collect();
+        languages.sort_by(|(_, a), (_, b)| b.total_cmp(a));
+        languages.into_iter().map(|(language, _)| language.to_string()).collect()
+    }
+
+    fn credentials(&self, scheme: &str) -> Option<&str> {
+        let (given, credentials) = self.header("authorization")?.trim().split_once(' ')?;
+        given.eq_ignore_ascii_case(scheme).then(|| credentials.trim())
+    }
+
+    /// The token of an `Authorization: Bearer` header (or `Token`, as Rails calls it).
+    pub fn bearer_token(&self) -> Option<&str> {
+        let token = self.credentials("bearer").or_else(|| self.credentials("token"))?;
+        let token = token.strip_prefix("token=").unwrap_or(token);
+        Some(token.split(',').next().unwrap_or(token).trim().trim_matches('"')).filter(|token| !token.is_empty())
+    }
+
+    /// User name and password of an `Authorization: Basic` header.
+    pub fn basic_credentials(&self) -> Option<(String, String)> {
+        let decoded = STANDARD.decode(self.credentials("basic")?).ok()?;
+        let (user, password) = std::str::from_utf8(&decoded).ok()?.split_once(':')?;
+        Some((user.to_string(), password.to_string()))
     }
 
     /// Parse the query string and body (form, JSON or multipart) into params and files.
     pub async fn parse_params(&self) -> Result<(Params, Vec<UploadedFile>)> {
-        let mut params = Params::parse_query(&self.query);
-        let mut files = Vec::new();
+        let mut params = self.query_params()?;
+        let (body, files) = self.parse_body().await?;
+        params.merge(body);
+        Ok((params, files))
+    }
+
+    /// The parameters of the query string.
+    pub fn query_params(&self) -> Result<Params> {
+        parse_form(&self.query)
+    }
+
+    /// The parameters and files of the body.
+    pub(crate) async fn parse_body(&self) -> Result<(Params, Vec<UploadedFile>)> {
         if self.body.is_empty() {
-            return Ok((params, files));
+            return Ok(Default::default());
         }
-        let ct = self.content_type().to_ascii_lowercase();
-        if ct.starts_with("application/x-www-form-urlencoded") {
-            let body = std::str::from_utf8(&self.body).map_err(|e| Error::BadRequest(e.to_string()))?;
-            params.merge(Params::parse_query(body));
-        } else if ct.starts_with("application/json") || ct.ends_with("+json") {
-            let v: serde_json::Value = serde_json::from_slice(&self.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
-            match v {
-                serde_json::Value::Object(_) => params.merge(Params::from_value(v)),
-                other => params.insert("_json", other),
+        if self.content_type().to_ascii_lowercase().starts_with("multipart/form-data") {
+            return self.parse_multipart().await;
+        }
+        let params = if self.is_form() {
+            parse_form(std::str::from_utf8(&self.body).map_err(bad_request)?)?
+        } else if self.is_json() {
+            match serde_json::from_slice(&self.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))? {
+                Value::Object(map) => Params::from_map(map),
+                other => Params::from_map([("_json".to_string(), other)].into_iter().collect()),
             }
-        } else if ct.starts_with("multipart/form-data") {
-            let boundary = multer::parse_boundary(self.content_type()).map_err(|e| Error::BadRequest(e.to_string()))?;
-            let body = self.body.clone();
-            let stream = futures_util::stream::once(async move { Ok::<Bytes, std::io::Error>(body) });
-            let mut mp = multer::Multipart::new(stream, boundary);
-            while let Some(field) = mp.next_field().await.map_err(|e| Error::BadRequest(e.to_string()))? {
-                let name = field.name().unwrap_or("").to_string();
-                match field.file_name().map(|s| s.to_string()) {
-                    Some(filename) => {
-                        let content_type = field.content_type().map(|m| m.to_string()).unwrap_or_else(|| "application/octet-stream".into());
-                        let data = field.bytes().await.map_err(|e| Error::BadRequest(e.to_string()))?;
-                        if filename.is_empty() && data.is_empty() {
-                            continue; // empty file input
-                        }
-                        params.insert_nested(
-                            &name,
-                            serde_json::json!({
-                                "filename": filename,
-                                "content_type": content_type,
-                                "size": data.len(),
-                            }),
-                        );
-                        files.push(UploadedFile { field: name, filename, content_type, data });
-                    }
-                    None => {
-                        let text = field.text().await.map_err(|e| Error::BadRequest(e.to_string()))?;
-                        params.insert_nested(&name, serde_json::Value::String(text));
-                    }
-                }
+        } else {
+            Params::new()
+        };
+        Ok((params, Vec::new()))
+    }
+
+    async fn parse_multipart(&self) -> Result<(Params, Vec<UploadedFile>)> {
+        let (mut params, mut files) = (Params::new(), Vec::new());
+        let boundary = multer::parse_boundary(self.content_type()).map_err(bad_request)?;
+        let body = self.body.clone();
+        let mut parts = multer::Multipart::new(futures_util::stream::once(async { Ok::<Bytes, std::io::Error>(body) }), boundary);
+        let mut count = 0;
+        while let Some(part) = parts.next_field().await.map_err(bad_request)? {
+            count += 1;
+            if count > MAX_PARAMS {
+                return Err(Error::BadRequest(format!("more than {MAX_PARAMS} parameters")));
             }
+            let field = part.name().unwrap_or_default().to_string();
+            let Some(filename) = part.file_name().map(String::from) else {
+                let text = part.text().await.map_err(bad_request)?;
+                params.insert_nested(&field, Value::String(text));
+                continue;
+            };
+            let content_type = part.content_type().map_or_else(|| "application/octet-stream".into(), |m| m.to_string());
+            let data = part.bytes().await.map_err(bad_request)?;
+            if filename.is_empty() && data.is_empty() {
+                continue; // empty file input
+            }
+            let description = serde_json::json!({ "filename": filename, "content_type": content_type, "size": data.len() });
+            params.insert_nested(&field, description);
+            files.push(UploadedFile { field, filename, content_type, data });
         }
         Ok((params, files))
     }
+}
+
+fn bad_request(error: impl std::fmt::Display) -> Error {
+    Error::BadRequest(error.to_string())
+}
+
+fn parse_form(form: &str) -> Result<Params> {
+    if form.bytes().filter(|byte| *byte == b'&').count() >= MAX_PARAMS {
+        return Err(Error::BadRequest(format!("more than {MAX_PARAMS} parameters")));
+    }
+    Ok(Params::parse_query(form))
+}
+
+/// Everything before the domain and the dot. Domains can be registered below names like `com.tr`
+/// and `co.uk`.
+fn subdomain_of(host: &str) -> &str {
+    const SHARED: [&str; 14] = ["com", "co", "net", "org", "edu", "gov", "ac", "gen", "web", "bel", "k12", "av", "dr", "info"];
+    let labels: Vec<&str> = host.split('.').collect();
+    let is_address = host.contains(':') || labels.iter().all(|label| label.bytes().all(|b| b.is_ascii_digit()));
+    let domain_labels = match labels[..] {
+        _ if is_address => return "",
+        [.., "localhost"] => 1,
+        [.., second, last] if last.len() == 2 && SHARED.contains(&second) => 3,
+        _ => 2,
+    };
+    if labels.len() <= domain_labels {
+        return "";
+    }
+    let domain: usize = labels[labels.len() - domain_labels..].iter().map(|label| label.len() + 1).sum();
+    &host[..host.len() - domain]
 }
 
 #[cfg(test)]
@@ -230,7 +323,7 @@ mod tests {
             .with_header("Content-Type", "application/x-www-form-urlencoded")
             .with_body("post%5Btitle%5D=Hello+World");
         let (p, _) = req.parse_params().await.unwrap();
-        assert_eq!(p.nested("post").unwrap().get_str("title").unwrap(), "Hello World");
+        assert_eq!(p.get_str("post[title]").unwrap(), "Hello World");
         assert_eq!(p.get_str("x").unwrap(), "1");
 
         let req = Request::new("POST", "/api").with_header("content-type", "application/json").with_body(r#"{"a":{"b":2}}"#);
@@ -244,15 +337,54 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(&files[0].data[..], b"hello");
         assert_eq!(files[0].field, "doc[file]");
+
+        let many = Request::new("GET", &format!("/?{}", "a=1&".repeat(5000)));
+        assert_eq!(many.parse_params().await.unwrap_err().status(), 400);
+        let broken = Request::new("POST", "/").with_header("content-type", "application/json").with_body("{");
+        assert_eq!(broken.parse_params().await.unwrap_err().status(), 400);
     }
 
     #[test]
     fn formats() {
-        let r = Request::new("GET", "/").with_header("accept", "application/json");
-        assert_eq!(r.accepted_format(), Format::Json);
-        let r = Request::new("GET", "/").with_header("accept", "text/html,application/xhtml+xml");
-        assert_eq!(r.accepted_format(), Format::Html);
-        let r = Request::new("GET", "/").with_header("accept", "text/vnd.turbo-stream.html, text/html");
-        assert_eq!(r.accepted_format(), Format::TurboStream);
+        let formats = |accept: &str| Request::new("GET", "/").with_header("accept", accept).formats();
+        assert_eq!(formats("application/json"), [Format::Json]);
+        assert_eq!(formats("text/html,application/xhtml+xml"), [Format::Html]);
+        assert_eq!(formats("text/vnd.turbo-stream.html, text/html"), [Format::TurboStream, Format::Html]);
+        assert_eq!(formats("*/*"), [Format::Html, Format::Any]);
+        assert_eq!(Request::new("GET", "/").formats(), [Format::Html, Format::Any]);
+        let json = Request::new("POST", "/").with_header("content-type", "application/json").with_header("accept", "*/*");
+        assert_eq!(json.formats(), [Format::Json, Format::Any]);
+    }
+
+    #[test]
+    fn hosts() {
+        let parts = |url: &str| {
+            let request = Request::new("GET", url);
+            (request.subdomain(), request.domain())
+        };
+        assert_eq!(parts("https://API.example.com:3000/x"), ("api".into(), "example.com".into()));
+        assert_eq!(parts("https://a.b.example.com"), ("a.b".into(), "example.com".into()));
+        assert_eq!(parts("https://shop.example.com.tr"), ("shop".into(), "example.com.tr".into()));
+        assert_eq!(parts("https://example.co.uk"), ("".into(), "example.co.uk".into()));
+        assert_eq!(parts("http://api.localhost:3000"), ("api".into(), "localhost".into()));
+        assert_eq!(parts("http://127.0.0.1:3000"), ("".into(), "127.0.0.1".into()));
+        assert_eq!(parts("http://[::1]:3000"), ("".into(), "::1".into()));
+        assert_eq!(parts("/posts"), ("".into(), "localhost".into()));
+        let request = Request::new("GET", "https://example.com/posts?q=http://x#top");
+        assert_eq!((request.url().as_str(), request.is_ssl()), ("https://example.com/posts?q=http://x", true));
+        assert_eq!(Request::new("GET", "/go?to=http://x.com").url(), "http://localhost/go?to=http://x.com");
+    }
+
+    #[test]
+    fn headers() {
+        let authorized = |value: &str| Request::new("GET", "/").with_header("Authorization", value);
+        assert_eq!(authorized("Bearer abc").bearer_token(), Some("abc"));
+        assert_eq!(authorized("Token token=\"abc\", nonce=\"def\"").bearer_token(), Some("abc"));
+        assert_eq!(authorized("Basic YWRhOnMzOmNyZXQ=").basic_credentials(), Some(("ada".into(), "s3:cret".into())));
+        assert_eq!((authorized("Bearer ").bearer_token(), authorized("Basic %%%").basic_credentials()), (None, None));
+        let request = Request::new("GET", "/").with_header("accept-language", "en;q=0.5, tr-TR, tr;q=0.9, *;q=0.1, de;q=0");
+        assert_eq!(request.languages(), ["tr-TR", "tr", "en"]);
+        let cookies = Request::new("GET", "/").with_header("cookie", "a=1; b=2; a=3").with_header("cookie", "b=4; c=5").cookies();
+        assert_eq!((cookies["a"].as_str(), cookies["b"].as_str(), cookies["c"].as_str()), ("1", "2", "5"));
     }
 }

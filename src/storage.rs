@@ -17,8 +17,10 @@
 //! ```
 
 use crate::app::App;
+use crate::controller::Context;
 use crate::error::{Error, Result};
-use crate::http::{Response, UploadedFile};
+use crate::http::url::{content_disposition, encode_segment};
+use crate::http::{Request, Response, UploadedFile, file};
 use crate::record::{Db, Migration, ModelSchema, Row, Schema};
 use crate::support::time::now;
 use chrono::{DateTime, Utc};
@@ -57,7 +59,7 @@ impl Blob {
     /// Signed, permanent URL served by the app (`url_for(blob)`).
     pub fn url(&self, app: &App) -> String {
         let signed = app.message_verifier("ActiveStorage").generate(&self.id).unwrap_or_default();
-        format!("/storage/blobs/{}/{}", signed, percent_encoding::utf8_percent_encode(&self.filename, percent_encoding::NON_ALPHANUMERIC))
+        format!("{BLOBS}{signed}/{}", encode_segment(&self.filename))
     }
 }
 
@@ -229,27 +231,32 @@ impl Storage {
         Ok(())
     }
 
-    /// Serve `/storage/blobs/<signed id>/<filename>`.
-    pub(crate) async fn serve(&self, app: &App, path: &str) -> Option<Response> {
-        let rest = path.strip_prefix("/storage/blobs/")?;
-        let signed = rest.split('/').next()?;
-        let id: i64 = app.message_verifier("ActiveStorage").verify(signed)?;
-        let db = app.db()?;
-        let blob = self.find_blob(db, id).await.ok()?;
-        let data = self.download(&blob).await.ok()?;
-        let inline = blob.is_image() || blob.content_type == "application/pdf";
-        // Never serve active content inline from our origin.
-        let content_type =
-            if blob.content_type.contains("html") || blob.content_type.contains("svg") || blob.content_type.contains("javascript") {
-                "application/octet-stream"
-            } else {
-                blob.content_type.as_str()
-            };
-        Some(
-            Response::send_data(data, content_type, Some(&blob.filename), inline && content_type == blob.content_type)
-                .with_header("cache-control", "private, max-age=31536000"),
-        )
+    /// Whether a request is for the URL of a blob.
+    pub(crate) fn serves(&self, request: &Request) -> bool {
+        request.is_get() && request.path.starts_with(BLOBS)
     }
+}
+
+/// Where [`Blob::url`] leads: `/storage/blobs/<signed id>/<filename>`.
+const BLOBS: &str = "/storage/blobs/";
+
+pub(crate) async fn show(c: Context) -> Result<Response> {
+    let signed = c.path().strip_prefix(BLOBS).and_then(|rest| rest.split('/').next()).unwrap_or_default();
+    let id: Option<i64> = c.app().message_verifier("ActiveStorage").verify(signed);
+    let id = id.ok_or_else(|| Error::RecordNotFound("ActiveStorage::Blob with this signature".into()))?;
+    let storage = c.app().storage();
+    let blob = storage.find_blob(c.db()?, id).await?;
+    let response = file::send(c.request(), &storage.path_for(&blob.key)).await?.with_header("cache-control", "private, max-age=31536000");
+    if !response.is_success() {
+        return Ok(response);
+    }
+    // Never serve active content from our origin.
+    let is_active = ["html", "svg", "javascript", "xml"].iter().any(|kind| blob.content_type.contains(kind));
+    let is_shown = !is_active && (blob.is_image() || blob.content_type == "application/pdf" || blob.content_type.starts_with("video/"));
+    let kind = if is_shown { "inline" } else { "attachment" };
+    Ok(response
+        .with_content_type(if is_active { "application/octet-stream" } else { &blob.content_type })
+        .with_header("content-disposition", content_disposition(kind, &blob.filename)))
 }
 
 fn sanitize_filename(name: &str) -> String {

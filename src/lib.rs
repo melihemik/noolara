@@ -58,7 +58,7 @@ pub mod prelude {
     pub use crate::app::{App, Application, Next};
     pub use crate::cable::{Channel, Subscription};
     pub use crate::config::{Config, Environment};
-    pub use crate::controller::{Context, Controller, Resource};
+    pub use crate::controller::{Context, Controller, Layout, Resource};
     pub use crate::error::{Error, Result};
     pub use crate::http::{CookieOptions, Format, Params, Permit, Request, Response, SetCookie, UploadedFile};
     pub use crate::jobs::Job;
@@ -67,7 +67,7 @@ pub mod prelude {
         BelongsTo, ColumnType, Db, Errors, FromValue, HasMany, HasOne, HasSecurePassword, Id, Migration, Model, ModelSchema, Order, Page,
         Query, Record, Schema, ToValue, Value,
     };
-    pub use crate::routing::{ResourceOptions, Router};
+    pub use crate::routing::{ResourceOptions, Router, ScopeOptions};
     pub use crate::support::time::{DurationExt, NumericDuration, TimeExt};
     pub use crate::support::{Blank, StringExt};
     pub use crate::view::{TurboStream, context};

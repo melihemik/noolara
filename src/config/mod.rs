@@ -1,0 +1,476 @@
+//! Application configuration.
+//!
+//! Settings are layered like Rails' `config/environments/*`:
+//!
+//! 1. built-in defaults for the current environment,
+//! 2. `config/settings.toml`,
+//! 3. `config/environments/<env>.toml`,
+//! 4. environment variables (`DATABASE_URL`, `SECRET_KEY_BASE`, `HOST`, `PORT`, ...).
+//!
+//! Secrets can live in encrypted [`Credentials`]. Sections that noolara doesn't know are yours,
+//! see [`Config::get`].
+
+mod credentials;
+mod environment;
+mod settings;
+
+pub use credentials::Credentials;
+pub use environment::Environment;
+pub use settings::*;
+
+use crate::error::{Error, Result};
+use crate::support::similar;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// Default settings file, kept for backwards compatibility with earlier noolara versions.
+pub const DEFAULT_CONFIG_PATH: &str = "config/settings.toml";
+
+/// What the settings files can contain.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+struct FileConfig {
+    app_name: Option<String>,
+    secret_key_base: Option<String>,
+    server: ServerConfig,
+    database: DatabaseConfig,
+    cors: CorsConfig,
+    security: SecurityConfig,
+    session: SessionConfig,
+    i18n: I18nConfig,
+    mailer: MailerConfig,
+    jobs: JobsConfig,
+    cache: CacheConfig,
+    storage: StorageConfig,
+    views: ViewsConfig,
+    assets: AssetsConfig,
+    log: LogConfig,
+    mongodb: Option<MongoConfig>,
+}
+
+/// The fully resolved configuration.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub env: Environment,
+    pub root: PathBuf,
+    pub app_name: String,
+    pub secret_key_base: String,
+    pub server: ServerConfig,
+    pub database: DatabaseConfig,
+    pub cors: CorsConfig,
+    pub security: SecurityConfig,
+    pub session: SessionConfig,
+    pub i18n: I18nConfig,
+    pub mailer: MailerConfig,
+    pub jobs: JobsConfig,
+    pub cache: CacheConfig,
+    pub storage: StorageConfig,
+    pub views: ViewsConfig,
+    pub assets: AssetsConfig,
+    pub log: LogConfig,
+    pub mongodb: Option<MongoConfig>,
+    /// The merged settings document, for custom sections (see [`Config::get`]).
+    pub raw: toml::Value,
+    /// Decrypted credentials, if any.
+    pub credentials: toml::Value,
+    /// What is odd about the settings. Logged when the app starts, because there is no log yet
+    /// when they are read.
+    pub(crate) warnings: Vec<String>,
+}
+
+fn env_defaults(env: Environment) -> toml::Value {
+    let settings = match env {
+        // Only names that lead to a developer's machine, so that other sites can't reach the app
+        // through its visitor's browser by pointing their own name to it.
+        Environment::Development => {
+            r#"
+            [database]
+            url = "sqlite://db/development.sqlite3"
+            log_queries = true
+            [security]
+            expose_detailed_errors = true
+            allowed_hosts = [".localhost", ".test", "0.0.0.0/0", "::/0"]
+            [views]
+            reload = true
+            [log]
+            level = "debug"
+            "#
+        }
+        Environment::Test => {
+            r#"
+            [database]
+            url = "sqlite::memory:"
+            [security]
+            csrf_protection = false
+            expose_detailed_errors = true
+            [mailer]
+            delivery_method = "test"
+            [jobs]
+            adapter = "test"
+            [cache]
+            store = "null"
+            [storage]
+            root = "tmp/storage"
+            "#
+        }
+        Environment::Production | Environment::Other(_) => {
+            r#"
+            [server]
+            host = "0.0.0.0"
+            compress = true
+            [security]
+            enable_hsts = true
+            [session]
+            secure = true
+            [log]
+            request_id = true
+            "#
+        }
+    };
+    let mut settings = toml::from_str(settings).expect("valid built-in defaults");
+    if !env.is_local() {
+        set_path(&mut settings, &["database", "url"], format!("sqlite://db/{env}.sqlite3").into());
+    }
+    settings
+}
+
+/// Deep-merge `overlay` into `base` (tables merge recursively, other values replace).
+pub fn merge_toml(base: &mut toml::Value, overlay: toml::Value) {
+    match (base, overlay) {
+        (toml::Value::Table(b), toml::Value::Table(o)) => {
+            for (k, v) in o {
+                match b.get_mut(&k) {
+                    Some(existing) => merge_toml(existing, v),
+                    None => {
+                        b.insert(k, v);
+                    }
+                }
+            }
+        }
+        (b, o) => *b = o,
+    }
+}
+
+fn read_toml(path: &Path) -> Result<Option<toml::Value>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(path)?;
+    let v: toml::Value = toml::from_str(&raw).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
+    Ok(Some(v))
+}
+
+fn set_path(doc: &mut toml::Value, path: &[&str], value: toml::Value) {
+    let mut cur = doc;
+    for (i, key) in path.iter().enumerate() {
+        let table = match cur {
+            toml::Value::Table(t) => t,
+            _ => return,
+        };
+        if i == path.len() - 1 {
+            table.insert(key.to_string(), value);
+            return;
+        }
+        cur = table.entry(key.to_string()).or_insert_with(|| toml::Value::Table(Default::default()));
+    }
+}
+
+impl Config {
+    /// Load configuration for the current environment from the current directory.
+    pub fn load() -> Result<Config> {
+        let root = std::env::var("NOOLARA_ROOT").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."));
+        Self::load_from(&root, Environment::current())
+    }
+
+    /// Load configuration rooted at `root` for `env`.
+    pub fn load_from(root: &Path, env: Environment) -> Result<Config> {
+        let mut doc = env_defaults(env);
+        let settings_path = std::env::var("CONFIG_PATH").map(PathBuf::from).unwrap_or_else(|_| root.join(DEFAULT_CONFIG_PATH));
+        if let Some(v) = read_toml(&settings_path)? {
+            merge_toml(&mut doc, v);
+        }
+        if let Some(v) = read_toml(&root.join("config/environments").join(format!("{}.toml", env.as_str())))? {
+            merge_toml(&mut doc, v);
+        }
+        Self::apply_env_vars(&mut doc);
+        let (credentials, warning) = match Credentials::new(root, env).read() {
+            Ok(credentials) => (credentials, None),
+            Err(e) => (None, Some(format!("could not read the credentials: {e}"))),
+        };
+        let mut config = Self::from_toml(root, env, doc, credentials.unwrap_or(toml::Value::Table(Default::default())))?;
+        config.warnings.extend(warning);
+        Ok(config)
+    }
+
+    /// Defaults only, without reading files (useful in tests).
+    pub fn defaults(env: Environment) -> Config {
+        Self::from_toml(Path::new("."), env, env_defaults(env), toml::Value::Table(Default::default()))
+            .expect("built-in defaults are valid")
+    }
+
+    /// Configuration for tests rooted at `root` (reads files but never fails on a missing secret).
+    pub fn test(root: &Path) -> Result<Config> {
+        Self::load_from(root, Environment::Test)
+    }
+
+    fn apply_env_vars(doc: &mut toml::Value) {
+        let vars: [(&str, &[&str], fn(String) -> toml::Value); 6] = [
+            ("DATABASE_URL", &["database", "url"], toml::Value::String),
+            ("SECRET_KEY_BASE", &["secret_key_base"], toml::Value::String),
+            ("HOST", &["server", "host"], toml::Value::String),
+            ("PORT", &["server", "port"], |s| s.parse::<i64>().map(toml::Value::Integer).unwrap_or(toml::Value::String(s))),
+            ("WEB_CONCURRENCY", &["server", "workers"], |s| s.parse::<i64>().map(toml::Value::Integer).unwrap_or(toml::Value::String(s))),
+            ("NOOLARA_LOG_QUERIES", &["database", "log_queries"], |s| toml::Value::Boolean(s == "1" || s == "true")),
+        ];
+        for (var, path, conv) in vars {
+            if let Ok(v) = std::env::var(var)
+                && !v.is_empty()
+            {
+                set_path(doc, path, conv(v));
+            }
+        }
+    }
+
+    fn from_toml(root: &Path, env: Environment, doc: toml::Value, credentials: toml::Value) -> Result<Config> {
+        let file: FileConfig = doc.clone().try_into().map_err(|e: toml::de::Error| Error::Config(e.to_string()))?;
+        let app_name = file.app_name.clone().unwrap_or_else(|| {
+            std::fs::canonicalize(root)
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "noolara".into())
+        });
+        let secret_key_base = file
+            .secret_key_base
+            .clone()
+            .or_else(|| credentials.get("secret_key_base").and_then(|v| v.as_str()).map(String::from))
+            .unwrap_or_else(|| match env {
+                Environment::Test => "test-secret-key-base-0123456789abcdef0123456789abcdef".into(),
+                Environment::Development => local_secret(root),
+                Environment::Production | Environment::Other(_) => String::new(),
+            });
+        let mut session = file.session.clone();
+        if session.key.is_empty() {
+            session.key = format!("_{}_session", crate::support::parameterize_with(&app_name, "_"));
+        }
+        Ok(Config {
+            env,
+            root: root.to_path_buf(),
+            app_name,
+            secret_key_base,
+            server: file.server,
+            database: file.database,
+            cors: file.cors,
+            security: file.security,
+            session,
+            i18n: file.i18n,
+            mailer: file.mailer,
+            jobs: file.jobs,
+            cache: file.cache,
+            storage: file.storage,
+            views: file.views,
+            assets: file.assets,
+            log: file.log,
+            mongodb: file.mongodb,
+            warnings: unknown_settings(&doc),
+            raw: doc,
+            credentials,
+        })
+    }
+
+    /// Fail early on settings that are unsafe or can't work.
+    pub fn validate(&self) -> Result<()> {
+        if !self.env.is_local() && self.secret_key_base.len() < 32 {
+            return Err(Error::Config(
+                "secret_key_base is missing or too short: set SECRET_KEY_BASE or add it to the credentials (`cargo run -- secret` generates one)"
+                    .into(),
+            ));
+        }
+        if self.cors.allow_credentials && self.cors.allow_origin.split(',').any(|origin| origin.trim() == "*") {
+            return Err(Error::Config(
+                "cors.allow_credentials would let every site act for its visitors: name the origins in cors.allow_origin".into(),
+            ));
+        }
+        if self.session.same_site == crate::http::SameSite::None && !self.session.secure {
+            return Err(Error::Config("session.same_site = \"none\" needs session.secure = true".into()));
+        }
+        Ok(())
+    }
+
+    /// Read a custom setting by dotted path: `config.get::<String>("payments.api_url")`.
+    pub fn get<T: DeserializeOwned>(&self, path: &str) -> Option<T> {
+        lookup(&self.raw, path).and_then(|v| v.clone().try_into().ok())
+    }
+
+    /// Read a credential by dotted path: `config.credential::<String>("aws.secret_key")`.
+    pub fn credential<T: DeserializeOwned>(&self, path: &str) -> Option<T> {
+        lookup(&self.credentials, path).and_then(|v| v.clone().try_into().ok())
+    }
+
+    /// Resolve a path relative to the application root.
+    pub fn path(&self, relative: impl AsRef<Path>) -> PathBuf {
+        let r = relative.as_ref();
+        if r.is_absolute() { r.to_path_buf() } else { self.root.join(r) }
+    }
+}
+
+fn lookup<'a>(doc: &'a toml::Value, path: &str) -> Option<&'a toml::Value> {
+    path.split('.').try_fold(doc, |cur, key| cur.get(key))
+}
+
+/// Development secret persisted in `tmp/local_secret.txt` so sessions survive restarts.
+fn local_secret(root: &Path) -> String {
+    let path = root.join("tmp/local_secret.txt");
+    if let Ok(s) = std::fs::read_to_string(&path)
+        && s.trim().len() >= 32
+    {
+        return s.trim().to_string();
+    }
+    let secret = crate::security::generate_secret();
+    if let Err(e) = credentials::write_secret(&path, &secret) {
+        eprintln!("{} could not be written ({e}): sessions will end with the program", path.display());
+    }
+    secret
+}
+
+/// Settings in the known sections that don't exist, usually because of a typo.
+fn unknown_settings(doc: &toml::Value) -> Vec<String> {
+    let known = serde_json::to_value(FileConfig::default()).unwrap_or_default();
+    let (Some(doc), Some(known)) = (doc.as_table(), known.as_object()) else { return Vec::new() };
+    let mut warnings = Vec::new();
+    for (section, settings) in doc {
+        match (known.get(section), settings.as_table()) {
+            (Some(serde_json::Value::Object(known)), Some(settings)) => check_section(section, settings, known, &mut warnings),
+            (Some(_), _) => {}
+            // It may be a section of the application, unless it looks like one of ours.
+            (None, _) => {
+                if let Some(meant) = similar(section, known.keys()) {
+                    warnings.push(format!("the settings have a section `{section}`; did you mean `{meant}`?"));
+                }
+            }
+        }
+    }
+    warnings
+}
+
+fn check_section(path: &str, settings: &toml::Table, known: &serde_json::Map<String, serde_json::Value>, warnings: &mut Vec<String>) {
+    for (key, value) in settings {
+        match (known.get(key), value.as_table()) {
+            // Empty by default means that any key is fine.
+            (Some(serde_json::Value::Object(known)), Some(settings)) if !known.is_empty() => {
+                check_section(&format!("{path}.{key}"), settings, known, warnings)
+            }
+            (Some(_), _) => {}
+            (None, _) => {
+                let hint = similar(key, known.keys()).map(|meant| format!("; did you mean `{meant}`?")).unwrap_or_default();
+                warnings.push(format!("there is no setting `{path}.{key}`{hint}"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layering() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("config/environments")).unwrap();
+        std::fs::write(
+            dir.path().join("config/settings.toml"),
+            "app_name = \"Blog\"\n[server]\nport = 8080\n[payments]\napi_url = \"https://pay\"\n[mongodb]\nuri = \"mongodb://x\"\ndb = \"d\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("config/environments/test.toml"), "[server]\nport = 9999\n").unwrap();
+        let c = Config::load_from(dir.path(), Environment::Test).unwrap();
+        assert_eq!(c.server.port, 9999);
+        assert_eq!(c.app_name, "Blog");
+        assert_eq!(c.session.key, "_blog_session");
+        assert_eq!(c.database.url, "sqlite::memory:");
+        assert!(!c.security.csrf_protection);
+        assert_eq!(c.get::<String>("payments.api_url").as_deref(), Some("https://pay"));
+        assert_eq!(c.mongodb.unwrap().db, "d");
+
+        let prod = Config::load_from(dir.path(), Environment::Production).unwrap();
+        assert_eq!(prod.server.port, 8080);
+        assert!(prod.validate().is_err());
+        let staging = Config::load_from(dir.path(), Environment::parse("Staging")).unwrap();
+        assert_eq!((staging.env.as_str(), staging.database.url.as_str()), ("staging", "sqlite://db/staging.sqlite3"));
+        assert!(staging.session.secure && !staging.security.expose_detailed_errors && staging.validate().is_err());
+    }
+
+    #[test]
+    fn typos() {
+        let settings = r#"
+            [securty]
+            force_ssl = true
+            [server]
+            prot = 80
+            [mailer.smtp]
+            usernam = "x"
+            [security.headers]
+            anything = "is fine"
+            [payments]
+            api_url = "x"
+        "#;
+        let mut warnings = unknown_settings(&toml::from_str(settings).unwrap());
+        warnings.sort();
+        assert_eq!(
+            warnings,
+            [
+                "the settings have a section `securty`; did you mean `security`?",
+                "there is no setting `mailer.smtp.usernam`; did you mean `username`?",
+                "there is no setting `server.prot`; did you mean `port`?",
+            ]
+        );
+        for env in [Environment::Development, Environment::Test, Environment::Production] {
+            assert_eq!(Config::defaults(env).warnings, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn unsafe_combinations() {
+        let mut config = Config::defaults(Environment::Test);
+        config.cors.allow_origin = "*".into();
+        assert!(config.validate().is_ok());
+        config.cors.allow_credentials = true;
+        assert!(config.validate().unwrap_err().to_string().contains("allow_credentials"));
+        config.cors.allow_origin = "https://a.com".into();
+        assert!(config.validate().is_ok());
+        config.session.same_site = crate::http::SameSite::None;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn credentials_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(".gitignore"), "/target").unwrap();
+        let creds = Credentials::new(root, Environment::Production);
+        creds.write_plaintext("secret_key_base = \"abcdefghijklmnopqrstuvwxyz0123456789\"\n[aws]\nkey = \"k\"\n").unwrap();
+        assert!(root.join("config/master.key").exists());
+        assert_eq!(std::fs::read_to_string(root.join(".gitignore")).unwrap(), "/target\n/config/master.key\n");
+        let c = Config::load_from(root, Environment::Production).unwrap();
+        assert!(c.validate().is_ok());
+        assert_eq!(c.credential::<String>("aws.key").as_deref(), Some("k"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(root.join("config/master.key")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // An environment can have its own.
+        let staging = Environment::parse("staging");
+        Credentials::only_for(root, staging).write_plaintext("[aws]\nkey = \"s\"\n").unwrap();
+        let key = |env| Config::load_from(root, env).unwrap().credential::<String>("aws.key").unwrap();
+        assert_eq!((key(staging), key(Environment::Production)), ("s".into(), "k".into()));
+
+        // Without the key the file must not be overwritten with something only a new key opens.
+        std::fs::remove_file(root.join("config/master.key")).unwrap();
+        assert!(Credentials::shared(root).write_plaintext("a = 1").is_err());
+        let config = Config::load_from(root, Environment::Production).unwrap();
+        assert!(config.warnings[0].contains("master.key"), "{:?}", config.warnings);
+    }
+}

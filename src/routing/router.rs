@@ -1,0 +1,548 @@
+//! Drawing routes: verbs, scopes, namespaces and names.
+
+use super::pattern::{Pattern, unanchored};
+use super::resources::ResourceInfo;
+use super::table::DirectUrl;
+use super::{Condition, Handler, Route, RouteTable, handler};
+use crate::controller::{Context, Controller, Layout, settle, wrap_action};
+use crate::error::{Error, Result};
+use crate::http::url::encode_segment;
+use crate::http::{Request, Response};
+use crate::support::{parameterize_with, transliterate};
+use std::any::TypeId;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::Arc;
+
+/// A controller whose filters surround routes.
+#[derive(Clone)]
+pub(super) struct ControllerInfo {
+    id: TypeId,
+    name: String,
+    wrap: fn(Handler) -> Handler,
+    skip_csrf: bool,
+    layout: Layout,
+}
+
+impl ControllerInfo {
+    pub fn of<C: Controller>() -> Self {
+        ControllerInfo {
+            id: TypeId::of::<C>(),
+            name: C::controller_name(),
+            wrap: wrap_action::<C>,
+            skip_csrf: C::skip_forgery_protection(),
+            layout: C::layout(),
+        }
+    }
+}
+
+/// How routes are named when they aren't given a name.
+#[derive(Clone)]
+pub(super) enum Naming {
+    /// `about` for `/about`.
+    Path,
+    /// `publish_post` for `publish` among the members of `posts`.
+    Before(String),
+    /// Not at all.
+    Nothing,
+}
+
+/// Everything that surrounds the routes being drawn.
+#[derive(Clone)]
+pub(super) struct Frame {
+    pub path: String,
+    /// What names start with: `admin_`.
+    pub prefix: String,
+    pub naming: Naming,
+    /// The outermost first.
+    pub controllers: Vec<ControllerInfo>,
+    pub constraints: Vec<(String, String)>,
+    pub defaults: Vec<(String, String)>,
+    pub conditions: Vec<Condition>,
+    pub skip_csrf: bool,
+    pub resource: Option<ResourceInfo>,
+    /// Path and prefix around the outermost resource.
+    pub outside: Option<(String, String)>,
+    /// Whether the members of nested resources are found there.
+    pub shallow: bool,
+}
+
+impl Frame {
+    /// Filters run once, even if the same controller is given twice.
+    pub fn add_controller(&mut self, controller: ControllerInfo) {
+        if self.controllers.iter().all(|known| known.id != controller.id) {
+            self.controllers.push(controller);
+        }
+    }
+}
+
+/// Options for [`Router::scope_with`]: what the routes inside have in common.
+///
+/// ```
+/// use noolara::prelude::*;
+/// # async fn page(_c: Context) -> noolara::Result<Response> { Ok(Response::text("")) }
+/// # let mut r = Router::new();
+/// // `/about` and `/tr/about`
+/// let locale = ScopeOptions::default().path("(/:locale)").constraint("locale", "en|tr");
+/// r.scope_with(locale, |r| {
+///     r.get("/about", page);
+/// });
+/// // `https://api.example.com/v1/status`, named `api_status`
+/// let api = ScopeOptions::default().subdomain("api").path("/v1").name("api").default_param("format", "json");
+/// r.scope_with(api, |r| {
+///     r.get("/status", page);
+/// });
+/// # r.build().unwrap();
+/// ```
+#[derive(Clone, Default)]
+pub struct ScopeOptions {
+    path: String,
+    name: Option<String>,
+    constraints: Vec<(String, String)>,
+    defaults: Vec<(String, String)>,
+    conditions: Vec<Condition>,
+    skip_csrf: bool,
+}
+
+impl ScopeOptions {
+    /// Put this in front of the paths.
+    pub fn path(mut self, path: &str) -> Self {
+        self.path = path.to_string();
+        self
+    }
+
+    /// `as: "admin"` – put `admin_` in front of the names.
+    pub fn name(mut self, name: &str) -> Self {
+        self.name = Some(name.to_string());
+        self
+    }
+
+    /// `constraints: { id: /\d+/ }`, for the routes that have this segment.
+    pub fn constraint(mut self, param: &str, pattern: &str) -> Self {
+        self.constraints.push((param.to_string(), unanchored(pattern).to_string()));
+        self
+    }
+
+    /// `defaults: { format: "json" }`
+    pub fn default_param(mut self, key: &str, value: &str) -> Self {
+        self.defaults.push((key.to_string(), value.to_string()));
+        self
+    }
+
+    /// Only for requests to this host: `admin.example.com`.
+    pub fn host(mut self, host: &str) -> Self {
+        self.conditions.push(Condition::host(host));
+        self
+    }
+
+    /// Only for requests to this subdomain: `api` for `api.example.com`.
+    pub fn subdomain(mut self, subdomain: &str) -> Self {
+        self.conditions.push(Condition::subdomain(subdomain));
+        self
+    }
+
+    /// Only for requests that this accepts (`constraints: ->(request) { ... }`).
+    pub fn when(mut self, check: impl Fn(&Request) -> bool + Send + Sync + 'static) -> Self {
+        self.conditions.push(Condition::new(None, check));
+        self
+    }
+
+    /// Disable CSRF verification (webhooks).
+    pub fn skip_csrf(mut self) -> Self {
+        self.skip_csrf = true;
+        self
+    }
+}
+
+/// A route that is still being drawn.
+struct Draft {
+    method: String,
+    path: String,
+    pattern: Pattern,
+    name: Option<String>,
+    controller: String,
+    action: String,
+    handler: Handler,
+    skip_csrf: bool,
+    layout: Layout,
+    constraints: Vec<(String, String)>,
+    defaults: Vec<(String, String)>,
+    conditions: Vec<Condition>,
+}
+
+/// The routes just added, for further options.
+pub struct RouteRef<'a> {
+    router: &'a mut Router,
+    from: usize,
+}
+
+impl RouteRef<'_> {
+    fn each(self, change: impl Fn(&mut Draft)) -> Self {
+        self.router.routes[self.from..].iter_mut().for_each(change);
+        self
+    }
+
+    /// `as: :name`: `admin_name` in a namespace, and `name_post` for the members of a resource.
+    pub fn name(self, name: &str) -> Self {
+        let name = match &self.router.frame().naming {
+            Naming::Before(resource) => format!("{name}_{resource}"),
+            _ => format!("{}{name}", self.router.frame().prefix),
+        };
+        if let Some(draft) = self.router.routes.get_mut(self.from)
+            && let Some(automatic) = draft.name.replace(name.clone())
+        {
+            self.router.names.remove(&automatic);
+        }
+        if !self.router.names.insert(name.clone()) {
+            self.router.errors.push(format!("two routes are named `{name}`"));
+        }
+        self
+    }
+
+    /// Label shown by `routes` (e.g. `"pages#about"`).
+    pub fn to(self, target: &str) -> Self {
+        let (controller, action) = target.split_once('#').unwrap_or((target, ""));
+        self.each(|draft| (draft.controller, draft.action) = (controller.into(), action.into()))
+    }
+
+    /// `constraints: { id: /\d+/ }`: the whole segment must match.
+    pub fn constraint(self, param: &str, pattern: &str) -> Self {
+        self.each(|draft| draft.constraints.push((param.into(), unanchored(pattern).into())))
+    }
+
+    /// `defaults: { format: "json" }`
+    pub fn default_param(self, key: &str, value: &str) -> Self {
+        self.each(|draft| draft.defaults.push((key.into(), value.into())))
+    }
+
+    /// Only for requests to this host.
+    pub fn host(self, host: &str) -> Self {
+        self.condition(Condition::host(host))
+    }
+
+    /// Only for requests to this subdomain.
+    pub fn subdomain(self, subdomain: &str) -> Self {
+        self.condition(Condition::subdomain(subdomain))
+    }
+
+    /// Only for requests that this accepts (`constraints: ->(request) { ... }`).
+    pub fn when(self, check: impl Fn(&Request) -> bool + Send + Sync + 'static) -> Self {
+        self.condition(Condition::new(None, check))
+    }
+
+    fn condition(self, condition: Condition) -> Self {
+        self.each(|draft| draft.conditions.push(condition.clone()))
+    }
+
+    /// Disable CSRF verification for this route (e.g. webhooks).
+    pub fn skip_csrf(self) -> Self {
+        self.each(|draft| draft.skip_csrf = true)
+    }
+}
+
+/// The route builder.
+pub struct Router {
+    routes: Vec<Draft>,
+    frames: Vec<Frame>,
+    names: HashSet<String>,
+    direct: HashMap<String, DirectUrl>,
+    pub(super) errors: Vec<String>,
+}
+
+impl Default for Router {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub(super) fn join_path(a: &str, b: &str) -> String {
+    let (a, b) = (a.trim_end_matches('/'), b.trim_start_matches('/'));
+    match b {
+        "" if a.is_empty() => "/".into(),
+        "" => a.to_string(),
+        // An optional part brings its own slash: `(/:locale)`.
+        _ if b.starts_with('(') => format!("{a}{b}"),
+        _ => format!("{a}/{b}"),
+    }
+}
+
+/// `(controller, action)` for a function: `pages::about` and `pages_controller::about` are
+/// `pages#about`.
+fn label_of<H>() -> Option<(String, String)> {
+    let path = std::any::type_name::<H>();
+    if path.contains("{{closure}}") || path.contains('<') {
+        return None;
+    }
+    let (module, action) = path.rsplit_once("::").unwrap_or(("-", path));
+    let module = module.rsplit("::").next().unwrap_or(module);
+    Some((module.trim_end_matches("_controller").to_string(), action.to_string()))
+}
+
+macro_rules! verbs {
+    ($($(#[$doc:meta])* $name:ident => $method:literal,)*) => {$(
+        $(#[$doc])*
+        pub fn $name<F, Fut>(&mut self, path: &str, f: F) -> RouteRef<'_>
+        where
+            F: Fn(Context) -> Fut + Send + Sync + 'static,
+            Fut: Future<Output = Result<Response>> + Send + 'static,
+        {
+            self.match_via(&[$method], path, f)
+        }
+    )*};
+}
+
+impl Router {
+    pub fn new() -> Self {
+        let root = Frame {
+            path: String::new(),
+            prefix: String::new(),
+            naming: Naming::Path,
+            controllers: Vec::new(),
+            constraints: Vec::new(),
+            defaults: Vec::new(),
+            conditions: Vec::new(),
+            skip_csrf: false,
+            resource: None,
+            outside: None,
+            shallow: false,
+        };
+        Router { routes: Vec::new(), frames: vec![root], names: HashSet::new(), direct: HashMap::new(), errors: Vec::new() }
+    }
+
+    pub(super) fn frame(&self) -> &Frame {
+        self.frames.last().expect("there is always a frame")
+    }
+
+    /// Draw routes in a frame that differs from the current one.
+    pub(super) fn within(&mut self, change: impl FnOnce(&mut Frame), draw: impl FnOnce(&mut Router)) {
+        let mut frame = self.frame().clone();
+        change(&mut frame);
+        self.frames.push(frame);
+        draw(self);
+        self.frames.pop();
+    }
+
+    fn automatic_name(&self, pattern: &Pattern) -> Option<String> {
+        let words: Vec<String> = pattern.fixed_segments().map(|s| parameterize_with(&transliterate(s), "_")).collect();
+        let name = words.join("_");
+        let name = match &self.frame().naming {
+            _ if name.is_empty() => return None,
+            Naming::Before(resource) => format!("{name}_{resource}"),
+            Naming::Path if pattern.is_fixed() => format!("{}{name}", self.frame().prefix),
+            Naming::Path | Naming::Nothing => return None,
+        };
+        (!self.names.contains(&name)).then_some(name)
+    }
+
+    /// Add a route to the current frame. Without a name it gets one if possible.
+    pub(super) fn add(&mut self, method: &str, path: &str, handler: Handler, label: (&str, &str), name: Option<String>) -> RouteRef<'_> {
+        let from = self.routes.len();
+        let full = join_path(&self.frame().path, path);
+        let parsed = Pattern::parse(&full).and_then(|full| Ok((full, Pattern::parse(path)?)));
+        let (pattern, own) = parsed.unwrap_or_else(|e| {
+            self.errors.push(format!("{method} {full}: {e}"));
+            Default::default()
+        });
+        let name = name.filter(|name| !self.names.contains(name)).or_else(|| self.automatic_name(&own));
+        self.names.extend(name.clone());
+
+        let frame = self.frame().clone();
+        let controllers = &frame.controllers;
+        let known = pattern.params();
+        let constraints = frame.constraints.into_iter().filter(|(param, _)| known.contains(&param.as_str())).collect();
+        self.routes.push(Draft {
+            method: method.to_string(),
+            path: full,
+            name,
+            controller: controllers.last().map_or(label.0, |c| &c.name).to_string(),
+            action: label.1.to_string(),
+            handler: controllers.iter().rev().fold(settle(handler), |inner, controller| (controller.wrap)(inner)),
+            skip_csrf: frame.skip_csrf || controllers.iter().any(|c| c.skip_csrf),
+            layout: controllers.iter().rev().map(|c| c.layout).find(|layout| *layout != Layout::Inherit).unwrap_or_default(),
+            constraints,
+            defaults: frame.defaults,
+            conditions: frame.conditions,
+            pattern,
+        });
+        RouteRef { router: self, from }
+    }
+
+    verbs! {
+        get => "GET",
+        post => "POST",
+        put => "PUT",
+        patch => "PATCH",
+        delete => "DELETE",
+        /// Respond to any HTTP method (`match via: :all`).
+        any => "ANY",
+    }
+
+    /// `match "/search", via: [:get, :post]`
+    pub fn match_via<F, Fut>(&mut self, methods: &[&str], path: &str, f: F) -> RouteRef<'_>
+    where
+        F: Fn(Context) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Response>> + Send + 'static,
+    {
+        let (controller, action) = label_of::<F>().unwrap_or_else(|| ("-".into(), path.trim_matches('/').replace('/', "_")));
+        let from = self.routes.len();
+        let handler = handler(f);
+        for method in methods {
+            self.add(&method.to_ascii_uppercase(), path, handler.clone(), (&controller, &action), None);
+        }
+        RouteRef { router: self, from }
+    }
+
+    /// `root "pages#home"`
+    pub fn root<F, Fut>(&mut self, f: F) -> RouteRef<'_>
+    where
+        F: Fn(Context) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Response>> + Send + 'static,
+    {
+        let (controller, action) = label_of::<F>().unwrap_or_else(|| ("-".into(), "root".into()));
+        let name = format!("{}root", self.frame().prefix);
+        self.add("GET", "/", handler(f), (&controller, &action), Some(name))
+    }
+
+    /// `get "/old/:id", to: redirect("/new/:id")` (301).
+    pub fn redirect(&mut self, from: &str, to: &str) -> RouteRef<'_> {
+        self.redirect_with_status(from, to, 301)
+    }
+
+    /// `get "/old", to: redirect("/new", status: 302)`
+    pub fn redirect_with_status(&mut self, from: &str, to: &str, status: u16) -> RouteRef<'_> {
+        let full = join_path(&self.frame().path, from);
+        let mut params: Vec<String> = Pattern::parse(&full).unwrap_or_default().params().into_iter().map(String::from).collect();
+        // `:post_id` before `:post`
+        params.sort_by_key(|param| std::cmp::Reverse(param.len()));
+        let target = to.to_string();
+        let redirect = handler(move |c: Context| {
+            let mut location = target.clone();
+            for param in &params {
+                let value = c.param(param).unwrap_or_default();
+                // Without empty segments, or `/:path` could lead to `//another.site`.
+                let segments: Vec<String> = value.split('/').filter(|s| !s.is_empty()).map(encode_segment).collect();
+                for placeholder in [format!(":{param}"), format!("*{param}"), format!("%{{{param}}}")] {
+                    location = location.replace(&placeholder, &segments.join("/"));
+                }
+            }
+            async move { Ok(Response::redirect(location).with_status(status)) }
+        });
+        self.add("GET", from, redirect, ("redirect", to), None)
+    }
+
+    /// Rails 7.1's `/up` health check: 200 when the app boots (and the database answers).
+    pub fn health_check(&mut self, path: &str) -> RouteRef<'_> {
+        let check = handler(|c: Context| async move {
+            if let Some(db) = c.app().db() {
+                db.scalar::<i64>("SELECT 1", &[]).await?;
+            }
+            Ok(Response::html("<!DOCTYPE html><html><body style=\"background-color: green\"></body></html>"))
+        });
+        self.add("GET", path, check, ("noolara/health", "show"), Some("health_check".into()))
+    }
+
+    /// A helper for a URL that has no route here (`direct :docs do ... end`).
+    ///
+    /// ```
+    /// # let mut r = noolara::routing::Router::new();
+    /// r.direct("docs", |args| format!("https://docs.example.com/{}", args.join("/")));
+    /// assert_eq!(r.build().unwrap().path("docs", &["setup".into()]).unwrap(), "https://docs.example.com/setup");
+    /// ```
+    pub fn direct(&mut self, name: &str, url: impl Fn(&[String]) -> String + Send + Sync + 'static) {
+        let name = format!("{}{name}", self.frame().prefix);
+        if !self.names.insert(name.clone()) {
+            self.errors.push(format!("two routes are named `{name}`"));
+        }
+        self.direct.insert(name, Arc::new(url));
+    }
+
+    /// Group routes under a path and name prefix (`namespace :admin`).
+    pub fn namespace(&mut self, name: &str, draw: impl FnOnce(&mut Router)) {
+        self.scope_with(ScopeOptions::default().path(name).name(&name.replace(['-', '/'], "_")), draw);
+    }
+
+    /// Group routes under a path prefix only (`scope "/api"`).
+    pub fn scope(&mut self, path: &str, draw: impl FnOnce(&mut Router)) {
+        self.scope_with(ScopeOptions::default().path(path), draw);
+    }
+
+    /// Group routes that have more in common than a path, see [`ScopeOptions`].
+    pub fn scope_with(&mut self, options: ScopeOptions, draw: impl FnOnce(&mut Router)) {
+        let change = |frame: &mut Frame| {
+            frame.path = join_path(&frame.path, &options.path);
+            if let Some(name) = &options.name {
+                frame.prefix.push_str(&format!("{name}_"));
+            }
+            frame.constraints.extend(options.constraints);
+            frame.defaults.extend(options.defaults);
+            frame.conditions.extend(options.conditions);
+            frame.skip_csrf |= options.skip_csrf;
+        };
+        self.within(change, draw);
+    }
+
+    /// Surround the routes inside with the filters, layout and `rescue_from` of a controller, as
+    /// if their controllers inherited from it. Plain functions become its actions.
+    ///
+    /// ```
+    /// use noolara::prelude::*;
+    ///
+    /// struct AdminController;
+    /// impl Controller for AdminController {
+    ///     async fn before_action(c: &mut Context) -> noolara::Result<()> {
+    ///         if c.session_get::<bool>("admin").is_none() { return Err(Error::Forbidden) }
+    ///         Ok(())
+    ///     }
+    /// }
+    /// # struct PostsController;
+    /// # impl Controller for PostsController {}
+    /// # impl Resource for PostsController {}
+    /// # async fn dashboard(_c: Context) -> noolara::Result<Response> { Ok(Response::text("")) }
+    /// # let mut r = Router::new();
+    /// r.controller::<AdminController>(|r| {
+    ///     r.get("/dashboard", dashboard);
+    ///     r.resources::<PostsController>("posts");
+    /// });
+    /// ```
+    pub fn controller<C: Controller>(&mut self, draw: impl FnOnce(&mut Router)) {
+        self.within(|frame| frame.add_controller(ControllerInfo::of::<C>()), draw);
+    }
+
+    /// Append routes from another function, e.g. those of a library.
+    pub fn draw(&mut self, draw: impl FnOnce(&mut Router)) {
+        draw(self);
+    }
+
+    /// Finish drawing. All mistakes are reported at once.
+    pub fn build(mut self) -> Result<RouteTable> {
+        let mut routes = Vec::with_capacity(self.routes.len());
+        for draft in self.routes {
+            let matcher = match draft.pattern.matcher(&draft.constraints) {
+                Ok(matcher) => matcher,
+                Err(e) => {
+                    self.errors.push(format!("{} {}: {e}", draft.method, draft.path));
+                    continue;
+                }
+            };
+            routes.push(Route {
+                method: draft.method,
+                path: draft.path,
+                name: draft.name,
+                controller: draft.controller,
+                action: draft.action,
+                handler: draft.handler,
+                skip_csrf: draft.skip_csrf,
+                layout: draft.layout,
+                pattern: draft.pattern,
+                matcher,
+                constraints: draft.constraints,
+                defaults: draft.defaults,
+                conditions: draft.conditions,
+            });
+        }
+        if !self.errors.is_empty() {
+            return Err(Error::Config(format!("the routes have mistakes:\n  {}", self.errors.join("\n  "))));
+        }
+        Ok(RouteTable::new(routes, self.direct))
+    }
+}

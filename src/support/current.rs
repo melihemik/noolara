@@ -23,11 +23,25 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::Duration;
 
 struct Current {
     i18n: Arc<I18n>,
     locale: String,
+    id: Option<Arc<str>>,
+    statistics: Statistics,
+    panicked_at: Option<(String, usize)>,
     values: HashMap<TypeId, Box<dyn Any + Send>>,
+}
+
+/// What a request or job has done so far.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Statistics {
+    /// Database statements.
+    pub queries: u32,
+    pub query_time: Duration,
+    /// Time spent on templates, including the queries that they make.
+    pub view_time: Duration,
 }
 
 tokio::task_local! {
@@ -47,11 +61,54 @@ fn with<T>(f: impl FnOnce(&mut Current) -> T) -> Option<T> {
 /// scripts and tests.
 pub async fn scope<F: Future>(future: F) -> F::Output {
     let (i18n, locale) = translations();
-    scope_with(i18n, locale, future).await
+    scope_with(i18n, locale, id(), future).await
 }
 
-pub(crate) async fn scope_with<F: Future>(i18n: Arc<I18n>, locale: String, future: F) -> F::Output {
-    CURRENT.scope(Mutex::new(Current { i18n, locale, values: HashMap::new() }), future).await
+pub(crate) async fn scope_with<F: Future>(i18n: Arc<I18n>, locale: String, id: Option<Arc<str>>, future: F) -> F::Output {
+    let current = Current { i18n, locale, id, statistics: Statistics::default(), panicked_at: None, values: HashMap::new() };
+    CURRENT.scope(Mutex::new(current), future).await
+}
+
+/// The id of the request, which is also in its log lines and its `X-Request-Id` header.
+pub fn id() -> Option<Arc<str>> {
+    with(|c| c.id.clone()).flatten()
+}
+
+/// How many statements and how much time the current request or job has needed so far.
+///
+/// ```
+/// # use noolara::prelude::*;
+/// use noolara::support::current;
+///
+/// # tokio::runtime::Runtime::new().unwrap().block_on(current::scope(async {
+/// let db = Db::memory().await?;
+/// db.scalar::<i64>("SELECT 1", &[]).await?;
+/// assert_eq!(current::statistics().queries, 1);
+/// # Ok::<(), noolara::Error>(())
+/// # })).unwrap();
+/// ```
+pub fn statistics() -> Statistics {
+    with(|c| c.statistics).unwrap_or_default()
+}
+
+pub(crate) fn count_query(time: Duration) {
+    with(|c| {
+        c.statistics.queries += 1;
+        c.statistics.query_time += time;
+    });
+}
+
+pub(crate) fn count_view(time: Duration) {
+    with(|c| c.statistics.view_time += time);
+}
+
+/// File and line of the last panic.
+pub(crate) fn panic_location() -> Option<(String, usize)> {
+    with(|c| c.panicked_at.clone()).flatten()
+}
+
+pub(crate) fn set_panic_location(file: String, line: usize) {
+    with(|c| c.panicked_at = Some((file, line)));
 }
 
 /// Keep a value, one for each type, until the request or job ends.
@@ -75,6 +132,11 @@ pub fn take<T: 'static>() -> Option<T> {
 /// The application's translations and the current locale; built-in English outside of a request.
 pub(crate) fn translations() -> (Arc<I18n>, String) {
     with(|c| (c.i18n.clone(), c.locale.clone())).unwrap_or_else(|| (DEFAULT_I18N.clone(), "en".into()))
+}
+
+/// The language of the current request or job.
+pub fn locale() -> String {
+    translations().1
 }
 
 pub(crate) fn set_locale(locale: &str) {

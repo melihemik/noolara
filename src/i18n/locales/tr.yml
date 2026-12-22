@@ -47,6 +47,17 @@ tr:
       last_word_connector: " ve "
   errors:
     format: "%{attribute} %{message}"
+    pages:
+      "400": "Tarayıcınızın gönderdiği istek anlaşılamadı. Lütfen kontrol edip yeniden deneyin."
+      "401": "Bu sayfayı görmek için lütfen giriş yapın."
+      "403": "Bu sayfayı görme yetkiniz yok."
+      "404": "Aradığınız sayfa bulunamadı. Adresi yanlış yazmış olabilirsiniz veya sayfa taşınmış olabilir."
+      "409": "Sizinkiyle çakışan başka bir değişiklik yapılmış. Lütfen sayfayı yenileyip yeniden deneyin."
+      "413": "Gönderdiğiniz içerik çok büyük."
+      "422": "İstediğiniz değişiklik reddedildi. Lütfen geri dönün, sayfayı yenileyip yeniden deneyin."
+      "429": "Çok fazla istek gönderdiniz. Lütfen daha sonra yeniden deneyin."
+      "500": "Üzgünüz, bir şeyler ters gitti."
+      "503": "Şu anda bakım yapıyoruz. Lütfen daha sonra yeniden deneyin."
     messages:
       accepted: kabul edilmelidir
       blank: boş bırakılamaz

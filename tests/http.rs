@@ -305,6 +305,5 @@ async fn jobs_mail_storage_and_cable() {
     conn.close().await;
     assert_eq!(app.cable().subscriber_count("chat_1"), 0);
 
-    // Static files are served by the server layer, not the dispatcher.
-    client.get("/robots.txt").await.assert_status(404);
+    client.get("/robots.txt").await.assert_ok().assert_contains("User-agent");
 }

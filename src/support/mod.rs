@@ -248,6 +248,32 @@ pub fn secure_random_base58(length: usize) -> String {
     (0..length).map(|_| LETTERS[rand::rngs::OsRng.gen_range(0..LETTERS.len())] as char).collect()
 }
 
+/// The known word that someone who wrote `word` may have meant.
+pub(crate) fn similar<'a>(word: &str, known: impl Iterator<Item = &'a String>) -> Option<&'a str> {
+    let candidates = known.map(|name| (distance(word, name), name.as_str()));
+    candidates.filter(|(distance, name)| *distance <= 2 && *distance * 3 <= name.len()).min().map(|(_, name)| name)
+}
+
+/// How many letters were added, left out, replaced or swapped with their neighbor.
+fn distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    // `rows[i][j]` is the distance between the first `i` letters of `a` and the first `j` of `b`.
+    let mut rows = vec![(0..=b.len()).collect::<Vec<usize>>()];
+    for i in 1..=a.len() {
+        let mut row = vec![i];
+        for j in 1..=b.len() {
+            let replaced = rows[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]);
+            let mut best = replaced.min(rows[i - 1][j] + 1).min(row[j - 1] + 1);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(rows[i - 2][j - 2] + 1);
+            }
+            row.push(best);
+        }
+        rows.push(row);
+    }
+    rows[a.len()][b.len()]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

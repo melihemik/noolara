@@ -16,8 +16,8 @@
 
 use crate::app::{App, Application};
 use crate::error::Result;
-use crate::http::cookies::parse_set_cookie;
-use crate::http::{Request, Response};
+use crate::http::cookies::{cookie_pair, parse_set_cookie};
+use crate::http::{Body, Request, Response, url};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
@@ -68,11 +68,14 @@ impl TestClient {
                 req = req.with_header(k, v.clone());
             }
         }
-        let jar = self.cookies.lock().unwrap().iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
+        let jar = self.cookies.lock().unwrap().iter().map(|(k, v)| cookie_pair(k, v)).collect::<Vec<_>>().join("; ");
         if !jar.is_empty() && req.header("cookie").is_none() {
             req = req.with_header("cookie", jar);
         }
-        let res = self.app.handle(req).await;
+        let base_url = req.base_url();
+        let mut res = self.app.handle(req).await;
+        let body = std::mem::take(&mut res.body).into_bytes().await;
+        res.body = Body::from(body.unwrap_or_else(|e| panic!("the response broke off: {e}")));
         {
             let mut cookies = self.cookies.lock().unwrap();
             for c in &res.cookies {
@@ -85,7 +88,7 @@ impl TestClient {
                 }
             }
         }
-        TestResponse::from(res)
+        TestResponse { base_url, ..TestResponse::from(res) }
     }
 
     pub async fn get(&self, path: &str) -> TestResponse {
@@ -143,12 +146,10 @@ impl TestClient {
 
     /// `follow_redirect!`
     pub async fn follow_redirect(&self, res: &TestResponse) -> TestResponse {
-        let location = res.header("location").unwrap_or("/").to_string();
-        let path = match location.split_once("://") {
-            Some((_, rest)) => rest.find('/').map(|i| rest[i..].to_string()).unwrap_or_else(|| "/".into()),
-            None => location,
-        };
-        self.get(&path).await
+        let location = res.header("location").unwrap_or("/");
+        assert!(url::is_local(location, &Request::new("GET", &res.base_url).host), "the redirect leads to another site: {location}");
+        let is_whole = location.contains("://");
+        self.get(&if is_whole { location.to_string() } else { format!("{}{location}", res.base_url) }).await
     }
 
     /// GET a page and return the CSRF token from its form or `csrf_meta_tags`.
@@ -163,11 +164,13 @@ pub struct TestResponse {
     pub status: u16,
     pub body: String,
     pub response: Response,
+    /// The site that answered.
+    base_url: String,
 }
 
 impl From<Response> for TestResponse {
     fn from(response: Response) -> Self {
-        TestResponse { status: response.status, body: response.body_string(), response }
+        TestResponse { status: response.status, body: response.body_string(), response, base_url: "http://localhost".into() }
     }
 }
 

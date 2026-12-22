@@ -3,14 +3,16 @@
 //! (`has_secure_password`), secure token comparison and CSRF tokens.
 
 use crate::error::{Error, Result};
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -54,15 +56,34 @@ impl KeyGenerator {
 #[derive(Clone)]
 pub struct MessageVerifier {
     key: Vec<u8>,
+    purpose: String,
 }
 
 impl MessageVerifier {
     pub fn new(key: impl AsRef<[u8]>) -> Self {
-        MessageVerifier { key: key.as_ref().to_vec() }
+        MessageVerifier { key: key.as_ref().to_vec(), purpose: String::new() }
+    }
+
+    /// A verifier for messages with one purpose: those made for another one are not valid, so
+    /// that e.g. a token to unsubscribe can't be used to log in.
+    ///
+    /// ```
+    /// # use noolara::security::MessageVerifier;
+    /// let v = MessageVerifier::new(b"secret");
+    /// let token = v.for_purpose("unsubscribe").generate(&42u32).unwrap();
+    /// assert_eq!(v.for_purpose("unsubscribe").verify::<u32>(&token), Some(42));
+    /// assert_eq!(v.for_purpose("login").verify::<u32>(&token), None);
+    /// ```
+    pub fn for_purpose(&self, purpose: &str) -> Self {
+        MessageVerifier { key: self.key.clone(), purpose: purpose.to_string() }
     }
 
     fn sign(&self, data: &str) -> String {
         let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.key).expect("hmac accepts any key length");
+        if !self.purpose.is_empty() {
+            mac.update(self.purpose.as_bytes());
+            mac.update(b"\0");
+        }
         mac.update(data.as_bytes());
         hex::encode(mac.finalize().into_bytes())
     }
@@ -75,9 +96,9 @@ impl MessageVerifier {
         Ok(format!("{data}--{sig}"))
     }
 
-    /// Sign a value that expires at the given unix timestamp.
-    pub fn generate_expiring<T: Serialize>(&self, value: &T, expires_at: chrono::DateTime<chrono::Utc>) -> Result<String> {
-        self.generate(&serde_json::json!({ "v": value, "exp": expires_at.timestamp() }))
+    /// Sign a value that expires at the given time (`None`: never).
+    pub fn generate_expiring<T: Serialize>(&self, value: &T, expires_at: impl Into<Option<DateTime<Utc>>>) -> Result<String> {
+        self.generate(&expiring(value, expires_at.into())?)
     }
 
     /// Verify and decode a signed message; `None` if tampered or malformed.
@@ -93,13 +114,21 @@ impl MessageVerifier {
 
     /// Verify a message produced by [`MessageVerifier::generate_expiring`].
     pub fn verify_expiring<T: DeserializeOwned>(&self, message: &str) -> Option<T> {
-        let v: serde_json::Value = self.verify(message)?;
-        let exp = v.get("exp")?.as_i64()?;
-        if chrono::Utc::now().timestamp() > exp {
-            return None;
-        }
-        serde_json::from_value(v.get("v")?.clone()).ok()
+        unexpired(self.verify(message)?)
     }
+}
+
+/// A value together with the time at which it expires.
+fn expiring<T: Serialize>(value: &T, expires_at: Option<DateTime<Utc>>) -> Result<Value> {
+    Ok(json!({ "v": serde_json::to_value(value)?, "exp": expires_at.map(|time| time.timestamp()) }))
+}
+
+fn unexpired<T: DeserializeOwned>(mut envelope: Value) -> Option<T> {
+    let expired = match envelope.get("exp")? {
+        Value::Null => false,
+        time => Utc::now().timestamp() > time.as_i64()?,
+    };
+    if expired { None } else { serde_json::from_value(envelope.get_mut("v")?.take()).ok() }
 }
 
 /// Encrypts and authenticates messages with AES-256-GCM: `ActiveSupport::MessageEncryptor`.
@@ -113,11 +142,17 @@ impl MessageVerifier {
 #[derive(Clone)]
 pub struct MessageEncryptor {
     cipher: Aes256Gcm,
+    purpose: String,
 }
 
 impl MessageEncryptor {
     pub fn new(key: [u8; 32]) -> Self {
-        MessageEncryptor { cipher: Aes256Gcm::new(&key.into()) }
+        MessageEncryptor { cipher: Aes256Gcm::new(&key.into()), purpose: String::new() }
+    }
+
+    /// An encryptor for messages with one purpose: it can't decrypt those made for another one.
+    pub fn for_purpose(&self, purpose: &str) -> Self {
+        MessageEncryptor { cipher: self.cipher.clone(), purpose: purpose.to_string() }
     }
 
     /// Build from a hex-encoded 32-byte key (as stored in `config/master.key`).
@@ -130,7 +165,8 @@ impl MessageEncryptor {
     pub fn encrypt_bytes(&self, plaintext: &[u8]) -> Result<String> {
         let mut nonce = [0u8; 12];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let ct = self.cipher.encrypt(Nonce::from_slice(&nonce), plaintext).map_err(|_| Error::msg("encryption failed"))?;
+        let payload = Payload { msg: plaintext, aad: self.purpose.as_bytes() };
+        let ct = self.cipher.encrypt(Nonce::from_slice(&nonce), payload).map_err(|_| Error::msg("encryption failed"))?;
         Ok(format!("{}--{}", STANDARD.encode(ct), STANDARD.encode(nonce)))
     }
 
@@ -141,7 +177,7 @@ impl MessageEncryptor {
         if nonce.len() != 12 {
             return None;
         }
-        self.cipher.decrypt(Nonce::from_slice(&nonce), ct.as_ref()).ok()
+        self.cipher.decrypt(Nonce::from_slice(&nonce), Payload { msg: &ct, aad: self.purpose.as_bytes() }).ok()
     }
 
     pub fn encrypt_and_sign<T: Serialize>(&self, value: &T) -> Result<String> {
@@ -150,6 +186,23 @@ impl MessageEncryptor {
 
     pub fn decrypt_and_verify<T: DeserializeOwned>(&self, message: &str) -> Option<T> {
         serde_json::from_slice(&self.decrypt_bytes(message)?).ok()
+    }
+
+    /// Encrypt a value that expires at the given time (`None`: never).
+    pub fn encrypt_expiring<T: Serialize>(&self, value: &T, expires_at: impl Into<Option<DateTime<Utc>>>) -> Result<String> {
+        self.encrypt_and_sign(&expiring(value, expires_at.into())?)
+    }
+
+    /// Decrypt a message produced by [`MessageEncryptor::encrypt_expiring`].
+    pub fn decrypt_expiring<T: DeserializeOwned>(&self, message: &str) -> Option<T> {
+        self.decrypt_with_expiry(message).map(|(value, _)| value)
+    }
+
+    /// The same, together with the time at which it expires.
+    pub(crate) fn decrypt_with_expiry<T: DeserializeOwned>(&self, message: &str) -> Option<(T, Option<DateTime<Utc>>)> {
+        let envelope: Value = self.decrypt_and_verify(message)?;
+        let expires_at = envelope.get("exp")?.as_i64().and_then(|time| DateTime::from_timestamp(time, 0));
+        Some((unexpired(envelope)?, expires_at))
     }
 }
 
@@ -270,6 +323,15 @@ mod tests {
         let token = e.encrypt_and_sign(&vec![1, 2, 3]).unwrap();
         assert_eq!(e.decrypt_and_verify::<Vec<i32>>(&token), Some(vec![1, 2, 3]));
         assert!(MessageEncryptor::new([1; 32]).decrypt_and_verify::<Vec<i32>>(&token).is_none());
+
+        let (theme, session) = (e.for_purpose("cookie.theme"), e.for_purpose("cookie.session"));
+        let token = theme.encrypt_expiring(&"dark", None).unwrap();
+        assert_eq!(theme.decrypt_expiring::<String>(&token).as_deref(), Some("dark"));
+        assert_eq!(session.decrypt_expiring::<String>(&token), None, "made for another purpose");
+        let expired = theme.encrypt_expiring(&"dark", Utc::now() - chrono::Duration::seconds(5)).unwrap();
+        assert_eq!(theme.decrypt_expiring::<String>(&expired), None);
+        let plain = theme.encrypt_and_sign(&json!({"v": "dark"})).unwrap();
+        assert_eq!(theme.decrypt_expiring::<String>(&plain), None, "no expiry date");
     }
 
     #[test]

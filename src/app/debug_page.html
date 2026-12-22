@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width">
+  <title>{{ title }} ({{ status }})</title>
+  <style>
+    :root { color-scheme: light dark; --box: light-dark(#f4f4f5, #27272a); --cause: light-dark(#fee2e2, #7f1d1d); }
+    body { font: 16px/1.5 system-ui, sans-serif; margin: 0; }
+    header { background: #b91c1c; color: #fff; padding: 1rem 2rem; }
+    header h1 { font-size: 1.4rem; margin: 0; }
+    header p { margin: 0; opacity: .85; }
+    main { padding: 1rem 2rem; max-width: 80rem; }
+    h2 { font-size: 1rem; margin: 1.5rem 0 .5rem; }
+    pre { background: var(--box); border-radius: .4rem; margin: 0; overflow: auto; padding: .8rem 1rem; }
+    pre.message { font-size: 1.1rem; white-space: pre-wrap; }
+    .cause { background: var(--cause); display: inline-block; min-width: 100%; }
+    .number { opacity: .5; user-select: none; }
+    button { background: #b91c1c; border: 0; border-radius: .4rem; color: #fff; cursor: pointer; font: inherit; margin-top: 1rem; padding: .5rem 1rem; }
+    table { border-collapse: collapse; }
+    td { padding: .1rem 1rem .1rem 0; vertical-align: top; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>{{ title }}</h1>
+    <p>{{ status }} {{ status_text }}</p>
+  </header>
+  <main>
+    <pre class="message">{{ message }}</pre>
+    {%- if hint %}
+    <p>{{ hint }}</p>
+    {%- endif %}
+    {%- if migrate_path %}
+    <form method="post" action="{{ migrate_path }}">
+      <input type="hidden" name="authenticity_token" value="{{ authenticity_token }}">
+      <button>Run pending migrations</button>
+    </form>
+    {%- endif %}
+    {%- if excerpt %}
+    <h2>{{ excerpt.name }}</h2>
+    <pre>{% for line in excerpt.lines %}<span{% if line.is_cause %} class="cause"{% endif %}><span class="number">{{ "%4d" | format(line.number) }} </span>{{ line.text }}</span>
+{% endfor %}</pre>
+    {%- endif %}
+    {%- if routes %}
+    <h2>Routes</h2>
+    <pre>{{ routes }}</pre>
+    {%- endif %}
+    <h2>Request</h2>
+    <table>
+      <tr><td>URL</td><td>{{ method }} {{ url }}</td></tr>
+      {%- if action %}
+      <tr><td>Action</td><td>{{ action }}</td></tr>
+      {%- endif %}
+      <tr><td>Request ID</td><td>{{ request_id }}</td></tr>
+    </table>
+    <h2>Parameters</h2>
+    <pre>{{ params }}</pre>
+    <h2>Session</h2>
+    <pre>{{ session }}</pre>
+    <h2>Headers</h2>
+    <table>
+      {%- for name, value in headers %}
+      <tr><td>{{ name }}</td><td>{{ value }}</td></tr>
+      {%- endfor %}
+    </table>
+  </main>
+</body>
+</html>

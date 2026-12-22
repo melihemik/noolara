@@ -37,6 +37,10 @@ pub enum Error {
     #[error("No route matches [{0}] \"{1}\"")]
     RoutingError(String, String),
 
+    /// There are routes for this path, but only for other methods -> 405
+    #[error("{} is not allowed here, only {}", .0, .1.join(", "))]
+    MethodNotAllowed(String, Vec<&'static str>),
+
     /// `AbstractController::ActionNotFound` -> 404
     #[error("The action '{0}' could not be found")]
     ActionNotFound(String),
@@ -56,6 +60,24 @@ pub enum Error {
     /// `ActionController::TooManyRequests` (rate limiting) -> 429
     #[error("Too many requests")]
     TooManyRequests,
+
+    /// `ActionController::UnsafeRedirectError`: [`redirect_to`](crate::controller::Context::redirect_to)
+    /// would have led to another site -> 400
+    #[error("Unsafe redirect to {0:?}. Use Response::redirect if it's meant to leave the site.")]
+    UnsafeRedirect(String),
+
+    /// `ActionDispatch::Cookies::CookieOverflow`: browsers wouldn't keep a session cookie of this
+    /// many bytes -> 500
+    #[error("The session is too large for a cookie: {0} bytes of 4096. Keep ids in it instead of records.")]
+    CookieOverflow(usize),
+
+    /// `ActiveRecord::PendingMigrationError` -> 500
+    #[error("Migrations are pending: {}. To resolve this issue, run `cargo run -- db:migrate`", .0.join(", "))]
+    PendingMigrations(Vec<String>),
+
+    /// An action panicked -> 500
+    #[error("panicked: {0}")]
+    Panicked(String),
 
     /// Stop the filter chain and send this response (like rendering inside a `before_action`).
     #[error("halted with status {}", .0.status)]
@@ -133,15 +155,33 @@ impl Error {
         match self {
             Error::RecordNotFound(_) | Error::RoutingError(..) | Error::ActionNotFound(_) => 404,
             Error::RecordInvalid(_) | Error::RecordNotDestroyed(_) | Error::InvalidAuthenticityToken => 422,
-            Error::ParameterMissing(_) | Error::BadRequest(_) => 400,
+            Error::ParameterMissing(_) | Error::BadRequest(_) | Error::UnsafeRedirect(_) => 400,
             Error::Unauthorized => 401,
             Error::Forbidden => 403,
+            Error::MethodNotAllowed(..) => 405,
             Error::RecordNotUnique(_) | Error::InvalidForeignKey(_) | Error::StaleObject(..) => 409,
             Error::TooManyRequests => 429,
             Error::Halt(r) => r.status,
             Error::AfterCommit(error) => error.status(),
             Error::Status(s, _) => *s,
             _ => 500,
+        }
+    }
+
+    /// What anyone may read about this error: the message if it's about the request, and nothing if
+    /// it tells more about the application, such as names in the database.
+    pub fn public_message(&self) -> Option<String> {
+        match self {
+            Error::RecordInvalid(_)
+            | Error::ParameterMissing(_)
+            | Error::BadRequest(_)
+            | Error::InvalidAuthenticityToken
+            | Error::MethodNotAllowed(..)
+            | Error::TooManyRequests => Some(self.to_string()),
+            Error::StaleObject(..) => Some("Someone else has changed it in the meantime".into()),
+            Error::Status(status, message) if *status != 500 => Some(message.clone()),
+            Error::AfterCommit(error) => error.public_message(),
+            _ => None,
         }
     }
 
@@ -163,6 +203,11 @@ impl Error {
             Error::BadRequest(_) => "bad_request",
             Error::InvalidAuthenticityToken => "invalid_authenticity_token",
             Error::RoutingError(..) => "routing_error",
+            Error::MethodNotAllowed(..) => "method_not_allowed",
+            Error::UnsafeRedirect(_) => "unsafe_redirect",
+            Error::CookieOverflow(_) => "cookie_overflow",
+            Error::PendingMigrations(_) => "pending_migrations",
+            Error::Panicked(_) => "panicked",
             Error::ActionNotFound(_) => "action_not_found",
             Error::MissingTemplate(_) => "missing_template",
             Error::Unauthorized => "unauthorized",

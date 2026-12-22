@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// A cache backend.
@@ -23,72 +23,102 @@ pub trait CacheStore: Send + Sync {
 struct Entry {
     value: Value,
     expires: Option<Instant>,
+    /// When it was last used, in ticks of the store's clock.
+    used: u64,
 }
 
-/// In-process LRU-ish store (`ActiveSupport::Cache::MemoryStore`).
+#[derive(Default)]
+struct Entries {
+    map: HashMap<String, Entry>,
+    clock: u64,
+}
+
+impl Entries {
+    /// The entry, unless it has expired.
+    fn get(&mut self, key: &str, now: Instant) -> Option<&mut Entry> {
+        if self.map.get(key)?.expires.is_some_and(|time| time <= now) {
+            self.map.remove(key);
+            return None;
+        }
+        self.clock += 1;
+        let entry = self.map.get_mut(key)?;
+        entry.used = self.clock;
+        Some(entry)
+    }
+
+    fn insert(&mut self, key: &str, value: Value, expires: Option<Instant>, max: usize) {
+        if self.map.len() >= max && !self.map.contains_key(key) {
+            self.make_room(max);
+        }
+        self.clock += 1;
+        self.map.insert(key.to_string(), Entry { value, expires, used: self.clock });
+    }
+
+    /// Drop what has expired. If that isn't enough, drop an eighth of the entries, those not used
+    /// for the longest time: more than one, so that this isn't needed for every new entry.
+    fn make_room(&mut self, max: usize) {
+        let now = Instant::now();
+        self.map.retain(|_, entry| entry.expires.is_none_or(|time| time > now));
+        if self.map.len() < max {
+            return;
+        }
+        let surplus = self.map.len() - max + max.div_ceil(8);
+        let mut used: Vec<u64> = self.map.values().map(|entry| entry.used).collect();
+        let (_, newest_to_drop, _) = used.select_nth_unstable(surplus - 1);
+        let newest_to_drop = *newest_to_drop;
+        self.map.retain(|_, entry| entry.used > newest_to_drop);
+    }
+}
+
+/// In-process store that forgets what wasn't used for the longest time
+/// (`ActiveSupport::Cache::MemoryStore`).
 pub struct MemoryStore {
-    map: Mutex<HashMap<String, Entry>>,
+    entries: Mutex<Entries>,
     max_entries: usize,
 }
 
 impl MemoryStore {
     pub fn new(max_entries: usize) -> Self {
-        MemoryStore { map: Mutex::new(HashMap::new()), max_entries: max_entries.max(1) }
+        MemoryStore { entries: Mutex::default(), max_entries: max_entries.max(1) }
     }
 
-    fn prune(map: &mut HashMap<String, Entry>, max: usize) {
+    fn lock(&self) -> MutexGuard<'_, Entries> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Like [`CacheStore::increment`], and also how long the entry will stay.
+    fn count(&self, key: &str, by: i64, ttl: Option<Duration>) -> (i64, Option<Duration>) {
+        let mut entries = self.lock();
         let now = Instant::now();
-        map.retain(|_, e| e.expires.map(|t| t > now).unwrap_or(true));
-        if map.len() >= max {
-            // Evict the entries closest to expiry (or arbitrary ones) until we have room.
-            let mut keys: Vec<(String, Option<Instant>)> = map.iter().map(|(k, e)| (k.clone(), e.expires)).collect();
-            keys.sort_by_key(|(_, e)| e.unwrap_or(now + Duration::from_secs(u32::MAX as u64)));
-            for (k, _) in keys.into_iter().take(map.len() + 1 - max) {
-                map.remove(&k);
-            }
+        if let Some(entry) = entries.get(key, now) {
+            let count = entry.value.as_i64().unwrap_or(0).saturating_add(by);
+            entry.value = count.into();
+            return (count, entry.expires.map(|time| time - now));
         }
+        entries.insert(key, by.into(), ttl.map(|ttl| now + ttl), self.max_entries);
+        (by, ttl)
     }
 }
 
 impl CacheStore for MemoryStore {
     fn read(&self, key: &str) -> Option<Value> {
-        let mut map = self.map.lock().unwrap();
-        match map.get(key) {
-            Some(e) if e.expires.map(|t| t <= Instant::now()).unwrap_or(false) => {
-                map.remove(key);
-                None
-            }
-            Some(e) => Some(e.value.clone()),
-            None => None,
-        }
+        self.lock().get(key, Instant::now()).map(|entry| entry.value.clone())
     }
 
     fn write(&self, key: &str, value: Value, ttl: Option<Duration>) {
-        let mut map = self.map.lock().unwrap();
-        if !map.contains_key(key) && map.len() >= self.max_entries {
-            Self::prune(&mut map, self.max_entries);
-        }
-        map.insert(key.to_string(), Entry { value, expires: ttl.map(|d| Instant::now() + d) });
+        self.lock().insert(key, value, ttl.map(|ttl| Instant::now() + ttl), self.max_entries);
     }
 
     fn delete(&self, key: &str) -> bool {
-        self.map.lock().unwrap().remove(key).is_some()
+        self.lock().map.remove(key).is_some()
     }
 
     fn clear(&self) {
-        self.map.lock().unwrap().clear();
+        self.lock().map.clear();
     }
 
     fn increment(&self, key: &str, by: i64, ttl: Option<Duration>) -> i64 {
-        let mut map = self.map.lock().unwrap();
-        let now = Instant::now();
-        let entry = map.entry(key.to_string()).or_insert(Entry { value: Value::from(0), expires: ttl.map(|d| now + d) });
-        if entry.expires.map(|t| t <= now).unwrap_or(false) {
-            *entry = Entry { value: Value::from(0), expires: ttl.map(|d| now + d) };
-        }
-        let n = entry.value.as_i64().unwrap_or(0) + by;
-        entry.value = Value::from(n);
-        n
+        self.count(key, by, ttl).0
     }
 }
 
@@ -200,7 +230,14 @@ impl Default for RateLimiter {
 impl RateLimiter {
     /// Count a hit and return the number of hits in the current window.
     pub fn hit(&self, key: &str, window: chrono::Duration) -> u64 {
-        self.store.increment(key, 1, window.to_std().ok()).max(0) as u64
+        self.hit_with_reset(key, window).0
+    }
+
+    /// The same, together with the time until the window ends.
+    pub fn hit_with_reset(&self, key: &str, window: chrono::Duration) -> (u64, Duration) {
+        let window = window.to_std().unwrap_or_default();
+        let (count, left) = self.store.count(key, 1, Some(window));
+        (count.max(0) as u64, left.unwrap_or(window))
     }
 }
 
@@ -238,5 +275,27 @@ mod tests {
         assert_eq!(r.hit("x", chrono::Duration::seconds(10)), 1);
         assert_eq!(r.hit("x", chrono::Duration::seconds(10)), 2);
         assert!(Cache::null().read::<i32>("a").is_none());
+    }
+
+    #[test]
+    fn what_is_not_used_is_forgotten_first() {
+        let store = MemoryStore::new(16);
+        for i in 0..16 {
+            store.write(&i.to_string(), i.into(), None);
+        }
+        assert!(store.read("0").is_some());
+        store.increment("counter", 1, None);
+        let kept = |key: &str| store.read(key).is_some();
+        assert!(kept("0") && !kept("1") && !kept("2") && kept("3") && kept("counter"));
+
+        // Counters whose window is over must not pile up.
+        let store = MemoryStore::new(100);
+        for i in 0..10_000 {
+            store.increment(&format!("client {i}"), 1, Some(Duration::ZERO));
+        }
+        assert!(store.lock().map.len() <= 100);
+        assert_eq!(store.increment("client 9999", 1, Some(Duration::from_secs(9))), 1, "its window was over");
+        assert_eq!(store.count("client 9999", 1, None).0, 2);
+        assert!(store.count("client 9999", 0, None).1.unwrap() > Duration::from_secs(8));
     }
 }

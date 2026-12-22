@@ -10,12 +10,13 @@ use super::key::{Change, saved_key};
 use super::model::{Model, ModelSchema};
 use super::query::Query;
 use super::validations::UniquenessRule;
-use super::value::{ToValue, Value};
+use super::value::{FromValue, ToValue, Value};
 use crate::error::{Error, Result};
 use crate::http::Params;
 use crate::security::password;
 use crate::support::time::now;
 use crate::support::unblock;
+use chrono::{DateTime, Utc};
 use std::future::Future;
 
 /// The methods of every [`Model`] for working with its table.
@@ -450,12 +451,24 @@ pub trait Record: Model {
 
     /// Changes whenever the record does: `posts/1-20240101120000000000`.
     fn cache_key(&self) -> String {
-        let table = Self::table_name();
-        let Some(id) = self.id() else { return format!("{table}/new") };
-        let version = self.attribute("updated_at").unwrap_or_default().to_string();
-        let version: String = version.chars().filter(char::is_ascii_digit).collect();
-        if version.is_empty() { format!("{table}/{id}") } else { format!("{table}/{id}-{version}") }
+        cache_key(self)
     }
+}
+
+/// [`Record::cache_key`]
+#[doc(hidden)]
+pub fn cache_key<M: ModelSchema>(record: &M) -> String {
+    let table = M::table_name();
+    let Some(id) = record.id() else { return format!("{table}/new") };
+    let version = record.attribute("updated_at").unwrap_or_default().to_string();
+    let version: String = version.chars().filter(char::is_ascii_digit).collect();
+    if version.is_empty() { format!("{table}/{id}") } else { format!("{table}/{id}-{version}") }
+}
+
+/// When the record was saved for the last time, if it keeps that.
+#[doc(hidden)]
+pub fn changed_at<M: ModelSchema>(record: &M) -> Option<DateTime<Utc>> {
+    record.attribute("updated_at").and_then(|time| DateTime::from_value(time).ok())
 }
 
 impl<T: Model> Record for T {}

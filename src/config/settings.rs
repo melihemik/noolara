@@ -1,0 +1,345 @@
+//! The sections of `config/settings.toml`, with their defaults.
+
+use crate::http::SameSite;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| item.to_string()).collect()
+}
+
+/// `[server]`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    /// Threads that accept requests.
+    pub workers: usize,
+    /// Proxies in front of the app, whose `X-Forwarded-*` headers are believed: addresses,
+    /// networks such as `203.0.113.0/24`, or `private` for all private networks (the default).
+    pub trusted_proxies: Vec<String>,
+    /// Serve the files in `public/` (`config.public_file_server.enabled`).
+    pub static_files: bool,
+    /// For how many seconds browsers may keep them without asking for a new version.
+    pub static_max_age: u64,
+    /// Compress responses for the clients that accept it.
+    pub compress: bool,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 3000,
+            workers: std::thread::available_parallelism().map_or(1, |n| n.get()),
+            trusted_proxies: vec!["private".into()],
+            static_files: true,
+            static_max_age: 0,
+            compress: false,
+        }
+    }
+}
+
+/// `[database]`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DatabaseConfig {
+    /// `sqlite://db/development.sqlite3`, `postgres://user:pass@host/db`, `mysql://...`.
+    /// An empty string disables the database.
+    pub url: String,
+    /// Maximum number of connections.
+    pub pool: u32,
+    /// Seconds to wait for a free connection.
+    pub checkout_timeout: u64,
+    /// Seconds after which an idle connection is closed (0 keeps them open).
+    pub idle_timeout: u64,
+    pub log_queries: bool,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        DatabaseConfig { url: String::new(), pool: 5, checkout_timeout: 5, idle_timeout: 300, log_queries: false }
+    }
+}
+
+impl DatabaseConfig {
+    pub fn pool_options(&self) -> crate::record::db::PoolOptions {
+        crate::record::db::PoolOptions {
+            max_connections: self.pool,
+            acquire_timeout: Duration::from_secs(self.checkout_timeout.max(1)),
+            idle_timeout: (self.idle_timeout > 0).then(|| Duration::from_secs(self.idle_timeout)),
+            ..Default::default()
+        }
+    }
+}
+
+/// `[cors]`: which other sites may use the app from the browsers of their visitors.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CorsConfig {
+    /// The origins, separated by commas: `https://app.example.com, https://*.example.org`. None
+    /// when empty, and all for `*`.
+    pub allow_origin: String,
+    pub allowed_methods: Vec<String>,
+    /// Request headers. Whatever is asked for when empty.
+    pub allowed_headers: Vec<String>,
+    /// Response headers that scripts may read, besides the simple ones.
+    pub expose_headers: Vec<String>,
+    /// Whether requests come with cookies. Not possible for `*`.
+    pub allow_credentials: bool,
+    /// Only below these paths: `["/api/"]`. Everywhere when empty.
+    pub paths: Vec<String>,
+    /// For how many seconds browsers remember the permission.
+    pub max_age: usize,
+}
+
+impl Default for CorsConfig {
+    fn default() -> Self {
+        CorsConfig {
+            allow_origin: String::new(),
+            allowed_methods: strings(&["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]),
+            allowed_headers: Vec::new(),
+            expose_headers: Vec::new(),
+            allow_credentials: false,
+            paths: Vec::new(),
+            max_age: 3600,
+        }
+    }
+}
+
+/// `[security]`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecurityConfig {
+    pub max_payload_bytes: usize,
+    /// The hosts that the app answers for (`config.hosts`): `example.com`, `.example.com` with its
+    /// subdomains, or addresses such as `10.0.0.0/8`. Empty = all.
+    pub allowed_hosts: Vec<String>,
+    /// Show detailed error pages (on in development).
+    pub expose_detailed_errors: bool,
+    /// Tell browsers to use only HTTPS from now on.
+    pub enable_hsts: bool,
+    /// Redirect plain HTTP requests to HTTPS (`config.force_ssl`).
+    pub force_ssl: bool,
+    /// Paths for load balancers and monitoring. They answer for any host and without HTTPS, and
+    /// aren't logged.
+    pub probe_paths: Vec<String>,
+    /// `protect_from_forgery` for non-GET requests.
+    pub csrf_protection: bool,
+    /// Other sites whose forms and WebSockets may use this app: `https://www.example.com`.
+    pub trusted_origins: Vec<String>,
+    /// Parameters masked in logs (`config.filter_parameters`).
+    pub filter_parameters: Vec<String>,
+    /// Optional `Content-Security-Policy` header value. `{nonce}` stands for a new value on every
+    /// page, which templates get from `csp_nonce()`: `"script-src 'self' 'nonce-{nonce}'"`.
+    pub content_security_policy: Option<String>,
+    /// Only report what the policy would forbid.
+    pub content_security_policy_report_only: bool,
+    /// Headers for all responses that don't have them (`config.action_dispatch.default_headers`).
+    /// They add to the usual ones; an empty value takes one of those away.
+    pub headers: BTreeMap<String, String>,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        SecurityConfig {
+            max_payload_bytes: 10 * 1024 * 1024,
+            allowed_hosts: Vec::new(),
+            expose_detailed_errors: false,
+            enable_hsts: false,
+            force_ssl: false,
+            probe_paths: strings(&["/up"]),
+            csrf_protection: true,
+            trusted_origins: Vec::new(),
+            filter_parameters: strings(&["passw", "secret", "token", "_key", "crypt", "salt", "certificate", "otp", "ssn", "cvv", "cvc"]),
+            content_security_policy: None,
+            content_security_policy_report_only: false,
+            headers: BTreeMap::new(),
+        }
+    }
+}
+
+/// `[session]`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionConfig {
+    /// Cookie name; defaults to `_<app>_session`.
+    pub key: String,
+    /// For how many seconds a session is kept after it was last used (`None` = until the browser
+    /// is closed).
+    pub max_age: Option<i64>,
+    /// Only over HTTPS.
+    pub secure: bool,
+    /// Share the session with subdomains: `example.com`.
+    pub domain: Option<String>,
+    pub same_site: SameSite,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        SessionConfig { key: String::new(), max_age: None, secure: false, domain: None, same_site: SameSite::Lax }
+    }
+}
+
+/// `[i18n]`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct I18nConfig {
+    pub default_locale: String,
+    pub available_locales: Vec<String>,
+}
+
+impl Default for I18nConfig {
+    fn default() -> Self {
+        I18nConfig { default_locale: "en".into(), available_locales: strings(&["en", "tr"]) }
+    }
+}
+
+/// `[mailer.smtp]`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SmtpConfig {
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    /// `starttls` (default), `tls` or `none`.
+    pub security: String,
+}
+
+impl Default for SmtpConfig {
+    fn default() -> Self {
+        SmtpConfig { host: String::new(), port: 587, username: None, password: None, security: "starttls".into() }
+    }
+}
+
+/// `[mailer]`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MailerConfig {
+    /// `log`, `test`, `file` or `smtp`.
+    pub delivery_method: String,
+    pub default_from: String,
+    /// Directory for the `file` delivery method.
+    pub file_location: String,
+    /// Host used to build absolute URLs in emails.
+    pub default_url_host: String,
+    pub smtp: SmtpConfig,
+}
+
+impl Default for MailerConfig {
+    fn default() -> Self {
+        MailerConfig {
+            delivery_method: "log".into(),
+            default_from: "from@example.com".into(),
+            file_location: "tmp/mails".into(),
+            default_url_host: "http://localhost:3000".into(),
+            smtp: SmtpConfig::default(),
+        }
+    }
+}
+
+/// `[jobs]`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobsConfig {
+    /// `async` (in-process), `inline` (run immediately), `database` (persistent queue) or `test`.
+    pub adapter: String,
+    /// Concurrent workers for the `database` adapter.
+    pub workers: usize,
+    pub poll_interval_ms: u64,
+}
+
+impl Default for JobsConfig {
+    fn default() -> Self {
+        JobsConfig { adapter: "async".into(), workers: 2, poll_interval_ms: 1000 }
+    }
+}
+
+/// `[cache]`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CacheConfig {
+    /// `memory` or `null`.
+    pub store: String,
+    pub max_entries: usize,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        CacheConfig { store: "memory".into(), max_entries: 10_000 }
+    }
+}
+
+/// `[storage]`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageConfig {
+    /// Directory for the disk service.
+    pub root: String,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        StorageConfig { root: "storage".into() }
+    }
+}
+
+/// `[views]`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewsConfig {
+    /// Re-read templates on every render (development).
+    pub reload: bool,
+    pub path: String,
+    /// The layout of controllers that don't choose one. None when empty.
+    pub default_layout: String,
+}
+
+impl Default for ViewsConfig {
+    fn default() -> Self {
+        ViewsConfig { reload: false, path: "app/views".into(), default_layout: "application".into() }
+    }
+}
+
+/// `[assets]`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AssetsConfig {
+    /// Where browsers load assets from, if not from the app: `https://cdn.example.com`.
+    pub host: String,
+    /// The directories that are searched for `/assets/...`.
+    pub paths: Vec<String>,
+}
+
+impl Default for AssetsConfig {
+    fn default() -> Self {
+        let paths = ["builds", "stylesheets", "javascripts", "images", "fonts"].map(|dir| format!("app/assets/{dir}"));
+        AssetsConfig { host: String::new(), paths: paths.into_iter().chain(strings(&["app/assets", "vendor/assets"])).collect() }
+    }
+}
+
+/// `[log]`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LogConfig {
+    /// `error`, `warn`, `info`, `debug` or `trace`, unless `RUST_LOG` is set.
+    pub level: String,
+    /// Put the id of the request in front of each line (`config.log_tags = [:request_id]`).
+    pub request_id: bool,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        LogConfig { level: "info".into(), request_id: false }
+    }
+}
+
+/// `[mongodb]`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MongoConfig {
+    pub uri: String,
+    pub db: String,
+}

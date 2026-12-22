@@ -1,0 +1,232 @@
+//! The application: configuration, services and what happens to a request.
+//!
+//! ```no_run
+//! use noolara::prelude::*;
+//!
+//! #[tokio::main]
+//! async fn main() -> noolara::Result<()> {
+//!     Application::new()?
+//!         .routes(|r| {
+//!             r.root(|_c: Context| async { Ok(Response::text("Hello from noolara")) });
+//!         })
+//!         .run()
+//!         .await
+//! }
+//! ```
+//!
+//! # What happens to a request
+//!
+//! 1. It's refused if it is for an unknown host (`security.allowed_hosts`), and redirected if it
+//!    has to be HTTPS (`security.force_ssl`).
+//! 2. Questions of browsers about other sites are answered (`[cors]`), and so are requests for
+//!    files in `public/` and assets.
+//! 3. The parameters are read, the route is looked up, and the session is unlocked.
+//! 4. [Middleware](Middleware), the check against forged requests, the filters of the
+//!    controllers and the action run.
+//! 5. If something went wrong there is an error page: `app/views/errors/404.html` (in the
+//!    layout), `public/404.html` or a built-in one, and JSON for those who want that.
+//! 6. The session is locked again, and headers are added. If the client has the page already it
+//!    only gets "304 Not Modified".
+
+mod assets;
+mod builder;
+mod cors;
+mod dispatch;
+mod errors;
+mod hosts;
+mod session;
+mod static_files;
+
+pub use assets::Assets;
+pub use builder::Application;
+
+use crate::cache::{Cache, RateLimiter};
+use crate::config::Config;
+use crate::controller::Context;
+use crate::error::{Error, Result};
+use crate::http::Response;
+use crate::http::network::TrustedProxies;
+use crate::i18n::I18n;
+use crate::record::{Db, Migration};
+use crate::routing::{BoxFuture, Handler, RouteTable};
+use crate::security::{KeyGenerator, MessageEncryptor, MessageVerifier};
+use crate::support::current;
+use crate::view::ViewEngine;
+use hosts::AllowedHosts;
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+/// Middleware: receives the context and the rest of the chain.
+///
+/// ```no_run
+/// # use noolara::prelude::*;
+/// # fn f(app: Application) -> Application {
+/// app.middleware(|c: Context, next: Next| async move {
+///     let mut res = next(c).await?;
+///     res.set_header("x-powered-by", "noolara");
+///     Ok(res)
+/// })
+/// # }
+/// ```
+pub type Middleware = Arc<dyn Fn(Context, Next) -> BoxFuture<Result<Response>> + Send + Sync>;
+/// The remainder of the middleware chain.
+pub type Next = Handler;
+
+type SeedFn = Arc<dyn Fn(App) -> BoxFuture<Result<()>> + Send + Sync>;
+
+pub(crate) struct AppInner {
+    config: Config,
+    db: Option<Db>,
+    routes: Arc<RouteTable>,
+    views: ViewEngine,
+    assets: Arc<Assets>,
+    i18n: Arc<I18n>,
+    cache: Cache,
+    rate_limiter: RateLimiter,
+    keys: KeyGenerator,
+    cookie_encryptor: MessageEncryptor,
+    allowed_hosts: AllowedHosts,
+    trusted_proxies: TrustedProxies,
+    migrations: Vec<Box<dyn Migration>>,
+    /// Whether all migrations are known to have run.
+    migrated: AtomicBool,
+    seeds: Option<SeedFn>,
+    middleware: Vec<Middleware>,
+    extensions: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
+    jobs: crate::jobs::JobSystem,
+    mailer: crate::mailer::Mailer,
+    cable: crate::cable::Cable,
+    storage: crate::storage::Storage,
+}
+
+/// A running application. Cheap to clone.
+#[derive(Clone)]
+pub struct App(Arc<AppInner>);
+
+impl App {
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<AppInner> {
+        Arc::downgrade(&self.0)
+    }
+
+    pub(crate) fn upgrade(weak: &std::sync::Weak<AppInner>) -> Option<App> {
+        weak.upgrade().map(App)
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.0.config
+    }
+
+    pub fn db(&self) -> Option<&Db> {
+        self.0.db.as_ref()
+    }
+
+    pub fn routes(&self) -> &RouteTable {
+        &self.0.routes
+    }
+
+    pub fn views(&self) -> &ViewEngine {
+        &self.0.views
+    }
+
+    pub fn assets(&self) -> &Assets {
+        &self.0.assets
+    }
+
+    pub fn i18n(&self) -> &I18n {
+        &self.0.i18n
+    }
+
+    pub fn cache(&self) -> &Cache {
+        &self.0.cache
+    }
+
+    pub fn rate_limiter(&self) -> &RateLimiter {
+        &self.0.rate_limiter
+    }
+
+    pub fn jobs(&self) -> &crate::jobs::JobSystem {
+        &self.0.jobs
+    }
+
+    pub fn mailer(&self) -> &crate::mailer::Mailer {
+        &self.0.mailer
+    }
+
+    pub fn cable(&self) -> &crate::cable::Cable {
+        &self.0.cable
+    }
+
+    pub fn storage(&self) -> &crate::storage::Storage {
+        &self.0.storage
+    }
+
+    pub fn migrations(&self) -> &[Box<dyn Migration>] {
+        &self.0.migrations
+    }
+
+    pub(crate) fn trusted_proxies(&self) -> &TrustedProxies {
+        &self.0.trusted_proxies
+    }
+
+    /// `Rails.application.message_verifier(purpose)`.
+    pub fn message_verifier(&self, purpose: &str) -> MessageVerifier {
+        MessageVerifier::new(self.0.keys.generate_key(purpose))
+    }
+
+    /// The encryptor for the encrypted cookie of this name. What it encrypts is of no use in
+    /// another cookie.
+    pub fn cookie_encryptor(&self, name: &str) -> MessageEncryptor {
+        self.0.cookie_encryptor.for_purpose(&format!("cookie.{name}"))
+    }
+
+    /// Host authorization (`config.hosts`): empty `allowed_hosts` allows every host.
+    pub fn is_host_allowed(&self, host: &str) -> bool {
+        self.0.allowed_hosts.allows(host)
+    }
+
+    /// Whether another site may use this one, see `security.trusted_origins`.
+    pub fn trusts_origin(&self, origin: &str) -> bool {
+        cors::is_listed(origin, self.config().security.trusted_origins.iter().map(String::as_str))
+    }
+
+    /// A value registered with [`Application::manage`].
+    pub fn state<T: Any + Send + Sync>(&self) -> Option<&T> {
+        self.0.extensions.get(&TypeId::of::<T>()).and_then(|b| b.downcast_ref::<T>())
+    }
+
+    /// Run `db/seeds`.
+    pub async fn seed(&self) -> Result<()> {
+        match &self.0.seeds {
+            Some(f) => self.scope(f(self.clone())).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Run something with the application's translations and room for values in
+    /// [`current`], as requests and jobs do.
+    pub async fn scope<F: Future>(&self, future: F) -> F::Output {
+        self.scope_for(current::id(), future).await
+    }
+
+    async fn scope_for<F: Future>(&self, id: Option<Arc<str>>, future: F) -> F::Output {
+        current::scope_with(self.0.i18n.clone(), self.i18n().default_locale().to_string(), id, future).await
+    }
+
+    /// A migrator over the app's migrations plus the framework's own tables
+    /// (jobs, Active Storage).
+    pub fn migrator(&self) -> Result<crate::record::Migrator<'_>> {
+        let db = self.db().ok_or_else(|| Error::Config("no database configured".into()))?;
+        let mut all: Vec<&dyn Migration> = self.0.migrations.iter().map(|m| m.as_ref()).collect();
+        all.extend(crate::storage::migrations().iter().copied());
+        all.extend(crate::jobs::migrations().iter().copied());
+        Ok(crate::record::Migrator::from_refs(db, all))
+    }
+
+    /// Apply pending migrations; returns the applied versions.
+    pub async fn migrate(&self) -> Result<Vec<String>> {
+        self.migrator()?.migrate().await
+    }
+}
