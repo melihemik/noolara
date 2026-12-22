@@ -65,6 +65,7 @@ impl Migration for CreateTables {
             t.timestamps();
         });
         s.create_table("badges", |_| {});
+        s.create_table("albums", |_| {});
     }
 }
 
@@ -82,6 +83,7 @@ fn config(dir: &TempDir) -> Config {
     config.root = dir.path().to_path_buf();
     config.database.url = String::new();
     config.storage.service = "files".into();
+    config.views.reload = true;
     config
 }
 
@@ -435,7 +437,29 @@ fn routes(r: &mut Router) {
         let user = User::query().includes("contract").find(c.db()?, c.id()?).await?;
         c.send_blob(user.contract.required()?).await
     });
+    r.get("/albums/:id", |c: Context| async move {
+        let album = Album::query().includes("cover").includes("photos").find(c.db()?, c.id()?).await?;
+        c.render("album", context! { album })
+    });
+    r.get("/albums/:id/cover", |c: Context| async move {
+        let album = Album::query().includes("cover").find(c.db()?, c.id()?).await?;
+        c.send_variant(&album.cover.required()?.variant("wide")?).await
+    });
 }
+
+/// Has images in several versions.
+#[derive(Model, Debug, Clone, Default, Serialize)]
+struct Album {
+    id: Id,
+    #[has_one_attached(
+        variant(name = "thumb", resize_to_fill = [20, 20], preprocessed),
+        variant(name = "wide", resize_to_limit = [30, _], format = "jpeg", quality = 70)
+    )]
+    cover: HasOneAttached,
+    #[has_many_attached(variant(name = "small", crop = [0, 0, 30, 40], rotate = 90, resize_to_limit = [10, 10], background = "#ff0000", grayscale))]
+    photos: HasManyAttached,
+}
+impl Model for Album {}
 
 impl Site {
     async fn change(&self, user: &User, fields: &[(&str, &str)], files: &[(&str, UploadedFile)]) -> serde_json::Value {
@@ -752,4 +776,230 @@ async fn tables_of_earlier_versions() {
     noolara::record::Migrator::from_refs(&db, all.to_vec()).rollback(1).await.unwrap();
     migrate(all.to_vec()).await;
     assert_eq!(user.avatar(&db).await.unwrap().unwrap().filename, "old.txt");
+}
+
+/// Images in other sizes and formats.
+#[cfg(feature = "images")]
+mod variants {
+    use super::*;
+    use noolara::storage::{ImageFormat, TransformJob, Variation};
+    use std::io::Cursor;
+
+    /// 60 x 40 pixels: the left half is green, the right one white.
+    fn drawing() -> Vec<u8> {
+        let image = image::RgbImage::from_fn(60, 40, |x, _| image::Rgb(if x < 30 { [0, 200, 0] } else { [255; 3] }));
+        let mut content = Cursor::new(Vec::new());
+        image.write_to(&mut content, image::ImageFormat::Png).unwrap();
+        content.into_inner()
+    }
+
+    async fn album(site: &Site, cover: Attachable) -> Album {
+        Album::create(site.db(), Album { cover: cover.into(), ..Default::default() }).await.unwrap()
+    }
+
+    fn size_of(content: &[u8]) -> (u32, u32) {
+        let image = image::load_from_memory(content).unwrap();
+        (image.width(), image.height())
+    }
+
+    impl Site {
+        /// The page of an album, made of this template.
+        async fn page(&self, album: &Album, template: &str) -> noolara::testing::TestResponse {
+            let views = self.dir.path().join("app/views");
+            std::fs::create_dir_all(&views).unwrap();
+            std::fs::write(views.join("album.html"), template).unwrap();
+            self.client.get(&format!("/albums/{}", album.id)).await
+        }
+    }
+
+    #[tokio::test]
+    async fn versions_of_images() {
+        let site = Site::new("variants").await;
+        let (db, client) = (site.db(), &site.client);
+        let album = album(&site, Attachable::new("a b.png", drawing())).await;
+        let cover = album.cover.required().unwrap();
+
+        // The one that a model wants early is there before anybody asks for it.
+        let thumb = cover.variant("thumb").unwrap();
+        let job = TransformJob { blob_id: cover.blob().id.unwrap(), variation: Variation::new().resize_to_fill(20, 20) };
+        assert_eq!(site.app.jobs().enqueued_of::<TransformJob>(), [job]);
+        assert_eq!((site.files.keys().len(), site.count("active_storage_variant_records").await), (1, 0));
+        site.app.jobs().perform_enqueued().await.unwrap();
+        assert_eq!((site.files.keys().len(), site.count("active_storage_variant_records").await), (2, 1));
+        assert_eq!(size_of(&thumb.download(db).await.unwrap()), (20, 20));
+        assert_eq!(site.files.keys().len(), 2);
+
+        // Others are made when a browser asks for them.
+        let page = r#"{{ image_tag(album.cover.variant("thumb"), alt="") }}
+{% set wide = album.cover.variant("wide") %}{{ wide.filename }} {{ wide.content_type }} {{ wide.width }}x{{ wide.height }} {{ wide.url }}
+{{ album.cover.variant("wide", format="webp").url(disposition="attachment") }}
+{{ album.cover.variant(resize_to_limit=[none, 10]) }}
+{{ picture_tag(album.cover.variant("wide"), "a.png") }} {{ album.cover.is_variable }}"#;
+        let html = site.page(&album, page).await.assert_ok().body;
+        let lines: Vec<&str> = html.lines().collect();
+        let url = site.app.storage().variant_url(&thumb).unwrap();
+        assert!(url.starts_with("/storage/representations/") && url.ends_with("/a%20b.png"), "{url}");
+        assert_eq!(lines[0], format!("<img src=\"{url}\" alt=\"\">"));
+        let wide = lines[1].strip_prefix("a b.jpg image/jpeg 30x20 ").unwrap();
+        let sent = client.get(wide).await.assert_ok();
+        assert_eq!(size_of(&sent.response.body.clone().into_bytes().await.unwrap()), (30, 20));
+        for (name, value) in [
+            ("content-type", "image/jpeg"),
+            ("content-disposition", "inline; filename=\"a b.jpg\""),
+            ("cache-control", "private, max-age=31536000, immutable"),
+        ] {
+            assert_eq!(sent.header(name), Some(value), "{name}");
+        }
+        assert_eq!(site.files.keys().len(), 3);
+        let again = Request::new("GET", wide).with_header("if-none-match", sent.header("etag").unwrap());
+        client.request(again).await.assert_status(304);
+        let webp = client.get(lines[2]).await.assert_ok();
+        assert_eq!(
+            (webp.header("content-type"), webp.header("content-disposition")),
+            (Some("image/webp"), Some("attachment; filename=\"a b.webp\""))
+        );
+        let small = client.get(lines[3]).await.assert_ok();
+        assert_eq!(size_of(&small.response.body.clone().into_bytes().await.unwrap()), (15, 10));
+        assert_eq!(lines[4], format!("<picture><source srcset=\"{wide}\" type=\"image/jpeg\"><img src=\"/assets/a.png\"></picture> true"));
+        assert_eq!(site.files.keys().len(), 5);
+
+        // Not everybody may see it here.
+        let own = client.get(&format!("/albums/{}/cover", album.id)).await.assert_ok();
+        assert_eq!(
+            (own.header("content-type"), own.header("cache-control")),
+            (Some("image/jpeg"), Some("max-age=0, private, must-revalidate"))
+        );
+
+        // They go when the image does.
+        let mut album = Album::query().find(db, album.id.unwrap()).await.unwrap();
+        album.cover.remove();
+        album.save(db).await.unwrap();
+        site.app.jobs().perform_enqueued().await.unwrap();
+        assert_eq!((site.files.keys().len(), site.count("active_storage_variant_records").await), (0, 0));
+        client.get(wide).await.assert_status(404);
+    }
+
+    #[tokio::test]
+    async fn addresses_of_variants() {
+        let site = Site::new("variant_urls").await;
+        let (storage, client) = (site.app.storage(), &site.client);
+        let album = album(&site, Attachable::new("a.png", drawing())).await;
+        let blob = album.cover.required().unwrap().blob();
+        let url = storage.variant_url(&blob.variant(Variation::new().format(ImageFormat::Webp)).unwrap()).unwrap();
+        client.get(&url).await.assert_ok();
+        // Nobody can make up other sizes, or use the address for something else.
+        let (_, token) = url.split_once("/representations/").unwrap();
+        let (data, rest) = token.split_once("--").unwrap();
+        client.get(&format!("/storage/representations/{data}x--{rest}")).await.assert_status(404);
+        client.get(&format!("/storage/blobs/{token}")).await.assert_status(404);
+        let id = storage.signed_id(blob).unwrap();
+        client.get(&format!("/storage/representations/{id}/a.png")).await.assert_status(404);
+
+        let page = "{% for seconds in [60, -1] %}{{ album.cover.variant('thumb').url(expires_in=seconds) }}\n{% endfor %}";
+        let html = site.page(&album, page).await.assert_ok().body;
+        let urls: Vec<&str> = html.lines().collect();
+        client.get(urls[0]).await.assert_ok().assert_header("cache-control", "private, max-age=300");
+        client.get(urls[1]).await.assert_status(404);
+
+        for (template, problem) in [
+            ("album.cover.variant('huge')", "there is no variant \"huge\" of this file, the model has thumb, wide"),
+            ("album.cover.variant(resize_to_limit=[10])", "`resize_to_limit` of a variant is [width, height]"),
+            ("album.cover.variant(crop=10)", "`crop` of a variant is [x, y, width, height]"),
+            ("album.cover.variant(rotate=45)", "`rotate` of a variant is 90, 180 or 270"),
+            ("album.cover.variant(background='red')", "`background` of a variant is a colour like \"#ffcc00\""),
+            ("album.cover.variant(format='gif')", "`format` of a variant is \"jpeg\", \"png\" or \"webp\""),
+            ("album.cover.variant(blur=3)", "unknown keyword argument 'blur'"),
+        ] {
+            let shown = site.page(&album, &format!("{{{{ {template} }}}}")).await.assert_status(500).body;
+            assert!(noolara::support::strip_tags(&shown).contains(problem), "{problem}\n{shown}");
+        }
+    }
+
+    /// Visitors choose the files, so pages have to work with all of them.
+    #[tokio::test]
+    async fn files_without_variants() {
+        let site = Site::new("invariable").await;
+        let (storage, client) = (site.app.storage(), &site.client);
+        let page = "{{ image_tag(album.cover.variant('thumb')) }} {{ album.cover.is_variable }}";
+        for (name, content) in [("a.svg", "<svg></svg>"), ("a.pdf", "%PDF-1.4"), ("a.txt", "text")] {
+            let album = album(&site, Attachable::new(name, content)).await;
+            let blob = album.cover.required().unwrap().blob();
+            assert!(site.app.jobs().enqueued_of::<TransformJob>().is_empty());
+            assert!(blob.variant(Variation::new()).unwrap_err().to_string().starts_with("there are no variants of a."), "{name}");
+            let expected = format!("<img src=\"{}\"> false", storage.url(blob).unwrap());
+            assert_eq!(site.page(&album, page).await.assert_ok().body, expected);
+        }
+
+        // It only looks like an image.
+        let broken = album(&site, Attachable::new("a.png", png(20, 10))).await;
+        assert_eq!(site.app.jobs().enqueued_of::<TransformJob>().len(), 1);
+        let variant = broken.cover.required().unwrap().variant("thumb").unwrap();
+        assert!(variant.process(site.db()).await.unwrap_err().to_string().starts_with("the image can't be used: "));
+        client.get(&storage.variant_url(&variant).unwrap()).await.assert_status(422);
+        assert_eq!((site.files.keys().len(), site.count("active_storage_variant_records").await), (4, 0));
+
+        // It would need too much memory.
+        let site = Site::with("megapixels", |app| app.configure(|config| config.storage.max_megapixels = 0)).await;
+        let album = album(&site, Attachable::new("a.png", drawing())).await;
+        let problem = album.cover.required().unwrap().variant("wide").unwrap().process(site.db()).await.unwrap_err();
+        assert_eq!(problem.to_string(), "the image can't be used: 60 x 40 pixels are too many");
+    }
+
+    #[tokio::test]
+    async fn many_visitors_at_once() {
+        let site = Site::new("variants_at_once").await;
+        let mut album = Album::default();
+        album.photos.extend([Attachable::new("a.png", drawing()), Attachable::new("b.png", drawing())]);
+        let album = Album::create(site.db(), album).await.unwrap();
+        let photos = album.photos.get().unwrap();
+        let small: Vec<_> = photos.iter().map(|photo| photo.variant("small").unwrap()).collect();
+        assert_eq!((small[0].width(), small[0].height()), (Some(10), Some(8)));
+        let urls: Vec<String> = small.iter().cycle().take(12).map(|small| site.app.storage().variant_url(small).unwrap()).collect();
+        let sent = futures_util::future::join_all(urls.iter().map(|url| site.client.get(url))).await;
+        for response in sent {
+            assert_eq!(size_of(&response.assert_ok().response.body.clone().into_bytes().await.unwrap()), (10, 8));
+        }
+        assert_eq!((site.files.keys().len(), site.count("active_storage_variant_records").await), (4, 2));
+
+        // Another process has the same idea at the same time.
+        let other = Application::with_config(site.app.config().clone()).database(site.db().clone());
+        let other = other.storage_service("files", site.files.clone()).build().await.unwrap();
+        let wide = photos[0].blob().variant(Variation::new().resize_to_limit(7, 7)).unwrap();
+        let (one, two) =
+            tokio::join!(site.app.storage().download_variant(site.db(), &wide), other.storage().download_variant(site.db(), &wide));
+        assert_eq!(one.unwrap(), two.unwrap());
+        assert_eq!((site.files.keys().len(), site.count("active_storage_variant_records").await), (5, 3));
+
+        // If the transaction fails, there is nothing.
+        let wide = photos[0].blob().variant(Variation::new().resize_to_limit(8, 8)).unwrap();
+        let outcome: noolara::Result<()> = site
+            .db()
+            .transaction(async |tx| {
+                wide.process(&tx).await?;
+                Err(Error::msg("no"))
+            })
+            .await;
+        assert_eq!(outcome.unwrap_err().to_string(), "no");
+        for _ in 0..100 {
+            if site.files.keys().len() == 5 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!((site.files.keys().len(), site.count("active_storage_variant_records").await), (5, 3));
+    }
+}
+
+/// What is missing is said where it's used.
+#[cfg(not(feature = "images"))]
+#[tokio::test]
+async fn variants_need_a_feature() {
+    let site = Site::new("no_variants").await;
+    let album = Album { cover: photo("a.png").into(), ..Default::default() };
+    let album = Album::create(site.db(), album).await.unwrap();
+    assert!(site.app.jobs().enqueued().is_empty());
+    let thumb = album.cover.required().unwrap().variant("thumb").unwrap();
+    for problem in [thumb.process(site.db()).await.unwrap_err(), site.app.storage().variant_url(&thumb).unwrap_err()] {
+        assert!(problem.to_string().contains("the feature `images`"), "{problem}");
+    }
 }

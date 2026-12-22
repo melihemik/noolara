@@ -2,6 +2,8 @@
 
 use super::attached::{Attachment, HasManyAttached, HasOneAttached, Others, State};
 use super::blob::Blob;
+use super::variants::{NamedVariant, Variant, named};
+use super::variation::{ImageFormat, Variation};
 use crate::app::App;
 use crate::http::mime_for_path;
 use crate::view::{Unsaved, offer, report_unloaded, report_unsaved, to_value};
@@ -13,12 +15,16 @@ use serde::{Serialize, Serializer};
 use std::fmt::Formatter;
 use std::sync::Arc;
 
-/// A file in a template: `user.avatar.filename`, `user.avatar.url(disposition="attachment")`.
+/// A file in a template: `user.avatar.filename`, `user.avatar.url(disposition="attachment")`. Or a
+/// variant of one: `user.avatar.variant("thumb")`.
 #[derive(Debug)]
 pub(crate) struct FileValue {
     /// The one of the attachment, or else of the blob.
     id: Option<i64>,
     blob: Blob,
+    /// Those that the model has names for.
+    variants: &'static [NamedVariant],
+    variation: Option<Variation>,
 }
 
 const FIELDS: &[&str] = &[
@@ -35,17 +41,32 @@ const FIELDS: &[&str] = &[
     "is_video",
     "is_audio",
     "is_text",
+    "is_variable",
     "signed_id",
     "url",
 ];
+
+/// What is known about a variant.
+const FIELDS_OF_VARIANTS: &[&str] = &["filename", "content_type", "width", "height", "is_image", "url"];
 
 impl FileValue {
     pub fn of(value: &Value) -> Option<Arc<FileValue>> {
         value.downcast_object::<FileValue>()
     }
 
+    fn of_blob(id: Option<i64>, blob: &Blob, variants: &'static [NamedVariant]) -> Value {
+        Value::from_object(FileValue { id, blob: blob.clone(), variants, variation: None })
+    }
+
+    fn as_variant(&self) -> Option<Variant> {
+        self.variation.map(|variation| Variant { blob: self.blob.clone(), variation })
+    }
+
     pub fn url(&self) -> crate::Result<String> {
-        self.blob.url()
+        match self.as_variant() {
+            Some(variant) => variant.url(),
+            None => self.blob.url(),
+        }
     }
 
     pub fn signed_id(&self) -> crate::Result<String> {
@@ -55,7 +76,7 @@ impl FileValue {
     /// Its content type, or the one of a file with the name that the value is.
     pub fn content_type_of(value: &Value) -> String {
         match FileValue::of(value) {
-            Some(file) => file.blob.content_type.clone(),
+            Some(file) => file.as_variant().map_or(file.blob.content_type.clone(), |variant| variant.content_type().into()),
             None => {
                 let name = value.to_string();
                 mime_for_path(name.split(['?', '#']).next().unwrap_or_default()).to_string()
@@ -68,8 +89,80 @@ fn failed(error: crate::Error) -> Error {
     Error::new(ErrorKind::InvalidOperation, error.to_string())
 }
 
+/// `variant("thumb")`, `variant(resize_to_limit=[300, none], format="webp")`, or both.
+fn read_variation(variants: &'static [NamedVariant], args: &[Value]) -> Result<Variation, Error> {
+    let (name, kwargs): (Option<&str>, Kwargs) = from_args(args)?;
+    let mut variation = match name {
+        Some(name) => named(variants, name).map_err(failed)?.variation,
+        None => Variation::new(),
+    };
+    let wrong = |name: &str, expected: &str| Error::new(ErrorKind::InvalidOperation, format!("`{name}` of a variant is {expected}"));
+    let numbers = |name: &str, count: usize, expected: &str| -> Result<Option<Vec<u32>>, Error> {
+        let Some(list) = kwargs.get::<Option<Vec<Value>>>(name).map_err(|_| wrong(name, expected))? else { return Ok(None) };
+        let number = |value: &Value| if value.is_none() { Some(u32::MAX) } else { u32::try_from(value.clone()).ok() };
+        let numbers: Option<Vec<u32>> = list.iter().map(number).collect();
+        numbers.filter(|numbers| numbers.len() == count).map(Some).ok_or_else(|| wrong(name, expected))
+    };
+    if let Some(part) = numbers("crop", 4, "[x, y, width, height]")? {
+        variation = variation.crop(part[0], part[1], part[2], part[3]);
+    }
+    if let Some(degrees) = kwargs.get::<Option<u32>>("rotate")? {
+        if !degrees.is_multiple_of(90) {
+            return Err(wrong("rotate", "90, 180 or 270"));
+        }
+        variation = variation.rotate(degrees);
+    }
+    let resize: [(&str, fn(Variation, u32, u32) -> Variation); 4] = [
+        ("resize_to_limit", Variation::resize_to_limit),
+        ("resize_to_fit", Variation::resize_to_fit),
+        ("resize_to_fill", Variation::resize_to_fill),
+        ("resize_and_pad", Variation::resize_and_pad),
+    ];
+    for (name, resize) in resize {
+        if let Some(size) = numbers(name, 2, "[width, height]")? {
+            variation = resize(variation, size[0], size[1]);
+        }
+    }
+    if let Some(colour) = kwargs.get::<Option<&str>>("background")? {
+        variation = variation.background(parse_colour(colour).ok_or_else(|| wrong("background", "a colour like \"#ffcc00\""))?);
+    }
+    if kwargs.get::<Option<bool>>("grayscale")? == Some(true) {
+        variation = variation.grayscale();
+    }
+    if let Some(format) = kwargs.get::<Option<&str>>("format")? {
+        variation = variation.format(ImageFormat::parse(format).ok_or_else(|| wrong("format", "\"jpeg\", \"png\" or \"webp\""))?);
+    }
+    if let Some(quality) = kwargs.get::<Option<u8>>("quality")? {
+        variation = variation.quality(quality);
+    }
+    kwargs.assert_all_used()?;
+    Ok(variation)
+}
+
+/// `#ffcc00` or `#fc0`
+fn parse_colour(text: &str) -> Option<[u8; 3]> {
+    let digits: Vec<u8> =
+        text.strip_prefix('#')?.chars().map(|digit| digit.to_digit(16).map(|digit| digit as u8)).collect::<Option<_>>()?;
+    match digits[..] {
+        [red, green, blue] => Some([red * 17, green * 17, blue * 17]),
+        [a, b, c, d, e, f] => Some([a * 16 + b, c * 16 + d, e * 16 + f]),
+        _ => None,
+    }
+}
+
 impl Object for FileValue {
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        if let Some(variant) = self.as_variant() {
+            return Some(match key.as_str()? {
+                "filename" => variant.filename().into(),
+                "content_type" => variant.content_type().into(),
+                "width" => variant.width().into(),
+                "height" => variant.height().into(),
+                "is_image" => true.into(),
+                "url" => variant.url().map_or_else(|e| failed(e).into(), Value::from),
+                _ => return None,
+            });
+        }
         let blob = &self.blob;
         Some(match key.as_str()? {
             "id" => self.id.into(),
@@ -85,6 +178,7 @@ impl Object for FileValue {
             "is_video" => blob.is_video().into(),
             "is_audio" => blob.is_audio().into(),
             "is_text" => blob.is_text().into(),
+            "is_variable" => blob.is_variable().into(),
             "signed_id" => blob.signed_id().map_or_else(|e| failed(e).into(), Value::from),
             "url" => blob.url().map_or_else(|e| failed(e).into(), Value::from),
             _ => return None,
@@ -92,7 +186,7 @@ impl Object for FileValue {
     }
 
     fn enumerate(self: &Arc<Self>) -> Enumerator {
-        Enumerator::Str(FIELDS)
+        Enumerator::Str(if self.variation.is_some() { FIELDS_OF_VARIANTS } else { FIELDS })
     }
 
     /// The URL, so that `<img src="{{ user.avatar }}">` works as well.
@@ -101,6 +195,12 @@ impl Object for FileValue {
     }
 
     fn call_method(self: &Arc<Self>, _: &minijinja::State<'_, '_>, method: &str, args: &[Value]) -> Result<Value, Error> {
+        if method == "variant" && self.variation.is_none() {
+            // Visitors choose the files, so a page has to work with those that have no variants.
+            let variation = read_variation(self.variants, args)?;
+            let variation = self.blob.is_variable().then_some(variation);
+            return Ok(Value::from_object(FileValue { id: self.id, blob: self.blob.clone(), variants: self.variants, variation }));
+        }
         if method != "url" {
             return Err(ErrorKind::UnknownMethod.into());
         }
@@ -109,17 +209,24 @@ impl Object for FileValue {
         let expires_in: Option<i64> = kwargs.get("expires_in")?;
         kwargs.assert_all_used()?;
         let app = App::current().map_err(failed)?;
-        let url = match expires_in {
-            Some(seconds) => app.storage().temporary_url_with(&self.blob, Duration::seconds(seconds), is_download),
-            None => app.storage().url_with(&self.blob, is_download),
+        let expires_in = expires_in.map(Duration::seconds);
+        let url = match (self.as_variant(), expires_in) {
+            (Some(variant), _) => app.storage().variant_url_with(&variant, expires_in, is_download),
+            (None, Some(expires_in)) => app.storage().temporary_url_with(&self.blob, expires_in, is_download),
+            (None, None) => app.storage().url_with(&self.blob, is_download),
         };
         url.map(Value::from).map_err(failed)
     }
 }
 
 /// `signed_id` and `url` need the app, so they are null where there is none.
-fn serialize_file<S: Serializer>(id: Option<i64>, blob: &Blob, serializer: S) -> Result<S::Ok, S::Error> {
-    if offer::<S>(|| Value::from_object(FileValue { id, blob: blob.clone() })) {
+fn serialize_file<S: Serializer>(
+    id: Option<i64>,
+    blob: &Blob,
+    variants: &'static [NamedVariant],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if offer::<S>(|| FileValue::of_blob(id, blob, variants)) {
         return serializer.serialize_unit();
     }
     let mut fields = serializer.serialize_struct("Blob", 7)?;
@@ -135,13 +242,13 @@ fn serialize_file<S: Serializer>(id: Option<i64>, blob: &Blob, serializer: S) ->
 
 impl Serialize for Blob {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serialize_file(*self.id, self, serializer)
+        serialize_file(*self.id, self, &[], serializer)
     }
 }
 
 impl Serialize for Attachment {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serialize_file(self.id, self.blob(), serializer)
+        serialize_file(self.id, self.blob(), self.variants(), serializer)
     }
 }
 
@@ -150,7 +257,7 @@ impl Serialize for Attachment {
 fn report_uploads<S: Serializer>(state: &State) {
     let waiting = |item: &&Attachment| item.id.is_none() && item.blob().id.is_some();
     if state.has_changes() {
-        let shown = |item: &Attachment| Value::from_object(FileValue { id: None, blob: item.blob().clone() });
+        let shown = |item: &Attachment| FileValue::of_blob(None, item.blob(), &[]);
         report_unsaved::<S>(|| Unsaved { uploads: state.items.iter().filter(waiting).map(shown).collect(), ..Default::default() });
     }
 }

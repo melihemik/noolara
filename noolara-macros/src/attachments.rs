@@ -3,14 +3,123 @@
 use crate::attributes as attr;
 use crate::model::{Field, Kind, Model};
 use proc_macro2::TokenStream;
-use quote::quote;
+use quote::{format_ident, quote};
+use syn::meta::ParseNestedMeta;
 use syn::spanned::Spanned;
-use syn::{Result, Type};
+use syn::{Expr, ExprArray, ExprLit, Lit, Result, Type};
 
 pub struct Attachment {
     is_many: bool,
     service: Option<String>,
     dependent: Dependent,
+    variants: Vec<Variant>,
+}
+
+/// `variant(name = "thumb", resize_to_fill = [100, 100], preprocessed)`
+struct Variant {
+    name: String,
+    /// Calls that describe it.
+    steps: TokenStream,
+    is_preprocessed: bool,
+}
+
+impl Variant {
+    fn parse(meta: &ParseNestedMeta) -> Result<Variant> {
+        let mut variant = Variant { name: String::new(), steps: TokenStream::new(), is_preprocessed: false };
+        let mut is_resized = false;
+        meta.parse_nested_meta(|meta| {
+            let name = attr::name(&meta);
+            let step = match name.as_str() {
+                "name" => {
+                    variant.name = attr::string(&meta)?;
+                    return Ok(());
+                }
+                "preprocessed" => {
+                    variant.is_preprocessed = true;
+                    return Ok(());
+                }
+                "crop" => {
+                    let [x, y, width, height] = numbers(&meta, "[x, y, width, height]")?;
+                    quote!(.crop(#x, #y, #width, #height))
+                }
+                "rotate" => {
+                    let degrees = attr::integer(&meta)? as u32;
+                    if !degrees.is_multiple_of(90) {
+                        return Err(meta.error("images can only be turned by 90, 180 or 270 degrees"));
+                    }
+                    quote!(.rotate(#degrees))
+                }
+                "resize_to_limit" | "resize_to_fit" | "resize_to_fill" | "resize_and_pad" => {
+                    if std::mem::replace(&mut is_resized, true) {
+                        return Err(meta.error("a variant can only be resized once"));
+                    }
+                    let (method, [width, height]) = (format_ident!("{name}"), numbers(&meta, "[width, height]")?);
+                    quote!(.#method(#width, #height))
+                }
+                "background" => {
+                    let colour = attr::string(&meta)?;
+                    let [red, green, blue] = parse_colour(&colour).ok_or_else(|| meta.error("expected a colour like \"#ffcc00\""))?;
+                    quote!(.background([#red, #green, #blue]))
+                }
+                "grayscale" => quote!(.grayscale()),
+                "format" => {
+                    let format = match attr::string(&meta)?.as_str() {
+                        "jpeg" | "jpg" => quote!(Jpeg),
+                        "png" => quote!(Png),
+                        "webp" => quote!(Webp),
+                        _ => return Err(meta.error("expected \"jpeg\", \"png\" or \"webp\"")),
+                    };
+                    quote!(.format(::noolara::storage::ImageFormat::#format))
+                }
+                "quality" => match attr::integer(&meta)? {
+                    quality @ 1..=100 => {
+                        let quality = quality as u8;
+                        quote!(.quality(#quality))
+                    }
+                    _ => return Err(meta.error("the quality is a number from 1 to 100")),
+                },
+                _ => {
+                    let sizes = "resize_to_limit, resize_to_fit, resize_to_fill, resize_and_pad";
+                    let expected = format!("name, crop, rotate, {sizes}, background, grayscale, format, quality or preprocessed");
+                    return Err(attr::unknown(&meta, &expected));
+                }
+            };
+            variant.steps.extend(step);
+            Ok(())
+        })?;
+        if variant.name.is_empty() {
+            return Err(meta.error("the variant needs a name: variant(name = \"thumb\", ...)"));
+        }
+        Ok(variant)
+    }
+
+    fn definition(&self) -> TokenStream {
+        let Variant { name, steps, is_preprocessed } = self;
+        quote! {
+            ::noolara::storage::NamedVariant {
+                name: #name, variation: ::noolara::storage::Variation::new() #steps, is_preprocessed: #is_preprocessed,
+            }
+        }
+    }
+}
+
+/// `name = [100, 200]`. `_` is for a side that doesn't matter.
+fn numbers<const N: usize>(meta: &ParseNestedMeta, expected: &str) -> Result<[u32; N]> {
+    let list: ExprArray = meta.value()?.parse()?;
+    let numbers = list.elems.iter().map(|item| match item {
+        Expr::Lit(ExprLit { lit: Lit::Int(number), .. }) => number.base10_parse(),
+        Expr::Infer(_) => Ok(u32::MAX),
+        other => attr::error(other.span(), "expected a number, or `_` for a side that doesn't matter"),
+    });
+    let numbers = numbers.collect::<Result<Vec<u32>>>()?;
+    numbers.try_into().or_else(|_| attr::error(list.span(), format!("expected {expected}")))
+}
+
+/// `#ffcc00`
+fn parse_colour(text: &str) -> Option<[u8; 3]> {
+    let digits = text.strip_prefix('#').filter(|digits| digits.len() == 6)?;
+    let [_, red, green, blue] = u32::from_str_radix(digits, 16).ok()?.to_be_bytes();
+    Some([red, green, blue])
 }
 
 enum Dependent {
@@ -38,7 +147,7 @@ impl Attachment {
                 None => Ok(None),
             };
         };
-        let mut attachment = Attachment { is_many, service: None, dependent: Dependent::PurgeLater };
+        let mut attachment = Attachment { is_many, service: None, dependent: Dependent::PurgeLater, variants: Vec::new() };
         let Some(options) = options else { return Ok(Some(attachment)) };
         if options.path().is_ident("has_many_attached") != is_many {
             let name = if is_many { "has_many_attached" } else { "has_one_attached" };
@@ -55,7 +164,14 @@ impl Attachment {
                         _ => return Err(meta.error("expected \"purge_later\", \"purge\" or \"none\"")),
                     }
                 }
-                _ => return Err(attr::unknown(&meta, "service or dependent")),
+                "variant" => {
+                    let variant = Variant::parse(&meta)?;
+                    if attachment.variants.iter().any(|other| other.name == variant.name) {
+                        return Err(meta.error(format!("there are two variants called {:?}", variant.name)));
+                    }
+                    attachment.variants.push(variant);
+                }
+                _ => return Err(attr::unknown(&meta, "service, dependent or variant")),
             }
             Ok(())
         })?;
@@ -70,9 +186,11 @@ impl Attachment {
             Dependent::Purge => quote!(Purge),
             Dependent::Nothing => quote!(Nothing),
         };
+        let variants = self.variants.iter().map(Variant::definition);
         quote! {
             ::noolara::storage::AttachmentOptions {
                 name: #name, is_many: #is_many, service: #service, dependent: ::noolara::storage::Dependent::#dependent, is_counted: #is_counted,
+                variants: &[#(#variants),*],
             }
         }
     }

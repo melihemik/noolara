@@ -64,7 +64,7 @@ cargo run --example ping_api --features mongodb  # real MongoDB ping
 | ActiveJob | `Job` trait; `async`, `inline`, `database` (persistent queue, `jobs:work`) and `test` adapters with retries |
 | ActionMailer | `Mail`, templates in `app/views/<mailer>/`, `deliver_now`/`deliver_later`, attachments, previews at `/noolara/mailers`, interceptors; `log`, `test`, `file`, `smtp` or your own delivery |
 | ActionCable / Turbo | `Channel`s and `Connection`s speaking the protocol of `@rails/actioncable`, streams, remote disconnects, broadcasts across processes through the database; `turbo_stream_from`, `TurboStream` responses, broadcasts of records and page refreshes |
-| ActiveStorage | `HasOneAttached` and `HasManyAttached` fields, validations of files, direct uploads, mirrors, services of your own |
+| ActiveStorage | `HasOneAttached` and `HasManyAttached` fields, validations of files, variants of images, direct uploads, mirrors, services of your own |
 | Credentials | `config/credentials.toml.enc` + `config/master.key`, `credentials:edit` |
 | Integration tests | `noolara::testing::TestClient` with a cookie jar and assertions |
 
@@ -321,7 +321,7 @@ adapter = "database"                      # reach the pages of all processes
 ```
 
 Cargo features: `sqlite` (default), `postgres`, `mysql`, `smtp` (SMTP delivery via
-lettre) and `mongodb` (`noolara::mongo`).
+lettre), `images` (variants of attached images) and `mongodb` (`noolara::mongo`).
 
 ## Application commands
 

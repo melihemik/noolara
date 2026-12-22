@@ -47,6 +47,59 @@
 //! only some may see a file, use an action of your own with
 //! [`c.send_blob(&file)`](crate::controller::Context::send_blob).
 //!
+//! # Smaller images
+//!
+//! There can be other versions of an image: with another size, only a part of it, or in another
+//! format. A model has names for those that it needs:
+//!
+//! ```
+//! # use noolara::prelude::*;
+//! #[derive(Model, Debug, Clone, Default, Serialize)]
+//! struct User {
+//!     id: Id,
+//!     #[has_one_attached(
+//!         variant(name = "thumb", resize_to_fill = [100, 100], preprocessed),
+//!         variant(name = "wide", resize_to_limit = [800, _], format = "webp", quality = 70)
+//!     )]
+//!     avatar: HasOneAttached,
+//! }
+//! # impl Model for User {}
+//! ```
+//!
+//! ```text
+//! {{ image_tag(user.avatar.variant("thumb"), width=100, height=100) }}
+//! {{ image_tag(user.avatar.variant(resize_to_fit=[300, none], grayscale=true)) }}
+//! ```
+//!
+//! [`Variation`] has everything that can be done. A variant is made when a browser asks for it for
+//! the first time, or by a job right after the image was attached if it's `preprocessed`, and it's
+//! kept as long as the image. Drawings (SVG) and files that aren't images have no variants. There
+//! templates show the file itself, and `user.avatar.is_variable` tells which case it is.
+//!
+//! This needs the feature `images` of noolara. Code for images is slow unless it's optimized, so
+//! this belongs in `Cargo.toml` as well:
+//!
+//! ```toml
+//! [profile.dev.package."*"]
+//! opt-level = 2
+//! ```
+//!
+//! # Files before the form
+//!
+//! The larger the files are, the longer people wait after they have pressed the button, and when
+//! something else in the form is wrong, they have to choose all files again. With
+//! `f.file_field("documents", multiple=true, direct_upload=true)` the browser sends the files
+//! first, without going through the app if the service is S3, and the form only contains their
+//! [`signed_id`](Blob::signed_id). The page needs a script for that:
+//!
+//! ```js
+//! import * as ActiveStorage from "@rails/activestorage"
+//! ActiveStorage.start()
+//! ```
+//!
+//! If the form comes back with errors, `file_field` still has the files that
+//! were sent this way. Those whose form never comes are deleted by [`PurgeUnattachedJob`].
+//!
 //! # Services
 //!
 //! Files are in the directory `storage` of the app, unless there is another service for them:
@@ -90,20 +143,28 @@ mod migrations;
 mod records;
 mod service;
 mod serving;
+#[cfg(feature = "images")]
+mod transform;
+mod variants;
+mod variation;
 mod view;
 
 pub use attachable::Attachable;
 pub use attached::{Attachment, HasManyAttached, HasOneAttached};
 pub use blob::{Blob, Metadata};
-pub use jobs::{MirrorJob, PurgeJob, PurgeUnattachedJob};
+pub use jobs::{MirrorJob, PurgeJob, PurgeUnattachedJob, TransformJob};
 pub use migrations::migrations;
 pub use service::{Access, Destination, Disk, FileInfo, Memory, Service};
 pub use serving::DirectUpload;
+pub use variants::Variant;
+pub use variation::{ImageFormat, Variation};
 
 #[doc(hidden)]
 pub use attached::AttachedField;
 #[doc(hidden)]
 pub use records::{AttachmentOptions, Dependent, attached};
+#[doc(hidden)]
+pub use variants::NamedVariant;
 
 pub(crate) use jobs::register as register_jobs;
 pub(crate) use records::{Uploads, destroy, has_changes, preload, prepare, reset, save, upload};
@@ -124,6 +185,7 @@ use service::{Mirror, SharedService};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Weak};
+use variants::Workshop;
 
 /// The app that has the services for the files of a database.
 fn app_of(db: &Db) -> Result<App> {
@@ -136,6 +198,7 @@ pub struct Storage {
     config: StorageConfig,
     /// Those that can't work say why, once they are used.
     services: BTreeMap<String, Result<SharedService, String>>,
+    workshop: Workshop,
     app: Weak<AppInner>,
 }
 
@@ -195,7 +258,8 @@ impl Storage {
             let _ = setup.service(name);
         }
         setup.service(&config.storage.service).map_err(Error::Config)?;
-        Ok(Storage { config: config.storage.clone(), services: setup.done, app: Weak::new() })
+        let workshop = Workshop::new(&config.storage);
+        Ok(Storage { config: config.storage.clone(), services: setup.done, workshop, app: Weak::new() })
     }
 
     pub(crate) fn of_app(self, app: Weak<AppInner>) -> Self {

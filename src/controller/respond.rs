@@ -3,7 +3,7 @@
 use super::Context;
 use crate::error::{Error, Result};
 use crate::http::{Format, Response, file, url};
-use crate::storage::Blob;
+use crate::storage::{Blob, Variant};
 use serde::Serialize;
 use std::path::Path;
 
@@ -108,6 +108,12 @@ impl Context {
     /// ```
     pub async fn send_blob(&self, blob: &Blob) -> Result<Response> {
         self.app().storage().send(self.request(), blob).await
+    }
+
+    /// Answer with a [`Variant`] of an image that not everyone may see:
+    /// `c.send_variant(&photo.variant("thumb")?)`.
+    pub async fn send_variant(&self, variant: &Variant) -> Result<Response> {
+        self.app().storage().send_variant(self.db()?, self.request(), variant, false).await
     }
 
     /// Respond depending on the requested format (`respond_to`). Of the formats that the client

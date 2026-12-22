@@ -110,6 +110,12 @@ use syn::{DeriveInput, parse_macro_input};
 /// * `service = "amazon"`: where they are kept, if not in the service for all files.
 /// * `dependent = "purge_later"`, `"purge"` or `"none"`: what becomes of files that no longer
 ///   belong to the record. They are deleted by a job, at once, or not at all.
+/// * `variant(name = "thumb", resize_to_fill = [100, 100])`: another version of an image, any
+///   number of times. These say what is done to it: `crop = [x, y, width, height]`, `rotate = 90`,
+///   one of `resize_to_limit`, `resize_to_fit`, `resize_to_fill` and `resize_and_pad` with a
+///   `[width, height]`, either of which can be `_`, then `background = "#ffffff"`, `grayscale`,
+///   `format = "webp"`, `"jpeg"` or `"png"`, and `quality = 80`. If it's `preprocessed`, it isn't
+///   made when it's needed, but as soon as there is an image.
 #[proc_macro_derive(
     Model,
     attributes(

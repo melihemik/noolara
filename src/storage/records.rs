@@ -4,8 +4,9 @@ use super::app_of;
 use super::attachable::{Source, Uploaded};
 use super::attached::{Attachment, Others, State};
 use super::blob::Blob;
-use super::jobs::PurgeJob;
+use super::jobs::{PurgeJob, TransformJob};
 use super::migrations::{ATTACHMENTS, BLOBS};
+use super::variants::NamedVariant;
 use crate::error::{Error, Result};
 use crate::record::{BoxFuture, Db, Errors, Id, Model, ModelSchema, Query, Record};
 use chrono::{DateTime, Utc};
@@ -25,6 +26,7 @@ pub struct AttachmentOptions {
     pub dependent: Dependent,
     /// Whether there are validations that have to know the stored files.
     pub is_counted: bool,
+    pub variants: &'static [NamedVariant],
 }
 
 /// What becomes of files that no longer belong to the record.
@@ -235,8 +237,13 @@ async fn write(db: &Db, state: &mut State, options: &'static AttachmentOptions, 
         item.id = match link_to(item.blob()).filter(|link| stays_linked(&gone, link)) {
             Some(link) => *link.id,
             None => {
-                app_of(db)?.storage().keep(db, &mut item.file).await?;
+                let app = app_of(db)?;
+                app.storage().keep(db, &mut item.file).await?;
                 let blob_id = item.blob().id.unwrap_or_default();
+                if cfg!(feature = "images") && item.blob().is_variable() {
+                    let early = options.variants.iter().filter(|variant| variant.is_preprocessed);
+                    app.jobs().perform_all_later(early.map(|variant| TransformJob { blob_id, variation: variant.variation })).await?;
+                }
                 *Link::create(db, Link { blob_id, ..new.clone() }).await?.id
             }
         };

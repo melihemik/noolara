@@ -4,6 +4,8 @@ use super::Storage;
 use super::attachable::new_key;
 use super::blob::{Blob, tidy_filename};
 use super::service::{Access, Destination, FileInfo};
+use super::variants::{Variant, supported};
+use super::variation::Variation;
 use crate::config::Serve;
 use crate::controller::{Context, Target, settle};
 use crate::error::{Error, Result};
@@ -21,6 +23,8 @@ use std::collections::BTreeMap;
 
 /// Where [`Storage::url`] leads: `/storage/blobs/<signed id>/<filename>`.
 const BLOBS: &str = "/storage/blobs/";
+/// Where [`Storage::variant_url`] leads: `/storage/representations/<token>/<filename>`.
+const VARIANTS: &str = "/storage/representations/";
 /// Where browsers ask how to send a file.
 const DIRECT_UPLOADS: &str = "/storage/direct_uploads";
 /// Where they send it, if the service can't receive it: `/storage/uploads/<token>`.
@@ -48,6 +52,7 @@ impl Storage {
     pub(crate) fn find(&self, request: &Request) -> Option<(Target, Handler)> {
         let (action, handler) = match request.method.as_str() {
             "GET" | "HEAD" if request.path.starts_with(BLOBS) => ("show", handler(show)),
+            "GET" | "HEAD" if request.path.starts_with(VARIANTS) => ("show_variant", handler(show_variant)),
             "POST" if request.path == DIRECT_UPLOADS => ("announce", settle(handler(announce))),
             _ if self.receives(request) => ("receive", handler(receive)),
             _ => return None,
@@ -72,12 +77,41 @@ impl Storage {
     }
 
     pub(super) fn url_with(&self, blob: &Blob, is_download: bool) -> Result<String> {
-        Ok(self.address(&self.signed_id(blob)?, blob, is_download))
+        Ok(self.address(BLOBS, &self.signed_id(blob)?, &blob.filename, is_download))
     }
 
-    fn address(&self, signed_id: &str, blob: &Blob, is_download: bool) -> String {
+    fn address(&self, start: &str, token: &str, filename: &str, is_download: bool) -> String {
         let query = if is_download { "?disposition=attachment" } else { "" };
-        format!("{}{BLOBS}{signed_id}/{}{query}", self.config.host.trim_end_matches('/'), encode_segment(&blob.filename))
+        format!("{}{start}{token}/{}{query}", self.config.host.trim_end_matches('/'), encode_segment(filename))
+    }
+
+    /// The URL of a variant of an image, which is made when a browser asks for it. Nobody can make
+    /// up others.
+    pub fn variant_url(&self, variant: &Variant) -> Result<String> {
+        self.variant_url_with(variant, None, false)
+    }
+
+    pub(super) fn variant_url_with(&self, variant: &Variant, expires_in: Option<Duration>, is_download: bool) -> Result<String> {
+        supported()?;
+        self.signed_id(&variant.blob)?;
+        let content = (&variant.blob.id, &variant.variation);
+        let token = match expires_in {
+            Some(duration) => self.verifier()?.for_purpose("expiring variant").generate_expiring(&content, now() + duration)?,
+            None => self.verifier()?.for_purpose("variant").generate(&content)?,
+        };
+        Ok(self.address(VARIANTS, &token, &variant.filename(), is_download))
+    }
+
+    /// The variant that a URL is about, and whether the URL will always work.
+    async fn find_variant(&self, db: &Db, token: &str) -> Result<Option<(Variant, bool)>> {
+        let permanent = self.verifier()?.for_purpose("variant").verify::<(i64, Variation)>(token);
+        let is_permanent = permanent.is_some();
+        let found = match permanent {
+            Some(found) => Some(found),
+            None => self.verifier()?.for_purpose("expiring variant").verify_expiring(token),
+        };
+        let Some((id, variation)) = found else { return Ok(None) };
+        Ok(Blob::find_by(db, "id", id).await?.map(|blob| (Variant { blob, variation }, is_permanent)))
     }
 
     /// A URL that only works for a while. If the service has some of its own, as S3 does, it's one
@@ -94,7 +128,7 @@ impl Storage {
         }
         self.signed_id(blob)?;
         let signed_id = self.verifier()?.for_purpose("expiring").generate_expiring(&blob.id, now() + expires_in)?;
-        Ok(self.address(&signed_id, blob, is_download))
+        Ok(self.address(BLOBS, &signed_id, &blob.filename, is_download))
     }
 
     /// The file that a URL is about, and whether the URL will always work.
@@ -111,6 +145,13 @@ impl Storage {
     /// Answer a request with a file.
     pub(crate) async fn send(&self, request: &Request, blob: &Blob) -> Result<Response> {
         self.serve(request, &Served::of(blob, false)).await
+    }
+
+    /// Answer a request with a variant of an image.
+    pub(crate) async fn send_variant(&self, db: &Db, request: &Request, variant: &Variant, is_download: bool) -> Result<Response> {
+        let made = self.made(db, variant).await?;
+        let (info, service_name) = (made.info(variant.filename()), variant.blob.service_name.as_str());
+        self.serve(request, &Served { info, service_name, created_at: made.created_at, is_download }).await
     }
 
     async fn serve(&self, request: &Request, file: &Served<'_>) -> Result<Response> {
@@ -223,23 +264,37 @@ fn missing() -> Error {
     Error::RecordNotFound("a file with this address".into())
 }
 
-async fn show(c: Context) -> Result<Response> {
-    let signed_id = c.path().strip_prefix(BLOBS).and_then(|rest| rest.split('/').next()).unwrap_or_default();
-    let (app, is_download) = (c.app(), c.param("disposition").as_deref() == Some("attachment"));
-    let (blob, is_permanent) = app.storage().find_served(c.db()?, signed_id).await?.ok_or_else(missing)?;
-    let mut response = app.storage().serve(c.request(), &Served::of(&blob, is_download)).await?;
+/// What the address says about the file, and whether browsers are to save it.
+fn asked_for<'c>(c: &'c Context, start: &str) -> (&'c str, bool) {
+    let token = c.path().strip_prefix(start).and_then(|rest| rest.split('/').next()).unwrap_or_default();
+    (token, c.param("disposition").as_deref() == Some("attachment"))
+}
+
+/// What is behind an address never changes.
+fn keep(c: &Context, mut response: Response, is_permanent: bool) -> Response {
     if response.header("cache-control").is_none() {
-        // What is behind an address never changes.
-        response.set_header(
-            "cache-control",
-            match (is_permanent, app.config().storage.serve) {
-                (false, _) => "private, max-age=300",
-                (true, Serve::Redirect) => "private, max-age=31536000, immutable",
-                (true, Serve::Proxy) => "public, max-age=31536000, immutable",
-            },
-        );
+        let duration = match (is_permanent, c.app().config().storage.serve) {
+            (false, _) => "private, max-age=300",
+            (true, Serve::Redirect) => "private, max-age=31536000, immutable",
+            (true, Serve::Proxy) => "public, max-age=31536000, immutable",
+        };
+        response.set_header("cache-control", duration);
     }
-    Ok(response)
+    response
+}
+
+async fn show(c: Context) -> Result<Response> {
+    let (app, (signed_id, is_download)) = (c.app(), asked_for(&c, BLOBS));
+    let (blob, is_permanent) = app.storage().find_served(c.db()?, signed_id).await?.ok_or_else(missing)?;
+    let response = app.storage().serve(c.request(), &Served::of(&blob, is_download)).await?;
+    Ok(keep(&c, response, is_permanent))
+}
+
+async fn show_variant(c: Context) -> Result<Response> {
+    let (app, (token, is_download)) = (c.app(), asked_for(&c, VARIANTS));
+    let (variant, is_permanent) = app.storage().find_variant(c.db()?, token).await?.ok_or_else(missing)?;
+    let response = app.storage().send_variant(c.db()?, c.request(), &variant, is_download).await?;
+    Ok(keep(&c, response, is_permanent))
 }
 
 /// A page is about to send a file.

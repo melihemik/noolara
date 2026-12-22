@@ -2,9 +2,10 @@
 
 use super::blob::Blob;
 use super::service::FileInfo;
+use super::variation::Variation;
 use crate::app::App;
 use crate::error::{Error, Result};
-use crate::jobs::{Job, JobRegistry};
+use crate::jobs::{Job, JobRegistry, Retry};
 use crate::record::Record;
 use chrono::Duration;
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) fn register(registry: &mut JobRegistry) -> Result<()> {
     registry.register::<PurgeJob>()?;
     registry.register::<MirrorJob>()?;
+    registry.register::<TransformJob>()?;
     registry.register::<PurgeUnattachedJob>()
 }
 
@@ -54,6 +56,33 @@ impl Job for MirrorJob {
             Err(Error::RecordNotFound(_)) => Ok(()),
             outcome => outcome,
         }
+    }
+}
+
+/// Makes a variant of an image before anybody asks for it, if a model says `preprocessed`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransformJob {
+    pub blob_id: i64,
+    pub variation: Variation,
+}
+
+impl Job for TransformJob {
+    fn job_name() -> String {
+        "ActiveStorage::TransformJob".into()
+    }
+
+    fn after_failure(error: &Error, attempt: u32) -> Retry {
+        match error {
+            // The image is broken, or gone. Another attempt can't change that.
+            Error::Status(422, _) | Error::RecordNotFound(_) | Error::InvalidForeignKey(_) => Retry::Discard,
+            _ if attempt < Self::max_attempts() => Retry::later(attempt),
+            _ => Retry::Never,
+        }
+    }
+
+    async fn perform(self, app: App) -> Result<()> {
+        let db = database(&app)?;
+        Blob::find(db, self.blob_id).await?.variant(self.variation)?.process(db).await
     }
 }
 

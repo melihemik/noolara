@@ -366,6 +366,11 @@ pub struct StorageConfig {
     pub max_direct_upload_bytes: u64,
     /// What the URLs of files begin with if there is a CDN: `https://cdn.example.com`.
     pub host: String,
+    /// Of images with more pixels than this, in millions, no variants are made: each one takes 3
+    /// or 4 bytes of memory.
+    pub max_megapixels: u32,
+    /// How many variants are made at the same time, 0: half as many as there are CPUs.
+    pub image_threads: usize,
     /// `[storage.services.<name>]`
     pub services: BTreeMap<String, ServiceConfig>,
 }
@@ -379,6 +384,8 @@ impl Default for StorageConfig {
             urls_expire_in: 300,
             max_direct_upload_bytes: 1 << 30,
             host: String::new(),
+            max_megapixels: 64,
+            image_threads: 0,
             services: BTreeMap::new(),
         }
     }
