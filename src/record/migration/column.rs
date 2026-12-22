@@ -1,0 +1,358 @@
+//! Columns, their types and what they refer to.
+
+use crate::record::db::Dialect;
+use crate::record::value::{ToValue, Value};
+
+/// The types of columns (`t.string`, `t.integer`, ...).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColumnType {
+    /// Text of a limited length, 255 characters by default.
+    String(Option<u32>),
+    Text,
+    SmallInt,
+    Integer,
+    BigInt,
+    Float,
+    /// Exact numbers, optionally with `(precision, scale)`. SQLite has no exact type and keeps
+    /// about 15 significant digits.
+    Decimal(Option<(u32, u32)>),
+    Boolean,
+    /// `TIMESTAMPTZ`, `DATETIME(6)`; sortable ISO-8601 text on SQLite.
+    DateTime,
+    Date,
+    Time,
+    Binary,
+    /// `JSONB`, `JSON`; text on SQLite.
+    Json,
+    /// `UUID`; text on SQLite and MySQL.
+    Uuid,
+    /// Any other type of the database: `ColumnType::Custom("citext".into())`.
+    Custom(String),
+}
+
+impl ColumnType {
+    /// Parse generator-style type names (`string`, `text`, `references`, `decimal{10,2}`, ...).
+    pub fn parse(name: &str) -> Option<ColumnType> {
+        let (name, options) = match name.split_once('{') {
+            Some((n, rest)) => (n, rest.trim_end_matches('}')),
+            None => (name, ""),
+        };
+        let numbers: Vec<u32> = options.split([',', '.', '-']).filter_map(|n| n.trim().parse().ok()).collect();
+        Some(match name {
+            "string" => ColumnType::String(numbers.first().copied()),
+            "text" | "rich_text" => ColumnType::Text,
+            "smallint" => ColumnType::SmallInt,
+            "integer" | "int" => ColumnType::Integer,
+            "bigint" | "references" | "belongs_to" => ColumnType::BigInt,
+            "float" | "double" => ColumnType::Float,
+            "decimal" | "numeric" => ColumnType::Decimal(match numbers[..] {
+                [precision, scale, ..] => Some((precision, scale)),
+                [precision] => Some((precision, 0)),
+                [] => None,
+            }),
+            "boolean" | "bool" => ColumnType::Boolean,
+            "datetime" | "timestamp" => ColumnType::DateTime,
+            "date" => ColumnType::Date,
+            "time" => ColumnType::Time,
+            "binary" | "blob" => ColumnType::Binary,
+            "json" | "jsonb" => ColumnType::Json,
+            "uuid" => ColumnType::Uuid,
+            _ => return None,
+        })
+    }
+
+    /// The type's name in the database.
+    pub fn sql(&self, d: Dialect) -> String {
+        use Dialect::{MySql, Postgres, Sqlite};
+        let name = match (self, d) {
+            (ColumnType::String(limit), _) => return format!("VARCHAR({})", limit.unwrap_or(255)),
+            (ColumnType::Text, MySql) => "LONGTEXT",
+            (ColumnType::Text, _) => "TEXT",
+            (ColumnType::SmallInt, _) => "SMALLINT",
+            (ColumnType::Integer, _) => "INTEGER",
+            (ColumnType::BigInt, _) => "BIGINT",
+            (ColumnType::Float, Sqlite) => "REAL",
+            (ColumnType::Float, Postgres) => "DOUBLE PRECISION",
+            (ColumnType::Float, MySql) => "DOUBLE",
+            (ColumnType::Decimal(Some((p, s))), _) => return format!("DECIMAL({p}, {s})"),
+            // MySQL's own default is DECIMAL(10, 0), which silently drops the fraction.
+            (ColumnType::Decimal(None), MySql) => "DECIMAL(30, 10)",
+            (ColumnType::Decimal(None), _) => "DECIMAL",
+            (ColumnType::Boolean, _) => "BOOLEAN",
+            (ColumnType::DateTime, Postgres) => "TIMESTAMPTZ",
+            (ColumnType::DateTime, MySql) => "DATETIME(6)",
+            (ColumnType::DateTime, Sqlite) => "DATETIME",
+            (ColumnType::Date, _) => "DATE",
+            (ColumnType::Time, MySql) => "TIME(6)",
+            (ColumnType::Time, _) => "TIME",
+            (ColumnType::Binary, Postgres) => "BYTEA",
+            (ColumnType::Binary, MySql) => "LONGBLOB",
+            (ColumnType::Binary, Sqlite) => "BLOB",
+            (ColumnType::Json, Postgres) => "JSONB",
+            (ColumnType::Json, _) => "JSON",
+            (ColumnType::Uuid, Postgres) => "UUID",
+            (ColumnType::Uuid, _) => "CHAR(36)",
+            (ColumnType::Custom(name), _) => name,
+        };
+        name.to_string()
+    }
+
+    /// The type as a primary key. The database numbers integers itself.
+    fn primary_key_sql(&self, d: Dialect) -> String {
+        match (self, d) {
+            (ColumnType::Integer | ColumnType::BigInt, Dialect::Sqlite) => "INTEGER PRIMARY KEY AUTOINCREMENT".into(),
+            (ColumnType::BigInt, Dialect::Postgres) => "BIGSERIAL PRIMARY KEY".into(),
+            (ColumnType::Integer, Dialect::Postgres) => "SERIAL PRIMARY KEY".into(),
+            (ColumnType::Integer | ColumnType::BigInt, Dialect::MySql) => format!("{} AUTO_INCREMENT PRIMARY KEY", self.sql(d)),
+            _ => format!("{} NOT NULL PRIMARY KEY", self.sql(d)),
+        }
+    }
+
+    /// MySQL accepts only expressions as defaults for these.
+    fn is_large(&self) -> bool {
+        matches!(self, ColumnType::Text | ColumnType::Binary | ColumnType::Json)
+    }
+}
+
+/// What happens to a row when the one it refers to is deleted (or gets another key).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OnDelete {
+    /// It is deleted (or changed) as well.
+    Cascade,
+    /// Its foreign key becomes NULL.
+    Nullify,
+    /// The database refuses.
+    Restrict,
+}
+
+impl OnDelete {
+    fn sql(self) -> &'static str {
+        match self {
+            OnDelete::Cascade => "CASCADE",
+            OnDelete::Nullify => "SET NULL",
+            OnDelete::Restrict => "RESTRICT",
+        }
+    }
+}
+
+/// The other end of a foreign key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reference {
+    pub table: String,
+    pub column: String,
+    pub on_delete: Option<OnDelete>,
+    pub on_update: Option<OnDelete>,
+}
+
+impl Reference {
+    pub fn new(table: &str, column: &str) -> Self {
+        Reference { table: table.to_string(), column: column.to_string(), on_delete: None, on_update: None }
+    }
+
+    pub(super) fn sql(&self, d: Dialect) -> String {
+        let mut sql = format!("REFERENCES {}({})", d.quote_ident(&self.table), d.quote_ident(&self.column));
+        for (event, action) in [("DELETE", self.on_delete), ("UPDATE", self.on_update)] {
+            if let Some(action) = action {
+                sql.push_str(&format!(" ON {event} {}", action.sql()));
+            }
+        }
+        sql
+    }
+}
+
+/// A column definition with chainable options.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnDef {
+    pub name: String,
+    pub ty: ColumnType,
+    /// Whether NULL is allowed. It is, unless you say otherwise.
+    pub null: Option<bool>,
+    pub default: Option<ColumnDefault>,
+    pub unique: bool,
+    pub index: bool,
+    pub references: Option<Reference>,
+    pub primary_key: bool,
+    /// `references` to records of several models: there is a column for the type as well.
+    pub polymorphic: bool,
+    /// The expression that computes the column.
+    pub generated: Option<String>,
+}
+
+/// The value of a column that isn't given one.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColumnDefault {
+    Value(Value),
+    /// An SQL expression.
+    Sql(String),
+}
+
+impl ColumnDefault {
+    pub(super) fn sql(&self, d: Dialect, ty: Option<&ColumnType>) -> String {
+        match self {
+            ColumnDefault::Value(value) if d == Dialect::MySql && !value.is_null() && ty.is_some_and(ColumnType::is_large) => {
+                format!("({})", d.literal(value))
+            }
+            ColumnDefault::Value(value) => d.literal(value),
+            ColumnDefault::Sql(sql) => format!("({sql})"),
+        }
+    }
+}
+
+/// A default for a column that exists already; NULL stands for none.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct AddedDefault(pub Value);
+
+impl AddedDefault {
+    pub fn sql(&self, d: Dialect) -> Option<String> {
+        (!self.0.is_null()).then(|| d.literal(&self.0))
+    }
+}
+
+impl ColumnDef {
+    pub fn new(name: &str, ty: ColumnType) -> Self {
+        ColumnDef {
+            name: name.to_string(),
+            ty,
+            null: None,
+            default: None,
+            unique: false,
+            index: false,
+            references: None,
+            primary_key: false,
+            polymorphic: false,
+            generated: None,
+        }
+    }
+
+    /// `null: false` / `null: true`
+    pub fn null(&mut self, allowed: bool) -> &mut Self {
+        self.null = Some(allowed);
+        self
+    }
+
+    /// Shortcut for `null(false)`.
+    pub fn not_null(&mut self) -> &mut Self {
+        self.null(false)
+    }
+
+    /// `default: value`
+    pub fn default(&mut self, value: impl ToValue) -> &mut Self {
+        self.default = Some(ColumnDefault::Value(value.to_value()));
+        self
+    }
+
+    /// A default that the database computes: `default_sql("CURRENT_TIMESTAMP")`.
+    pub fn default_sql(&mut self, expression: &str) -> &mut Self {
+        self.default = Some(ColumnDefault::Sql(expression.to_string()));
+        self
+    }
+
+    /// A column that always has the value of an expression over other columns of the row:
+    /// `t.string("full_name").generated_as("first_name || ' ' || last_name")`. In the model, make
+    /// it an `Option` with `#[model(readonly)]`.
+    pub fn generated_as(&mut self, expression: &str) -> &mut Self {
+        self.generated = Some(expression.to_string());
+        self
+    }
+
+    /// Another type than the usual one, for `t.references("product").of_type(ColumnType::Uuid)`.
+    pub fn of_type(&mut self, ty: ColumnType) -> &mut Self {
+        self.ty = ty;
+        self
+    }
+
+    /// `limit: n` for string columns.
+    pub fn limit(&mut self, n: u32) -> &mut Self {
+        if let ColumnType::String(_) = self.ty {
+            self.ty = ColumnType::String(Some(n));
+        }
+        self
+    }
+
+    /// `precision: 10, scale: 2` for decimal columns.
+    pub fn precision(&mut self, precision: u32, scale: u32) -> &mut Self {
+        if let ColumnType::Decimal(_) = self.ty {
+            self.ty = ColumnType::Decimal(Some((precision, scale)));
+        }
+        self
+    }
+
+    /// Add a unique index on this column.
+    pub fn unique(&mut self) -> &mut Self {
+        self.unique = true;
+        self.index = true;
+        self
+    }
+
+    /// Add a (non-unique) index on this column.
+    pub fn index(&mut self) -> &mut Self {
+        self.index = true;
+        self
+    }
+
+    /// Refer to the `id` of a table: `foreign_key: { to_table: table }`.
+    pub fn foreign_key(&mut self, table: &str) -> &mut Self {
+        self.foreign_key_to(table, "id")
+    }
+
+    /// Refer to another column: `foreign_key: { to_table: table, primary_key: column }`.
+    pub fn foreign_key_to(&mut self, table: &str, column: &str) -> &mut Self {
+        self.references = Some(Reference::new(table, column));
+        self
+    }
+
+    /// `foreign_key: false` for `references`: the database doesn't check that the row exists.
+    pub fn without_foreign_key(&mut self) -> &mut Self {
+        self.references = None;
+        self
+    }
+
+    /// `foreign_key: { on_delete: :cascade }`
+    pub fn on_delete(&mut self, action: OnDelete) -> &mut Self {
+        if let Some(reference) = &mut self.references {
+            reference.on_delete = Some(action);
+        }
+        self
+    }
+
+    /// `foreign_key: { on_update: :cascade }`
+    pub fn on_update(&mut self, action: OnDelete) -> &mut Self {
+        if let Some(reference) = &mut self.references {
+            reference.on_update = Some(action);
+        }
+        self
+    }
+
+    /// `t.references :imageable, polymorphic: true` – the columns `imageable_type` and
+    /// `imageable_id` with an index on both.
+    pub fn polymorphic(&mut self) -> &mut Self {
+        self.polymorphic = true;
+        self.references = None;
+        self
+    }
+
+    /// The column `imageable_type` that goes with a polymorphic `imageable_id`.
+    pub(super) fn type_column(&self) -> Option<ColumnDef> {
+        let name = self.name.strip_suffix("_id").unwrap_or(&self.name);
+        self.polymorphic.then(|| ColumnDef { null: self.null, ..ColumnDef::new(&format!("{name}_type"), ColumnType::String(None)) })
+    }
+
+    /// The definition for `CREATE TABLE`, without the foreign key.
+    pub(super) fn sql(&self, d: Dialect) -> String {
+        let name = d.quote_ident(&self.name);
+        if self.primary_key {
+            return format!("{name} {}", self.ty.primary_key_sql(d));
+        }
+        let mut sql = format!("{name} {}", self.ty.sql(d));
+        if let Some(expression) = &self.generated {
+            sql.push_str(&format!(" GENERATED ALWAYS AS ({expression}) STORED"));
+        }
+        if self.null == Some(false) {
+            sql.push_str(" NOT NULL");
+        }
+        if let Some(default) = &self.default {
+            sql.push_str(&format!(" DEFAULT {}", default.sql(d, Some(&self.ty))));
+        }
+        sql
+    }
+}

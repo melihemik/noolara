@@ -1,0 +1,185 @@
+//! INSERT statements: one record with everything the database adds to it, or many at once.
+
+use super::db::{Db, Dialect};
+use super::dirty;
+use super::key::PrimaryKey;
+use super::model::{Model, ModelSchema};
+use super::persistence::refresh;
+use super::query::Sql;
+use super::value::Value;
+use crate::error::{Error, Result};
+use crate::support::secure_random_base58;
+use crate::support::time::now;
+use chrono::{DateTime, Utc};
+
+/// Fill in what isn't up to the caller: key, timestamps, tokens and the type of a shared table.
+fn prepare<M: ModelSchema>(record: &mut M, now: DateTime<Utc>) -> Result<()> {
+    if record.id().is_none()
+        && let Some(key) = M::Key::generate()
+    {
+        record.set_id(Some(key));
+    }
+    for (_, field) in record.timestamps() {
+        if field.is_unset() {
+            field.set_timestamp(now);
+        }
+    }
+    for (field, length) in record.secure_tokens() {
+        if field.text().is_none_or(str::is_empty) {
+            field.set_text(secure_random_base58(length));
+        }
+    }
+    if let Some((column, name)) = M::inheritance() {
+        record.set_attribute(column, name.into())?;
+    }
+    if record.attribute(dirty::LOCK_VERSION).is_some_and(|v| v.is_null()) {
+        record.set_attribute(dirty::LOCK_VERSION, Value::Int(0))?;
+    }
+    Ok(())
+}
+
+/// Insert the record. Columns without a value get the database's default, which the record
+/// takes over, like its new key.
+pub(crate) async fn insert<M: Model>(record: &mut M, db: &Db) -> Result<()> {
+    prepare(record, now())?;
+    let (missing, given): (Vec<_>, Vec<_>) = dirty::columns(record).into_iter().partition(|(_, value)| value.is_null());
+    let mut missing: Vec<&'static str> = missing.into_iter().map(|(column, _)| column).collect();
+    let mut sql = Sql::new(db.dialect());
+    sql.push("INSERT INTO ").name(M::table_name());
+    if given.is_empty() {
+        sql.push(if db.dialect() == Dialect::MySql { " () VALUES ()" } else { " DEFAULT VALUES" });
+    } else {
+        sql.push(" (").list(&given, ", ", |sql, (column, _)| {
+            sql.name(column);
+        });
+        sql.push(") VALUES (").list(&given, ", ", |sql, (_, value)| {
+            sql.bind(value);
+        });
+        sql.push(")");
+    }
+    if db.dialect().supports_returning() && !missing.is_empty() {
+        sql.push(" RETURNING ").list(&missing, ", ", |sql, column| {
+            sql.name(column);
+        });
+        let (sql, params) = sql.finish();
+        let row = db.fetch_one(&sql, &params).await?;
+        for column in missing {
+            if let Some(value) = row.get(column).filter(|value| !value.is_null()) {
+                record.set_attribute(column, value.clone())?;
+            }
+        }
+    } else {
+        let (sql, params) = sql.finish();
+        let result = db.execute(&sql, &params).await?;
+        if record.id().is_none()
+            && let Some(id) = result.last_insert_id.filter(|id| *id != 0)
+        {
+            record.set_attribute(M::primary_key(), Value::Int(id))?;
+        }
+        missing.retain(|column| *column != M::primary_key());
+        if !missing.is_empty() && record.id().is_some() {
+            refresh(record, db, &missing).await?;
+        }
+    }
+    if record.id().is_none() {
+        return Err(Error::msg(format!("a new {} needs a value for its key `{}`", M::model_name(), M::primary_key())));
+    }
+    Ok(())
+}
+
+/// What to do about rows that a unique index doesn't accept.
+#[derive(Clone, Copy)]
+pub(crate) enum Conflict<'a> {
+    Fail,
+    Ignore,
+    /// Update the row that has the same values in these columns.
+    Update(&'a [&'a str]),
+}
+
+/// Insert many records with as few statements as possible.
+pub(crate) async fn insert_all<M: Model>(db: &Db, records: Vec<M>, conflict: Conflict<'_>) -> Result<()> {
+    let now = now();
+    let mut rows = Vec::with_capacity(records.len());
+    for mut record in records {
+        record.normalize();
+        prepare(&mut record, now)?;
+        rows.push(dirty::columns(&record));
+    }
+    let Some(first) = rows.first() else { return Ok(()) };
+    // Columns that no record has a value for are left to the database.
+    let mut used: Vec<usize> = (0..first.len()).filter(|i| rows.iter().any(|row| !row[*i].1.is_null())).collect();
+    if used.is_empty() {
+        used.push(0);
+    }
+    let names: Vec<&'static str> = used.iter().map(|i| first[*i].0).collect();
+    // Databases limit the number of parameters of a statement; SQLite's limit is the lowest.
+    let size = (30_000 / used.len()).max(1);
+    let (rows, used, names) = (&rows, &used, &names);
+    db.join_transaction(|tx| async move {
+        for chunk in rows.chunks(size) {
+            let mut sql = Sql::new(tx.dialect());
+            sql.push("INSERT INTO ").name(M::table_name()).push(" (").list(names, ", ", |sql, column| {
+                sql.name(column);
+            });
+            sql.push(") VALUES ").list(chunk, ", ", |sql, row| {
+                sql.push("(").list(used, ", ", |sql, i| match &row[*i].1 {
+                    Value::Null if tx.dialect() != Dialect::Sqlite => {
+                        sql.push("DEFAULT");
+                    }
+                    value => {
+                        sql.bind(value);
+                    }
+                });
+                sql.push(")");
+            });
+            write_conflict::<M>(&mut sql, names, conflict);
+            let (sql, params) = sql.finish();
+            tx.execute(&sql, &params).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+fn write_conflict<M: ModelSchema>(sql: &mut Sql, names: &[&'static str], conflict: Conflict<'_>) {
+    let key = [M::primary_key()];
+    let (unique, updated): (&[&str], Vec<&str>) = match conflict {
+        Conflict::Fail => return,
+        Conflict::Ignore => (&[], Vec::new()),
+        Conflict::Update(unique) => {
+            let unique = if unique.is_empty() { &key } else { unique };
+            let fixed = |name: &&&'static str| {
+                M::readonly_columns().contains(*name)
+                    || unique.contains(*name)
+                    || [M::primary_key(), "created_at", "created_on"].contains(*name)
+            };
+            (unique, names.iter().filter(|name| !fixed(name)).copied().collect())
+        }
+    };
+    if sql.dialect == Dialect::MySql {
+        // MySQL finds the unique index itself. Setting the key to itself changes nothing.
+        sql.push(" ON DUPLICATE KEY UPDATE ");
+        if updated.is_empty() {
+            sql.name(key[0]).push(" = ").name(key[0]);
+        } else {
+            sql.list(updated, ", ", |sql, column| {
+                sql.name(column).push(" = VALUES(").name(column).push(")");
+            });
+        }
+        return;
+    }
+    sql.push(" ON CONFLICT");
+    if !unique.is_empty() {
+        sql.push(" (").list(unique, ", ", |sql, column| {
+            sql.name(column);
+        });
+        sql.push(")");
+    }
+    if updated.is_empty() {
+        sql.push(" DO NOTHING");
+    } else {
+        sql.push(" DO UPDATE SET ").list(updated, ", ", |sql, column| {
+            sql.name(column).push(" = excluded.").name(column);
+        });
+    }
+}

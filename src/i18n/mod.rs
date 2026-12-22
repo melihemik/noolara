@@ -14,96 +14,13 @@
 //! ```
 
 use crate::error::{Error, Result};
+use crate::support::{current, humanize};
 use chrono::{DateTime, Datelike, Utc};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::Path;
 
-const BUILTIN_EN: &str = r#"
-en:
-  date:
-    formats:
-      default: "%Y-%m-%d"
-      short: "%b %d"
-      long: "%B %d, %Y"
-    month_names: [~, January, February, March, April, May, June, July, August, September, October, November, December]
-    day_names: [Sunday, Monday, Tuesday, Wednesday, Thursday, Friday, Saturday]
-  time:
-    formats:
-      default: "%a, %d %b %Y %H:%M:%S %z"
-      short: "%d %b %H:%M"
-      long: "%B %d, %Y %H:%M"
-  number:
-    currency:
-      unit: "$"
-      separator: "."
-      delimiter: ","
-      unit_after: false
-  helpers:
-    submit:
-      create: "Create %{model}"
-      update: "Update %{model}"
-      submit: "Save %{model}"
-    select:
-      prompt: "Please select"
-  errors:
-    format: "%{attribute} %{message}"
-    messages:
-      blank: "can't be blank"
-      present: "must be blank"
-      invalid: "is invalid"
-      taken: "has already been taken"
-      inclusion: "is not included in the list"
-      exclusion: "is reserved"
-      accepted: "must be accepted"
-      not_a_number: "is not a number"
-      confirmation: "doesn't match %{attribute}"
-      too_short: "is too short (minimum is %{count} characters)"
-      too_long: "is too long (maximum is %{count} characters)"
-"#;
-
-const BUILTIN_TR: &str = r#"
-tr:
-  date:
-    formats:
-      default: "%d.%m.%Y"
-      short: "%d %b"
-      long: "%d %B %Y"
-    month_names: [~, Ocak, Şubat, Mart, Nisan, Mayıs, Haziran, Temmuz, Ağustos, Eylül, Ekim, Kasım, Aralık]
-    day_names: [Pazar, Pazartesi, Salı, Çarşamba, Perşembe, Cuma, Cumartesi]
-  time:
-    formats:
-      default: "%d %B %Y %A %H:%M:%S"
-      short: "%d %b %H:%M"
-      long: "%d %B %Y, %H:%M"
-  number:
-    currency:
-      unit: "₺"
-      separator: ","
-      delimiter: "."
-      unit_after: true
-  helpers:
-    submit:
-      create: "%{model} Oluştur"
-      update: "%{model} Güncelle"
-      submit: "%{model} Kaydet"
-    select:
-      prompt: "Lütfen seçiniz"
-  errors:
-    format: "%{attribute} %{message}"
-    messages:
-      blank: "boş bırakılamaz"
-      present: "boş bırakılmalıdır"
-      invalid: "geçersiz"
-      taken: "zaten kullanılmakta"
-      inclusion: "kabul edilen bir kelime değil"
-      exclusion: "kullanılamaz"
-      accepted: "kabul edilmeli"
-      not_a_number: "geçerli bir sayı değil"
-      confirmation: "%{attribute} ile eşleşmiyor"
-      too_short: "çok kısa (en az %{count} karakter olmalı)"
-      too_long: "çok uzun (en fazla %{count} karakter olmalı)"
-"#;
+const BUILT_IN: [&str; 2] = [include_str!("locales/en.yml"), include_str!("locales/tr.yml")];
 
 /// A translation store.
 #[derive(Debug, Clone)]
@@ -133,9 +50,8 @@ impl I18n {
     /// A store with the built-in English and Turkish translations.
     pub fn new(default_locale: &str) -> Self {
         let mut i = I18n { default_locale: default_locale.to_string(), available: Vec::new(), store: HashMap::new() };
-        for src in [BUILTIN_EN, BUILTIN_TR] {
-            let v: Value = serde_yaml::from_str(src).expect("built-in locales parse");
-            i.add_document(v);
+        for locale in BUILT_IN {
+            i.add_document(serde_yaml::from_str(locale).expect("built-in locales parse"));
         }
         i
     }
@@ -229,8 +145,12 @@ impl I18n {
 
     /// Translate, returning `None` when missing.
     pub fn translate(&self, locale: &str, key: &str, vars: &[(&str, &str)]) -> Option<String> {
-        let value = self.lookup_value(locale, key)?;
-        let template = match value {
+        self.find(locale, key, vars).or_else(|| self.find(&self.default_locale, key, vars))
+    }
+
+    /// Translate in exactly this locale.
+    fn find(&self, locale: &str, key: &str, vars: &[(&str, &str)]) -> Option<String> {
+        let template = match self.lookup(locale, key)? {
             Value::String(s) => s.clone(),
             Value::Object(forms) => {
                 // Pluralization: pick zero/one/other based on `count`.
@@ -249,6 +169,42 @@ impl I18n {
             _ => return None,
         };
         Some(interpolate(&template, vars))
+    }
+
+    /// The first of several keys that is translated: all of them in the locale itself, then in
+    /// the default locale, then in English.
+    fn first_of(&self, locale: &str, keys: &[String], vars: &[(&str, &str)]) -> Option<String> {
+        [locale, &self.default_locale, "en"].iter().find_map(|locale| keys.iter().find_map(|key| self.find(locale, key, vars)))
+    }
+
+    /// The message of a validation error. Like in Rails, there can be one for an attribute of a
+    /// model (`activerecord.errors.models.post.attributes.title.blank`), for a model
+    /// (`activerecord.errors.models.post.blank`), for an attribute of any model
+    /// (`errors.attributes.title.blank`) and in general (`errors.messages.blank`).
+    pub fn error_message(&self, locale: &str, model: Option<&str>, attribute: &str, kind: &str, vars: &[(&str, &str)]) -> String {
+        let mut keys = Vec::with_capacity(5);
+        if let Some(model) = model {
+            keys.push(format!("activerecord.errors.models.{model}.attributes.{attribute}.{kind}"));
+            keys.push(format!("activerecord.errors.models.{model}.{kind}"));
+        }
+        keys.push(format!("activerecord.errors.messages.{kind}"));
+        keys.push(format!("errors.attributes.{attribute}.{kind}"));
+        keys.push(format!("errors.messages.{kind}"));
+        self.first_of(locale, &keys, vars).unwrap_or_else(|| kind.replace('_', " "))
+    }
+
+    /// The name of an attribute for people: `activerecord.attributes.post.title`, or "Title".
+    pub fn human_attribute_name(&self, locale: &str, model: Option<&str>, attribute: &str) -> String {
+        let mut keys: Vec<String> = model.map(|model| format!("activerecord.attributes.{model}.{attribute}")).into_iter().collect();
+        keys.push(format!("attributes.{attribute}"));
+        self.first_of(locale, &keys, &[]).unwrap_or_else(|| humanize(&attribute.replace('.', "_")))
+    }
+
+    /// The name of a model for people: `activerecord.models.post` (with `one` and `other`), or
+    /// "Post".
+    pub fn human_model_name(&self, locale: &str, model: &str, count: i64) -> String {
+        let count = count.to_string();
+        self.first_of(locale, &[format!("activerecord.models.{model}")], &[("count", &count)]).unwrap_or_else(|| humanize(model))
     }
 
     /// `I18n.t(key, **vars)` – a "translation missing" marker when not found.
@@ -273,20 +229,37 @@ impl I18n {
         self.strftime(locale, time, &fmt)
     }
 
-    fn strftime(&self, locale: &str, time: &DateTime<Utc>, fmt: &str) -> String {
-        let name =
-            |key: &str, idx: usize| -> Option<String> { self.lookup_value(locale, key)?.as_array()?.get(idx)?.as_str().map(String::from) };
-        let month = name("date.month_names", time.month() as usize);
-        let day = name("date.day_names", time.weekday().num_days_from_sunday() as usize);
-        let mut f = fmt.to_string();
-        if let Some(m) = &month {
-            f = f.replace("%B", m).replace("%b", &m.chars().take(3).collect::<String>());
+    fn strftime(&self, locale: &str, time: &DateTime<Utc>, format: &str) -> String {
+        let (month, day) = (time.month() as usize, time.weekday().num_days_from_sunday() as usize);
+        let names =
+            [("%B", "month_names", month), ("%b", "abbr_month_names", month), ("%A", "day_names", day), ("%a", "abbr_day_names", day)];
+        let mut format = format.to_string();
+        for (specifier, key, index) in names {
+            let name = self.lookup_value(locale, &format!("date.{key}")).and_then(|names| names.get(index)?.as_str());
+            if let Some(name) = name {
+                format = format.replace(specifier, name);
+            }
         }
-        if let Some(d) = &day {
-            f = f.replace("%A", d).replace("%a", &d.chars().take(3).collect::<String>());
-        }
-        time.format(&f).to_string()
+        time.format(&format).to_string()
     }
+}
+
+/// Translate in the locale of the current request or job, for code without a `Context`:
+/// `i18n::t("mail.welcome", &[("name", "Ada")])`.
+pub fn t(key: &str, vars: &[(&str, &str)]) -> String {
+    let (i18n, locale) = current::translations();
+    i18n.t(&locale, key, vars)
+}
+
+/// The locale of the current request or job.
+pub fn locale() -> String {
+    current::translations().1
+}
+
+/// A message from `errors.messages` in the current locale.
+pub(crate) fn error_message(kind: &str, vars: &[(&str, &str)]) -> String {
+    let (i18n, locale) = current::translations();
+    i18n.error_message(&locale, None, "base", kind, vars)
 }
 
 /// Replace `%{name}` placeholders.
@@ -339,6 +312,29 @@ mod tests {
         assert_eq!(i.localize_date("tr", &t, "long"), "19 Aralık 2026");
         assert_eq!(i.localize_date("en", &t, "long"), "December 19, 2026");
         assert_eq!(i.localize("tr", &t, "short"), "19 Ara 10:30");
+        assert_eq!(i.localize("tr", &t, "%a"), "Cmt");
+    }
+
+    #[test]
+    fn names_and_messages_of_models() {
+        let mut i = I18n::new("en");
+        let blank = |i: &I18n, locale, attribute| i.error_message(locale, Some("post"), attribute, "blank", &[]);
+        i.add_document(serde_json::json!({
+            "en": {"activerecord": {"errors": {"models": {"post": {"attributes": {"title": {"blank": "needs some words"}}}}}}},
+            "tr": {"activerecord": {
+                "models": {"post": {"one": "Yazı", "other": "Yazılar"}},
+                "attributes": {"post": {"title": "Başlık"}},
+            }},
+        }));
+        assert_eq!(blank(&i, "en", "title"), "needs some words");
+        assert_eq!(blank(&i, "en", "body"), "can't be blank");
+        assert_eq!(blank(&i, "tr", "title"), "boş bırakılamaz", "a general message in the locale beats a special one in another");
+        assert_eq!(i.error_message("tr", None, "title", "too_short", &[("count", "3")]), "çok kısa (en az 3 karakter olmalı)");
+        assert_eq!(i.error_message("en", None, "title", "too_short", &[("count", "1")]), "is too short (minimum is 1 character)");
+        assert_eq!(i.error_message("de", None, "x", "not_a_palindrome", &[]), "not a palindrome");
+        assert_eq!(i.human_attribute_name("tr", Some("post"), "title"), "Başlık");
+        assert_eq!(i.human_attribute_name("en", Some("post"), "published_at"), "Published at");
+        assert_eq!((i.human_model_name("tr", "post", 2), i.human_model_name("en", "blog_post", 1)), ("Yazılar".into(), "Blog post".into()));
     }
 
     #[test]

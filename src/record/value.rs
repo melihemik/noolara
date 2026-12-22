@@ -55,18 +55,6 @@ impl Value {
         }
     }
 
-    /// Render as a SQL literal (used for column defaults in migrations).
-    pub fn to_sql_literal(&self) -> String {
-        match self {
-            Value::Null => "NULL".into(),
-            Value::Bool(true) => "TRUE".into(),
-            Value::Bool(false) => "FALSE".into(),
-            Value::Int(_) | Value::Float(_) | Value::Decimal(_) => self.to_string(),
-            Value::Bytes(b) => format!("X'{}'", hex::encode(b)),
-            other => format!("'{}'", other.to_string().replace('\'', "''")),
-        }
-    }
-
     pub fn as_bool(&self) -> Option<bool> {
         bool::from_value(self.clone()).ok().filter(|_| !self.is_null())
     }
@@ -184,6 +172,18 @@ pub trait ToValue {
 /// conversion also serves form parameters (`"42"` -> `42`, `"on"` -> `true`).
 pub trait FromValue: Sized {
     fn from_value(value: Value) -> Result<Self>;
+}
+
+/// Convert a request parameter into a field's type. An empty form field stands for "nothing"
+/// where the type has such a value: `None`, `false` or an empty list.
+pub fn cast_param<T: FromValue>(param: &serde_json::Value) -> Result<T> {
+    let value = Value::from_json(param);
+    if value.as_str().is_some_and(|text| text.trim().is_empty())
+        && let Ok(nothing) = T::from_value(Value::Null)
+    {
+        return Ok(nothing);
+    }
+    T::from_value(value)
 }
 
 fn type_error(expected: &str, got: &Value) -> Error {
@@ -349,7 +349,8 @@ impl<T: FromValue> FromValue for Option<T> {
     fn from_value(value: Value) -> Result<Self> {
         match value {
             Value::Null => Ok(None),
-            Value::Text(ref s) if s.trim().is_empty() => Ok(None),
+            // Blank text is a value for a string, and no value for a number or a date.
+            Value::Text(ref s) if s.trim().is_empty() => Ok(T::from_value(value).ok()),
             other => T::from_value(other).map(Some),
         }
     }
@@ -631,12 +632,24 @@ mod tests {
         assert!(bool::from_value(Value::Int(1)).unwrap());
         assert_eq!(Option::<i32>::from_value(Value::Text("".into())).unwrap(), None);
         assert_eq!(Option::<i32>::from_value(Value::Int(3)).unwrap(), Some(3));
+        assert_eq!(Option::<String>::from_value(Value::Text("".into())).unwrap(), Some(String::new()));
         let t = Utc::now();
         let back = DateTime::<Utc>::from_value(t.to_value()).unwrap();
         assert_eq!(back.timestamp_micros(), t.timestamp_micros());
-        assert_eq!(Value::Text("O'Neil".into()).to_sql_literal(), "'O''Neil'");
         assert!(u8::from_value(Value::Int(300)).is_err());
         assert_eq!(values![1, "a", true], vec![Value::Int(1), Value::Text("a".into()), Value::Bool(true)]);
+    }
+
+    #[test]
+    fn params_of_empty_form_fields() {
+        let empty = serde_json::json!("");
+        assert_eq!(cast_param::<Option<String>>(&empty).unwrap(), None);
+        assert_eq!(cast_param::<String>(&empty).unwrap(), "");
+        assert_eq!(cast_param::<Option<i64>>(&empty).unwrap(), None);
+        assert!(!cast_param::<bool>(&empty).unwrap());
+        assert!(cast_param::<i64>(&empty).is_err());
+        assert_eq!(cast_param::<Vec<String>>(&empty).unwrap(), Vec::<String>::new());
+        assert_eq!(cast_param::<Option<String>>(&serde_json::json!("a")).unwrap().as_deref(), Some("a"));
     }
 
     #[test]
@@ -647,7 +660,6 @@ mod tests {
         assert_eq!(Decimal::from_value(Value::Text(" 12.345 ".into())).unwrap().to_string(), "12.345");
         assert_eq!(i64::from_value(Value::Decimal(Decimal::from(7))).unwrap(), 7);
         assert!(i64::from_value(Value::Decimal(price)).is_err());
-        assert_eq!(Value::Decimal(price).to_sql_literal(), "19.90");
     }
 
     #[test]

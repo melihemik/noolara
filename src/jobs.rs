@@ -55,6 +55,11 @@ pub trait Job: Serialize + DeserializeOwned + Send + Sync + 'static {
     fn perform(self, app: App) -> impl Future<Output = Result<()>> + Send;
 }
 
+async fn perform<J: Job>(job: J, app: App) -> Result<()> {
+    let app = &app;
+    app.scope(job.perform(app.clone())).await
+}
+
 type Performer = Arc<dyn Fn(App, serde_json::Value) -> BoxFuture<Result<()>> + Send + Sync>;
 
 #[derive(Clone)]
@@ -74,7 +79,7 @@ impl JobRegistry {
         let perform: Performer = Arc::new(|app, args| {
             Box::pin(async move {
                 let job: J = serde_json::from_value(args)?;
-                job.perform(app).await
+                perform(job, app).await
             })
         });
         self.types.insert(J::job_name(), JobType { perform, max_attempts: J::max_attempts() });
@@ -180,7 +185,7 @@ impl JobSystem {
 
     /// `perform_now`.
     pub async fn perform_now<J: Job>(&self, job: J) -> Result<()> {
-        job.perform(self.app()?).await
+        perform(job, self.app()?).await
     }
 
     async fn enqueue<J: Job>(&self, job: J, run_at: Option<chrono::DateTime<chrono::Utc>>) -> Result<()> {
@@ -188,7 +193,7 @@ impl JobSystem {
         let name = J::job_name();
         log::info!("Enqueued {name} to {:?}({})", self.adapter(), J::queue());
         match self.adapter() {
-            Adapter::Inline => job.perform(self.app()?).await,
+            Adapter::Inline => perform(job, self.app()?).await,
             Adapter::Test => {
                 let args = serde_json::to_value(&job)?;
                 self.enqueued.lock().unwrap().push(EnqueuedJob { name, queue: J::queue().into(), args, run_at });
@@ -211,7 +216,7 @@ impl JobSystem {
                             Ok(j) => j,
                             Err(e) => return log::error!("{name}: cannot deserialize arguments: {e}"),
                         };
-                        match job.perform(app.clone()).await {
+                        match perform(job, app.clone()).await {
                             Ok(()) => return log::info!("Performed {name} (attempt {attempt})"),
                             Err(e) if attempt < max => {
                                 log::warn!("{name} failed (attempt {attempt}/{max}): {e}; retrying");

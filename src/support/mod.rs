@@ -1,6 +1,7 @@
 //! ActiveSupport-style helpers: inflections, time arithmetic, `blank?`/`present?`,
 //! string and number formatting.
 
+pub mod current;
 pub mod inflector;
 pub mod number;
 pub mod time;
@@ -114,9 +115,36 @@ pub trait StringExt {
     fn upcase_first(&self) -> String;
     /// Remove leading indentation shared by all lines (`<<~` heredoc).
     fn strip_heredoc(&self) -> String;
+
+    /// `"post"` -> `"posts"`
+    fn pluralize(&self) -> String;
+    /// `"posts"` -> `"post"`
+    fn singularize(&self) -> String;
+    /// `"blog_post"` -> `"BlogPost"`
+    fn camelize(&self) -> String;
+    /// `"BlogPost"` -> `"blog_post"`
+    fn underscore(&self) -> String;
+    /// `"blog_post"` -> `"blog-post"`
+    fn dasherize(&self) -> String;
+    /// `"author_id"` -> `"Author"`
+    fn humanize(&self) -> String;
+    /// `"the_blog_post"` -> `"The Blog Post"`
+    fn titleize(&self) -> String;
+    /// For a URL: `"Çok güzel!"` -> `"cok-guzel"`
+    fn parameterize(&self) -> String;
+}
+
+macro_rules! inflections {
+    ($($method:ident),*) => {$(
+        fn $method(&self) -> String {
+            inflector::$method(self.as_ref())
+        }
+    )*};
 }
 
 impl<S: AsRef<str>> StringExt for S {
+    inflections!(pluralize, singularize, camelize, underscore, dasherize, humanize, titleize, parameterize);
+
     fn truncate(&self, length: usize) -> String {
         self.truncate_with(length, "...")
     }
@@ -155,8 +183,13 @@ impl<S: AsRef<str>> StringExt for S {
     fn strip_heredoc(&self) -> String {
         let s = self.as_ref();
         let indent = s.lines().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
-        s.lines().map(|l| if l.len() >= indent { &l[indent..] } else { l.trim_start() }).collect::<Vec<_>>().join("\n")
+        s.lines().map(|l| l.get(indent..).unwrap_or_else(|| l.trim_start())).collect::<Vec<_>>().join("\n")
     }
+}
+
+/// Do something that keeps a processor busy for a while without holding up other requests.
+pub(crate) async fn unblock<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> crate::Result<T> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| crate::Error::msg(format!("a task failed: {e}")))
 }
 
 /// Escape a string for safe inclusion in HTML text or attribute values.
@@ -207,6 +240,14 @@ pub fn secure_random_urlsafe(bytes: usize) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
 }
 
+/// Generate a random token of letters and digits, without those that look alike
+/// (`SecureRandom.base58`). 24 characters are as hard to guess as a UUID.
+pub fn secure_random_base58(length: usize) -> String {
+    use rand::Rng;
+    const LETTERS: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    (0..length).map(|_| LETTERS[rand::rngs::OsRng.gen_range(0..LETTERS.len())] as char).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,5 +273,6 @@ mod tests {
         assert_eq!(escape_html("<a href=\"x\">&</a>"), "&lt;a href=&quot;x&quot;&gt;&amp;&lt;/a&gt;");
         assert_eq!(strip_tags("<p>Hello <b>World</b></p>"), "Hello World");
         assert_eq!(secure_random_hex(16).len(), 32);
+        assert!(secure_random_base58(24).chars().all(|c| c.is_ascii_alphanumeric() && !"0OIl".contains(c)));
     }
 }

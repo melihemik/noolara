@@ -4,8 +4,8 @@ use super::*;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use rust_decimal::Decimal;
 use sqlx::postgres::types::{PgInterval, PgMoney};
-use sqlx::postgres::{PgArguments, PgConnectOptions, PgQueryResult, PgRow, PgTypeKind};
-use sqlx::{Column, PgPool, Postgres, Row as _, TypeInfo, ValueRef};
+use sqlx::postgres::{PgArguments, PgConnectOptions, PgConnection, PgDatabaseError, PgQueryResult, PgRow, PgTypeKind};
+use sqlx::{Column, Connection, PgPool, Postgres, Row as _, TypeInfo, ValueRef};
 use std::str::FromStr;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -44,6 +44,22 @@ fn exec_result(r: PgQueryResult) -> ExecResult {
 }
 
 driver!(Postgres, PgRow);
+
+/// Like `run`, for a connection that may have prepared the statement before its table changed.
+/// PostgreSQL refuses to run it then ("cached plan must not change result type").
+pub async fn run_prepared(connection: &mut PgConnection, command: Command, sql: &str, params: &[Value], again: bool) -> Result<Reply> {
+    let result = run(&mut *connection, command, sql, params).await;
+    if !result.as_ref().is_err_and(is_outdated) {
+        return result;
+    }
+    connection.clear_cached_statements().await?;
+    if again { run(connection, command, sql, params).await } else { result }
+}
+
+fn is_outdated(error: &crate::Error) -> bool {
+    let crate::Error::Database(sqlx::Error::Database(error)) = error else { return false };
+    error.try_downcast_ref::<PgDatabaseError>().and_then(PgDatabaseError::routine) == Some("RevalidateCachedQuery")
+}
 
 fn list<T: Into<Value>>(items: Vec<Option<T>>) -> Value {
     Value::Json(items.into_iter().map(|v| Value::from(v).to_json()).collect())

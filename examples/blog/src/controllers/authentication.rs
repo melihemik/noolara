@@ -9,7 +9,7 @@ pub async fn current_user(c: &Context) -> noolara::Result<Option<User>> {
         return Ok(Some(user));
     }
     let Some(id) = c.session_get::<i64>("user_id") else { return Ok(None) };
-    match User::query().where_eq("id", id).first(c.db()?).await? {
+    match User::find_by(c.db()?, "id", id).await? {
         Some(user) => {
             c.set_local(user.clone());
             c.assign("current_user", &user);
@@ -32,7 +32,7 @@ pub async fn require_authentication(c: &Context) -> noolara::Result<User> {
 
 pub fn start_session(c: &Context, user: &User) {
     c.reset_session();
-    c.session_set("user_id", user.id);
+    c.session_set("user_id", &user.id);
 }
 
 pub fn terminate_session(c: &Context) {

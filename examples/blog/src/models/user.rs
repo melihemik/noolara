@@ -1,35 +1,24 @@
 use noolara::prelude::*;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Model)]
+#[derive(Model, Debug, Clone, Default, Serialize)]
 pub struct User {
-    pub id: Option<i64>,
+    pub id: Id,
     #[validates(presence, email, uniqueness(case_sensitive = false))]
+    #[normalizes(strip, downcase)]
     pub email_address: String,
-    #[serde(skip_serializing, default)]
-    pub password_digest: Option<String>,
-    /// Virtual attributes: `password` sets `password_digest` (has_secure_password).
+    #[serde(skip)]
+    pub password_digest: String,
+    /// Not saved itself: `password_digest` is made of it.
     #[model(attribute)]
     #[serde(skip)]
-    #[validates(confirmation)]
+    #[validates(presence, on = "create")]
+    #[validates(length(min = 8, max = 72), confirmation, allow_blank)]
     pub password: Option<String>,
     #[model(attribute)]
     #[serde(skip)]
     pub password_confirmation: Option<String>,
-    pub created_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
-impl noolara::record::Model for User {
-    fn before_validation(&mut self) {
-        self.email_address = self.email_address.trim().to_lowercase();
-    }
-
-    fn validate(&self, errors: &mut Errors) {
-        if self.password_digest.is_none() {
-            errors.add("password", "can't be blank");
-        }
-        if self.password.as_ref().is_some_and(|p| p.chars().count() < 8) {
-            errors.add("password", "is too short (minimum is 8 characters)");
-        }
-    }
-}
+impl Model for User {}

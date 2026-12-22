@@ -107,11 +107,14 @@ impl Field {
 
     fn rust_type(&self) -> &'static str {
         match self.kind.as_str() {
-            "integer" | "bigint" | "references" | "belongs_to" => "Option<i64>",
-            "float" | "decimal" => "Option<f64>",
+            "references" | "belongs_to" => "i64",
+            "integer" | "bigint" => "Option<i64>",
+            "float" => "Option<f64>",
+            "decimal" => "Option<Decimal>",
             "boolean" => "bool",
             "datetime" | "timestamp" => "Option<DateTime<Utc>>",
             "date" => "Option<NaiveDate>",
+            "time" => "Option<NaiveTime>",
             "json" => "serde_json::Value",
             "binary" => "Vec<u8>",
             "digest" => "Option<String>",
@@ -144,6 +147,8 @@ impl Field {
         let mut line = format!("t.{}(\"{}\")", self.column_method(), self.column());
         if self.kind == "boolean" {
             line.push_str(".not_null().default(false)");
+        } else if self.is_digest() {
+            line.push_str(".not_null()");
         }
         if self.unique {
             line.push_str(".unique()");
@@ -413,39 +418,46 @@ fn migration(g: &Gen, name: &str, fields: &[Field]) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 fn model_source(class: &str, fields: &[Field]) -> String {
-    let mut out = String::from("use noolara::prelude::*;\n\n");
-    out.push_str("#[derive(Debug, Clone, Default, Serialize, Deserialize, Model)]\n");
-    out.push_str(&format!("pub struct {class} {{\n    pub id: Option<i64>,\n"));
+    let mut parents: Vec<String> = fields.iter().filter(|f| f.is_reference()).map(|f| camelize(&f.name)).filter(|p| p != class).collect();
+    parents.sort();
+    parents.dedup();
+    let imports = match parents.as_slice() {
+        [] => String::new(),
+        [parent] => format!("use super::{parent};\n"),
+        _ => format!("use super::{{{}}};\n", parents.join(", ")),
+    };
+    let mut out = format!(
+        "{imports}use noolara::prelude::*;\n\n#[derive(Model, Debug, Clone, Default, Serialize)]\npub struct {class} {{\n    pub id: Id,\n"
+    );
     for f in fields {
-        if f.is_reference() {
-            out.push_str("    #[validates(presence)]\n");
-        }
         if f.is_digest() {
-            out.push_str("    #[serde(skip_serializing, default)]\n");
+            out.push_str(&fill(DIGEST_FIELDS, &[("name", &f.name)]));
+            continue;
         }
         if f.unique {
             out.push_str("    #[validates(uniqueness)]\n");
         }
         out.push_str(&format!("    pub {}: {},\n", f.column(), f.rust_type()));
-    }
-    out.push_str("    pub created_at: Option<DateTime<Utc>>,\n    pub updated_at: Option<DateTime<Utc>>,\n}\n\n");
-    out.push_str(&format!(
-        "impl noolara::record::Model for {class} {{\n    // fn validate(&self, errors: &mut Errors) {{}}\n    // fn before_save(&mut self) -> noolara::Result<()> {{ Ok(()) }}\n}}\n"
-    ));
-    let refs: Vec<&Field> = fields.iter().filter(|f| f.is_reference()).collect();
-    if !refs.is_empty() {
-        out.push_str(&format!("\nimpl {class} {{\n"));
-        for f in refs {
-            let parent = camelize(&f.name);
-            out.push_str(&format!(
-                "    /// `belongs_to :{0}`\n    pub async fn {0}(&self, db: &Db) -> noolara::Result<Option<super::{1}>> {{\n        self.belongs_to::<super::{1}>(db, self.{0}_id).await\n    }}\n",
-                f.name, parent
-            ));
+        if f.is_reference() {
+            out.push_str(&format!("    pub {}: BelongsTo<{}>,\n", f.name, camelize(&f.name)));
         }
-        out.push_str("}\n");
     }
+    out.push_str(&format!("    pub created_at: DateTime<Utc>,\n    pub updated_at: DateTime<Utc>,\n}}\n\nimpl Model for {class} {{}}\n"));
     out
 }
+
+const DIGEST_FIELDS: &str = r#"    #[serde(skip)]
+    pub %%name%%_digest: String,
+    /// Not saved itself: `%%name%%_digest` is made of it.
+    #[model(attribute)]
+    #[serde(skip)]
+    #[validates(presence, on = "create")]
+    #[validates(length(min = 8, max = 72), confirmation, allow_blank)]
+    pub %%name%%: Option<String>,
+    #[model(attribute)]
+    #[serde(skip)]
+    pub %%name%%_confirmation: Option<String>,
+"#;
 
 fn model(g: &Gen, name: &str, fields: &[Field]) -> Result<()> {
     let class = camelize(&singularize(name));
@@ -516,7 +528,7 @@ fn %%singular%%_params(c: &Context) -> noolara::Result<Params> {
 impl Resource for %%Plural%%Controller {
     /// GET /%%plural%%
     async fn index(c: Context) -> noolara::Result<Response> {
-        let %%plural%% = %%Class%%::query().order_desc("id").load(c.db()?).await?;
+        let %%plural%% = %%Class%%::query().order_desc("id").all(c.db()?).await?;
         c.respond_to()
             .html(|| c.render("%%plural%%/index", context! { %%plural%% => &%%plural%% }))
             .json(|| c.json(&%%plural%%))
@@ -822,7 +834,7 @@ pub async fn current_user(c: &Context) -> noolara::Result<Option<User>> {
         return Ok(Some(user));
     }
     let Some(id) = c.session_get::<i64>("user_id") else { return Ok(None) };
-    match User::query().where_eq("id", id).first(c.db()?).await? {
+    match User::find_by(c.db()?, "id", id).await? {
         Some(user) => {
             c.set_local(user.clone());
             c.assign("current_user", &user);
@@ -845,7 +857,7 @@ pub async fn require_authentication(c: &Context) -> noolara::Result<User> {
 
 pub fn start_session(c: &Context, user: &User) {
     c.reset_session();
-    c.session_set("user_id", user.id);
+    c.session_set("user_id", &user.id);
 }
 
 pub fn terminate_session(c: &Context) {
@@ -861,39 +873,17 @@ pub fn after_authentication_url(c: &Context) -> String {
 
 const AUTH_USER_MODEL: &str = r#"use noolara::prelude::*;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Model)]
+#[derive(Model, Debug, Clone, Default, Serialize)]
 pub struct User {
-    pub id: Option<i64>,
+    pub id: Id,
     #[validates(presence, email, uniqueness(case_sensitive = false))]
+    #[normalizes(strip, downcase)]
     pub email_address: String,
-    #[serde(skip_serializing, default)]
-    pub password_digest: Option<String>,
-    /// Virtual attributes: `password` sets `password_digest` (has_secure_password).
-    #[model(attribute)]
-    #[serde(skip)]
-    #[validates(confirmation)]
-    pub password: Option<String>,
-    #[model(attribute)]
-    #[serde(skip)]
-    pub password_confirmation: Option<String>,
-    pub created_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
+%%password%%    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
-impl noolara::record::Model for User {
-    fn before_validation(&mut self) {
-        self.email_address = self.email_address.trim().to_lowercase();
-    }
-
-    fn validate(&self, errors: &mut Errors) {
-        if self.password_digest.is_none() {
-            errors.add("password", "can't be blank");
-        }
-        if self.password.as_ref().is_some_and(|p| p.chars().count() < 8) {
-            errors.add("password", "is too short (minimum is 8 characters)");
-        }
-    }
-}
+impl Model for User {}
 "#;
 
 const SESSIONS_CONTROLLER: &str = r#"use crate::controllers::authentication::{after_authentication_url, start_session, terminate_session};
@@ -916,15 +906,14 @@ impl Resource for SessionsController {
         if c.rate_limit(10, 3.minutes()).is_err() {
             return Ok(c.redirect_to("/session/new").alert("Try again later."));
         }
-        let email = c.param("email_address").unwrap_or_default().trim().to_lowercase();
+        let email = c.param("email_address").unwrap_or_default();
         let password = c.param("password").unwrap_or_default();
-        let user = User::find_by(c.db()?, "email_address", email).await?;
-        match user {
-            Some(user) if user.authenticate(&password) => {
+        match User::authenticate_by(c.db()?, "email_address", email, &password).await? {
+            Some(user) => {
                 start_session(&c, &user);
                 Ok(c.redirect_to(after_authentication_url(&c)))
             }
-            _ => Ok(c.redirect_to("/session/new").alert("Try another email address or password.")),
+            None => Ok(c.redirect_to("/session/new").alert("Try another email address or password.")),
         }
     }
 
@@ -1024,7 +1013,8 @@ const REGISTRATIONS_VIEW: &str = r#"{{ provide('title', 'Sign up') }}
 "#;
 
 fn authentication(g: &Gen) -> Result<()> {
-    g.create("src/models/user.rs", AUTH_USER_MODEL)?;
+    let password = fill(DIGEST_FIELDS, &[("name", "password")]);
+    g.create("src/models/user.rs", &fill(AUTH_USER_MODEL, &[("password", &password)]))?;
     g.append_line("src/models/mod.rs", "pub mod user;")?;
     g.append_line("src/models/mod.rs", "pub use user::User;")?;
     write_migration(
@@ -1096,12 +1086,13 @@ pub fn new_app(dir: &Path, opts: &NewOptions) -> Result<()> {
             format!("mysql://root@localhost/{crate_name}_test"),
             String::new(),
         ),
-        _ => (
+        "sqlite" | "sqlite3" => (
             "sqlite",
             "sqlite://db/development.sqlite3".to_string(),
             "sqlite::memory:".to_string(),
             "sqlite://storage/production.sqlite3".to_string(),
         ),
+        other => return Err(Error::msg(format!("unknown database `{other}`: use sqlite, postgresql or mysql"))),
     };
     let noolara_dep = match &opts.noolara_path {
         Some(p) => format!("{{ path = \"{p}\", features = [\"{feature}\"] }}"),
@@ -1374,7 +1365,7 @@ mod tests {
         assert_eq!(f.table_line(), "t.string(\"email\").unique();");
         let r = Field::parse("user:references").unwrap();
         assert_eq!(r.column(), "user_id");
-        assert_eq!(r.rust_type(), "Option<i64>");
+        assert_eq!(r.rust_type(), "i64");
         assert_eq!(Field::parse("password:digest").unwrap().column(), "password_digest");
         assert!(Field::parse("x:wat").is_err());
         assert_eq!(Field::parse("title").unwrap().kind, "string");

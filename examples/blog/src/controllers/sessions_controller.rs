@@ -18,15 +18,14 @@ impl Resource for SessionsController {
         if c.rate_limit(10, 3.minutes()).is_err() {
             return Ok(c.redirect_to("/session/new").alert("Try again later."));
         }
-        let email = c.param("email_address").unwrap_or_default().trim().to_lowercase();
+        let email = c.param("email_address").unwrap_or_default();
         let password = c.param("password").unwrap_or_default();
-        let user = User::find_by(c.db()?, "email_address", email).await?;
-        match user {
-            Some(user) if user.authenticate(&password) => {
+        match User::authenticate_by(c.db()?, "email_address", email, &password).await? {
+            Some(user) => {
                 start_session(&c, &user);
                 Ok(c.redirect_to(after_authentication_url(&c)))
             }
-            _ => Ok(c.redirect_to("/session/new").alert("Try another email address or password.")),
+            None => Ok(c.redirect_to("/session/new").alert("Try another email address or password.")),
         }
     }
 

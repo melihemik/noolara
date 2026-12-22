@@ -111,6 +111,7 @@ impl DatabaseConfig {
             max_connections: self.pool,
             acquire_timeout: Duration::from_secs(self.checkout_timeout.max(1)),
             idle_timeout: (self.idle_timeout > 0).then(|| Duration::from_secs(self.idle_timeout)),
+            ..Default::default()
         }
     }
 }

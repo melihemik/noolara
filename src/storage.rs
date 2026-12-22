@@ -193,12 +193,12 @@ impl Storage {
 
     /// Typed helpers taking a model.
     pub async fn attach_to<M: ModelSchema>(&self, db: &Db, record: &M, name: &str, blob: &Blob) -> Result<()> {
-        let id = record.id().ok_or_else(|| Error::msg("cannot attach to an unsaved record"))?;
+        let id = record.id_value().as_i64().ok_or_else(|| Error::msg("cannot attach to an unsaved record"))?;
         self.attach_one(db, M::model_name(), id, name, blob).await
     }
 
     pub async fn attachment_of<M: ModelSchema>(&self, db: &Db, record: &M, name: &str) -> Result<Option<Blob>> {
-        match record.id() {
+        match record.id_value().as_i64() {
             Some(id) => self.attached_one(db, M::model_name(), id, name).await,
             None => Ok(None),
         }

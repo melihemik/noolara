@@ -4,22 +4,30 @@
 //! they can also be used directly from a custom `Model::validate`.
 
 use super::errors::Errors;
+use super::key::Id;
+use super::value::{Json, ToValue, Value};
 use crate::support::Blank;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use std::cmp::Ordering;
+use uuid::Uuid;
 
-impl Blank for DateTime<Utc> {
+macro_rules! never_blank {
+    ($($t:ty),*) => {$(
+        impl Blank for $t { fn is_blank(&self) -> bool { false } }
+    )*};
+}
+never_blank!(DateTime<Utc>, NaiveDateTime, NaiveDate, NaiveTime, Decimal, Uuid);
+
+impl<K> Blank for Id<K> {
     fn is_blank(&self) -> bool {
-        false
+        self.is_none()
     }
 }
-impl Blank for NaiveDateTime {
+impl<T: Blank> Blank for Json<T> {
     fn is_blank(&self) -> bool {
-        false
-    }
-}
-impl Blank for NaiveDate {
-    fn is_blank(&self) -> bool {
-        false
+        self.0.is_blank()
     }
 }
 
@@ -69,6 +77,11 @@ macro_rules! numeric {
 }
 numeric!(i8, i16, i32, i64, u8, u16, u32, u64, isize, usize, f32, f64);
 
+impl Numeric for Decimal {
+    fn as_number(&self) -> NumberValue {
+        self.to_f64().map_or(NumberValue::NotANumber, NumberValue::Number)
+    }
+}
 impl Numeric for String {
     fn as_number(&self) -> NumberValue {
         if self.trim().is_empty() {
@@ -114,7 +127,7 @@ macro_rules! as_text {
         impl AsText for $t { fn as_text(&self) -> Option<String> { Some(self.to_string()) } }
     )*};
 }
-as_text!(i8, i16, i32, i64, u8, u16, u32, u64, isize, usize, f32, f64, bool, char);
+as_text!(i8, i16, i32, i64, u8, u16, u32, u64, isize, usize, f32, f64, bool, char, Decimal, Uuid, NaiveDate);
 
 /// Options for a `length` validation.
 #[derive(Debug, Default, Clone)]
@@ -143,104 +156,101 @@ pub struct NumericalityOptions {
 /// `validates :attr, presence: true`
 pub fn presence<T: Blank + ?Sized>(errors: &mut Errors, attr: &str, value: &T, message: Option<&str>) {
     if value.is_blank() {
-        errors.add_kind(attr, "blank", message.unwrap_or("can't be blank"));
+        errors.report(attr, "blank", message, &[]);
     }
 }
 
 /// `validates :attr, absence: true`
 pub fn absence<T: Blank + ?Sized>(errors: &mut Errors, attr: &str, value: &T, message: Option<&str>) {
     if value.is_present() {
-        errors.add_kind(attr, "present", message.unwrap_or("must be blank"));
+        errors.report(attr, "present", message, &[]);
     }
 }
 
-/// `validates :attr, length: { minimum:, maximum:, is: }`
-pub fn length<T: Length + ?Sized>(errors: &mut Errors, attr: &str, value: &T, opts: &LengthOptions) {
-    let Some(len) = value.length() else {
-        if let Some(min) = opts.min.filter(|m| *m > 0) {
-            errors.add_kind(attr, "too_short", opts.message.map(String::from).unwrap_or_else(|| too_short(min)));
+/// `validates :attr, length: { minimum:, maximum:, is: }`. A missing value counts as empty.
+pub fn length<T: Length + ?Sized>(errors: &mut Errors, attr: &str, value: &T, options: &LengthOptions) {
+    let length = value.length();
+    let mut check = |kind: &str, limit: Option<usize>, fails: fn(usize, usize) -> bool| {
+        if let Some(limit) = limit
+            && fails(length.unwrap_or(0), limit)
+        {
+            errors.report(attr, kind, options.message, &[("count", &limit.to_string())]);
         }
-        return;
     };
-    if let Some(min) = opts.min
-        && len < min
-    {
-        errors.add_kind(attr, "too_short", opts.message.map(String::from).unwrap_or_else(|| too_short(min)));
-    }
-    if let Some(max) = opts.max
-        && len > max
-    {
-        let msg = format!("is too long (maximum is {max} {})", if max == 1 { "character" } else { "characters" });
-        errors.add_kind(attr, "too_long", opts.message.map(String::from).unwrap_or(msg));
-    }
-    if let Some(is) = opts.is
-        && len != is
-    {
-        let msg = format!("is the wrong length (should be {is} {})", if is == 1 { "character" } else { "characters" });
-        errors.add_kind(attr, "wrong_length", opts.message.map(String::from).unwrap_or(msg));
-    }
-}
-
-fn too_short(min: usize) -> String {
-    format!("is too short (minimum is {min} {})", if min == 1 { "character" } else { "characters" })
-}
-
-fn fmt_num(n: f64) -> String {
-    if n.fract() == 0.0 { format!("{}", n as i64) } else { n.to_string() }
+    check("too_short", options.min, |length, min| length < min);
+    check("too_long", options.max, |length, max| length > max);
+    check("wrong_length", options.is, |length, is| length != is);
 }
 
 /// `validates :attr, numericality: { ... }`
-pub fn numericality<T: Numeric + ?Sized>(errors: &mut Errors, attr: &str, value: &T, opts: &NumericalityOptions) {
+pub fn numericality<T: Numeric + ?Sized>(errors: &mut Errors, attr: &str, value: &T, options: &NumericalityOptions) {
     let n = match value.as_number() {
         NumberValue::Absent => return,
-        NumberValue::NotANumber => {
-            errors.add_kind(attr, "not_a_number", opts.message.unwrap_or("is not a number"));
-            return;
-        }
+        NumberValue::NotANumber => return errors.report(attr, "not_a_number", options.message, &[]),
         NumberValue::Number(n) => n,
     };
-    let mut fail = |kind: &str, msg: String| {
-        errors.add_kind(attr, kind, opts.message.map(String::from).unwrap_or(msg));
+    if options.only_integer && n.fract() != 0.0 {
+        return errors.report(attr, "not_an_integer", options.message, &[]);
+    }
+    let limits: [(&str, Option<f64>, fn(&f64, &f64) -> bool); 6] = [
+        ("greater_than", options.greater_than, f64::gt),
+        ("greater_than_or_equal_to", options.greater_than_or_equal_to, f64::ge),
+        ("less_than", options.less_than, f64::lt),
+        ("less_than_or_equal_to", options.less_than_or_equal_to, f64::le),
+        ("equal_to", options.equal_to, f64::eq),
+        ("other_than", options.other_than, f64::ne),
+    ];
+    for (kind, limit, holds) in limits {
+        if let Some(limit) = limit.filter(|limit| !holds(&n, limit)) {
+            errors.report(attr, kind, options.message, &[("count", &limit.to_string())]);
+        }
+    }
+    for (kind, wanted, remainder) in [("odd", options.odd, 1), ("even", options.even, 0)] {
+        if wanted && (n as i64).rem_euclid(2) != remainder {
+            errors.report(attr, kind, options.message, &[]);
+        }
+    }
+}
+
+/// `validates :end_date, comparison: { greater_than: :start_date }`. `kind` is one of the names
+/// `greater_than`, `greater_than_or_equal_to`, `less_than`, `less_than_or_equal_to`, `equal_to`
+/// and `other_than`. Skipped if one of the values is missing.
+pub fn comparison<A: ToValue + ?Sized, B: ToValue + ?Sized>(
+    errors: &mut Errors,
+    attr: &str,
+    kind: &str,
+    value: &A,
+    other: &B,
+    message: Option<&str>,
+) {
+    let (value, other) = (value.to_value(), other.to_value());
+    let Some(order) = compare(&value, &other) else { return };
+    let holds = match kind {
+        "greater_than" => order.is_gt(),
+        "greater_than_or_equal_to" => order.is_ge(),
+        "less_than" => order.is_lt(),
+        "less_than_or_equal_to" => order.is_le(),
+        "equal_to" => order.is_eq(),
+        _ => order.is_ne(),
     };
-    if opts.only_integer && n.fract() != 0.0 {
-        fail("not_an_integer", "must be an integer".into());
-        return;
+    if !holds {
+        errors.report(attr, kind, message, &[("count", &other.to_string())]);
     }
-    if let Some(x) = opts.greater_than
-        && n <= x
-    {
-        fail("greater_than", format!("must be greater than {}", fmt_num(x)));
-    }
-    if let Some(x) = opts.greater_than_or_equal_to
-        && n < x
-    {
-        fail("greater_than_or_equal_to", format!("must be greater than or equal to {}", fmt_num(x)));
-    }
-    if let Some(x) = opts.less_than
-        && n >= x
-    {
-        fail("less_than", format!("must be less than {}", fmt_num(x)));
-    }
-    if let Some(x) = opts.less_than_or_equal_to
-        && n > x
-    {
-        fail("less_than_or_equal_to", format!("must be less than or equal to {}", fmt_num(x)));
-    }
-    if let Some(x) = opts.equal_to
-        && n != x
-    {
-        fail("equal_to", format!("must be equal to {}", fmt_num(x)));
-    }
-    if let Some(x) = opts.other_than
-        && n == x
-    {
-        fail("other_than", format!("must be other than {}", fmt_num(x)));
-    }
-    if opts.odd && (n as i64) % 2 == 0 {
-        fail("odd", "must be odd".into());
-    }
-    if opts.even && (n as i64) % 2 != 0 {
-        fail("even", "must be even".into());
+}
+
+fn compare(a: &Value, b: &Value) -> Option<Ordering> {
+    match (a, b) {
+        (Value::Null, _) | (_, Value::Null) => None,
+        (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
+        (Value::Decimal(a), Value::Decimal(b)) => Some(a.cmp(b)),
+        (Value::DateTime(a), Value::DateTime(b)) => Some(a.cmp(b)),
+        (Value::DateTime(a), Value::Date(b)) => Some(a.date_naive().cmp(b)),
+        (Value::Date(a), Value::DateTime(b)) => Some(a.cmp(&b.date_naive())),
+        (Value::Date(a), Value::Date(b)) => Some(a.cmp(b)),
+        (Value::Time(a), Value::Time(b)) => Some(a.cmp(b)),
+        (Value::Text(a), Value::Text(b)) => Some(a.cmp(b)),
+        (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
+        _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
     }
 }
 
@@ -249,7 +259,7 @@ pub fn format<T: AsText + ?Sized>(errors: &mut Errors, attr: &str, value: &T, re
     if let Some(s) = value.as_text()
         && !re.is_match(&s)
     {
-        errors.add_kind(attr, "invalid", message.unwrap_or("is invalid"));
+        errors.report(attr, "invalid", message, &[("value", &s)]);
     }
 }
 
@@ -261,7 +271,7 @@ pub fn inclusion<T: AsText + ?Sized>(errors: &mut Errors, attr: &str, value: &T,
     if let Some(s) = value.as_text()
         && !list.contains(&s.as_str())
     {
-        errors.add_kind(attr, "inclusion", message.unwrap_or("is not included in the list"));
+        errors.report(attr, "inclusion", message, &[("value", &s)]);
     }
 }
 
@@ -270,15 +280,14 @@ pub fn exclusion<T: AsText + ?Sized>(errors: &mut Errors, attr: &str, value: &T,
     if let Some(s) = value.as_text()
         && list.contains(&s.as_str())
     {
-        errors.add_kind(attr, "exclusion", message.unwrap_or("is reserved"));
+        errors.report(attr, "exclusion", message, &[("value", &s)]);
     }
 }
 
-/// `validates :terms, acceptance: true`
+/// `validates :terms, acceptance: true`. `None` stands for a form without the question.
 pub fn acceptance<T: AsText + ?Sized>(errors: &mut Errors, attr: &str, value: &T, message: Option<&str>) {
-    let accepted = matches!(value.as_text().as_deref(), Some("true" | "1" | "yes" | "on"));
-    if !accepted {
-        errors.add_kind(attr, "accepted", message.unwrap_or("must be accepted"));
+    if !matches!(value.as_text().as_deref(), None | Some("true" | "1" | "yes" | "on")) {
+        errors.report(attr, "accepted", message, &[]);
     }
 }
 
@@ -290,19 +299,17 @@ pub fn confirmation<T: AsText + ?Sized, U: AsText + ?Sized>(
     confirmation: &U,
     message: Option<&str>,
 ) {
-    let c = confirmation.as_text();
-    if c.is_some() && value.as_text() != c {
-        errors.add_kind(
-            &format!("{attr}_confirmation"),
-            "confirmation",
-            message.map(String::from).unwrap_or_else(|| format!("doesn't match {}", crate::support::humanize(attr))),
-        );
+    let confirmation = confirmation.as_text();
+    if confirmation.is_some() && value.as_text() != confirmation {
+        let attribute = errors.human_attribute_name(attr);
+        errors.report(&format!("{attr}_confirmation"), "confirmation", message, &[("attribute", &attribute)]);
     }
 }
 
 /// Declared uniqueness constraint, checked against the database on save.
 #[derive(Debug, Clone)]
 pub struct UniquenessRule {
+    pub attribute: &'static str,
     pub column: &'static str,
     pub scope: &'static [&'static str],
     pub case_sensitive: bool,
@@ -328,7 +335,11 @@ mod tests {
         format(&mut e, "email2", &"a@b.co".to_string(), &re, None);
         inclusion(&mut e, "size", &"xl".to_string(), &["s", "m"], None);
         acceptance(&mut e, "terms", &false, None);
+        acceptance(&mut e, "terms", &None::<bool>, None);
         confirmation(&mut e, "password", &"a".to_string(), &Some("b".to_string()), None);
+        comparison(&mut e, "ends", "greater_than", &3, &4.5, None);
+        comparison(&mut e, "ends", "greater_than", &3, &None::<i64>, None);
+        comparison(&mut e, "day", "less_than", &NaiveDate::MAX, &NaiveDate::from_ymd_opt(2026, 1, 2), None);
         assert_eq!(
             e.full_messages(),
             vec![
@@ -342,6 +353,8 @@ mod tests {
                 "Size is not included in the list",
                 "Terms must be accepted",
                 "Password confirmation doesn't match Password",
+                "Ends must be greater than 4.5",
+                "Day must be less than 2026-01-02",
             ]
         );
     }

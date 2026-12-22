@@ -24,7 +24,7 @@ use crate::i18n::I18n;
 use crate::record::{Db, Migration};
 use crate::routing::{BoxFuture, Handler, RouteTable, Router};
 use crate::security::{KeyGenerator, MessageEncryptor, MessageVerifier};
-use crate::support::escape_html;
+use crate::support::{current, escape_html};
 use crate::view::ViewEngine;
 use serde_json::{Map, Value};
 use std::any::{Any, TypeId};
@@ -347,9 +347,15 @@ impl App {
     /// Run `db/seeds`.
     pub async fn seed(&self) -> Result<()> {
         match &self.0.seeds {
-            Some(f) => f(self.clone()).await,
+            Some(f) => self.scope(f(self.clone())).await,
             None => Ok(()),
         }
+    }
+
+    /// Run something with the application's translations and room for values in
+    /// [`current`], as requests and jobs do.
+    pub async fn scope<F: Future>(&self, future: F) -> F::Output {
+        current::scope_with(self.0.i18n.clone(), self.i18n().default_locale().to_string(), future).await
     }
 
     /// A migrator over the app's migrations plus the framework's own tables
@@ -368,7 +374,11 @@ impl App {
     }
 
     /// Dispatch a request through the full stack and return the response.
-    pub async fn handle(&self, mut request: Request) -> Response {
+    pub async fn handle(&self, request: Request) -> Response {
+        self.scope(self.dispatch(request)).await
+    }
+
+    async fn dispatch(&self, mut request: Request) -> Response {
         let started = Instant::now();
         let config = self.config();
 

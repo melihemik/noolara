@@ -1,27 +1,18 @@
+use super::Comment;
 use noolara::prelude::*;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Model)]
+#[derive(Model, Debug, Clone, Default, Serialize)]
 pub struct Post {
-    pub id: Option<i64>,
+    pub id: Id,
     #[validates(presence, length(max = 120))]
+    #[normalizes(squish)]
     pub title: String,
     pub body: String,
     pub published: bool,
-    pub created_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
+    #[has_many(dependent = "destroy", scope = |comments| comments.order("comments.id"))]
+    pub comments: HasMany<Comment>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
-impl noolara::record::Model for Post {
-    /// `has_many :comments, dependent: :destroy`
-    async fn destroy_dependents(&self, db: &Db) -> noolara::Result<()> {
-        self.comments().delete_all(db).await?;
-        Ok(())
-    }
-}
-
-impl Post {
-    /// `has_many :comments`
-    pub fn comments(&self) -> Query<super::Comment> {
-        self.has_many::<super::Comment>("post_id").order_asc("id")
-    }
-}
+impl Model for Post {}

@@ -54,8 +54,8 @@ cargo run --example ping_api --features mongodb  # real MongoDB ping
 | `rails new`, `rails generate` | `noolara new`, `noolara g model/migration/controller/scaffold/resource/mailer/job/channel/authentication` |
 | `config/routes.rb` | `Router`: `resources`, `resource`, `namespace`, `scope`, `member`, `collection`, `root`, `redirect`, constraints, named route helpers |
 | ActionController | `Controller` + `Resource` traits, `before_action`/`after_action`/`rescue_from`, `respond_to`, strong params (`require`/`permit`/`expect`), `rate_limit` |
-| ActiveRecord | `#[derive(Model)]`, `Query` builder, validations, callbacks, associations, eager loading, scopes, pagination, transactions, `has_secure_password`, enums (`db_enum!`) |
-| Migrations | `Migration` trait + `Schema` DSL, `db:migrate`, `db:rollback`, `db:migrate:status` (SQLite, PostgreSQL, MySQL) |
+| ActiveRecord | `#[derive(Model)]` with associations (`belongs_to`, `has_many`, `has_one`, many-to-many, polymorphic, through), dependents, counter caches, nested attributes, `Query` builder, eager loading, validations, normalizations, callbacks, dirty tracking, optimistic locking, single table inheritance, transactions, `has_secure_password`, enums (`db_enum!`) |
+| Migrations | Reversible `Migration`s with the `Schema` DSL (tables, columns, indexes, foreign keys, checks), `db:migrate`, `db:rollback`, `db:migrate:status` (SQLite, PostgreSQL, MySQL) |
 | ActionView | Jinja-style templates (minijinja): layouts, partials, collections, `content_for`/`provide`, `form_with`, `link_to`, `button_to`, asset tags, number/text/date helpers |
 | Sessions, flash, cookies | Encrypted cookie session, `flash`/`flash.now`, signed and encrypted cookies |
 | Security | CSRF tokens, host authorization, `force_ssl`, HSTS, CSP, parameter filtering, Argon2 passwords |
@@ -75,26 +75,27 @@ cargo run --example ping_api --features mongodb  # real MongoDB ping
 ```rust
 use noolara::prelude::*;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Model)]
+#[derive(Model, Debug, Clone, Default, Serialize)]
 pub struct Post {
-    pub id: Option<i64>,
+    pub id: Id,
     #[validates(presence, length(max = 120), uniqueness(case_sensitive = false))]
+    #[normalizes(squish)]
     pub title: String,
     pub body: String,
-    pub user_id: Option<i64>,
-    pub created_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub published: bool,
+    pub user_id: i64,
+    #[belongs_to(counter_cache, touch)]
+    pub user: BelongsTo<User>,
+    #[has_many(dependent = "destroy")]
+    pub comments: HasMany<Comment>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
-impl noolara::record::Model for Post {
-    fn before_validation(&mut self) {
-        self.title = self.title.trim().to_string();
-    }
-}
-
-impl Post {
-    pub fn comments(&self) -> Query<Comment> {
-        self.has_many::<Comment>("post_id")
+impl Model for Post {
+    async fn after_create_commit(&self, _db: &Db) -> noolara::Result<()> {
+        log::info!("{} was published", self.title);
+        Ok(())
     }
 }
 
@@ -107,7 +108,8 @@ impl Migration for CreatePosts {
         s.create_table("posts", |t| {
             t.string("title").not_null().unique();
             t.text("body");
-            t.references("user").foreign_key("users");
+            t.boolean("published").not_null().default(false);
+            t.references("user").not_null().foreign_key("users");
             t.timestamps();
         });
     }
@@ -115,16 +117,18 @@ impl Migration for CreatePosts {
 ```
 
 ```rust
-let db = c.db()?;
 let recent = Post::query()
     .where_eq("published", true)
-    .where_like("title", "%rust%")
+    .where_contains("title", "rust")
+    .includes("user, comments")
     .order_desc("created_at")
     .paginate(db, 1, 20)
     .await?;
 let mut post = Post::find(db, 1).await?;
-post.update(db, &params).await?;          // validations + callbacks
-let total = Post::query().where_not_null("user_id").count(db).await?;
+post.update(db, &params).await?;                    // validations + callbacks
+let latest = post.comments().order_desc("id").limit(5).all(db).await?;
+let author = post.user(db).await?;
+let per_user: Vec<(i64, i64)> = Post::query().count_by(db, "user_id").await?;
 db.transaction(|tx| async move { /* ... */ Ok(()) }).await?;
 ```
 
@@ -154,7 +158,7 @@ impl Controller for PostsController {
 
 impl Resource for PostsController {
     async fn index(c: Context) -> noolara::Result<Response> {
-        let posts = Post::query().order_desc("id").load(c.db()?).await?;
+        let posts = Post::query().order_desc("id").all(c.db()?).await?;
         c.respond_to()
             .html(|| c.render("posts/index", context! { posts => &posts }))
             .json(|| c.json(&posts))

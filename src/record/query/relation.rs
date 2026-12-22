@@ -1,0 +1,456 @@
+//! The untyped half of a [`Query`](super::Query): its clauses and their rendering as SQL.
+
+use super::sql::{Condition, Expr, Join, JoinValue, Order, OrderBy, Sql};
+use crate::error::{Error, Result};
+use crate::record::associations::{Association, AssociationKind, Link, Through};
+use crate::record::db::{Db, Dialect, Row};
+use crate::record::value::Value;
+
+/// A common table expression (`WITH name AS (...)`).
+#[derive(Debug, Clone)]
+pub(crate) enum With {
+    Query(String, Box<Relation>),
+    Raw(String, String, Vec<Value>, bool),
+}
+
+/// How the records of a collection (`post.comments`) are connected to the record it belongs to.
+#[derive(Debug, Clone)]
+pub(crate) enum Owner {
+    /// Columns of theirs hold its key (and its type, if the association is polymorphic).
+    Columns(Vec<String>),
+    /// Rows of a join table.
+    Link(Link),
+}
+
+#[derive(Clone)]
+pub(crate) struct Relation {
+    pub table: String,
+    pub primary_key: &'static str,
+    /// The table's columns, when known: they are qualified with the table's name.
+    pub columns: &'static [&'static str],
+    pub associations: fn() -> &'static [Association],
+    /// Convert a value to the type of a column's field.
+    pub cast: fn(&str, Value) -> Result<Value>,
+    pub with: Vec<With>,
+    pub select: Vec<Expr>,
+    pub distinct: bool,
+    pub from: Option<Box<Relation>>,
+    pub joins: Vec<Join>,
+    pub conditions: Vec<Condition>,
+    pub group: Vec<Expr>,
+    pub having: Vec<Condition>,
+    pub order: Vec<Order>,
+    pub limit: Option<u64>,
+    pub offset: Option<u64>,
+    pub lock: Option<String>,
+    pub comments: Vec<String>,
+    /// Associations to load with the records.
+    pub includes: Vec<String>,
+    pub owner: Option<Owner>,
+    /// A mistake made while building the query, reported when it runs.
+    pub error: Option<String>,
+}
+
+impl std::fmt::Debug for Relation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (sql, params) = self.to_sql(Dialect::Sqlite);
+        write!(f, "{sql} {params:?}")
+    }
+}
+
+impl Relation {
+    pub fn new(table: String, primary_key: &'static str, columns: &'static [&'static str]) -> Self {
+        Relation {
+            table,
+            primary_key,
+            columns,
+            associations: || &[],
+            cast: |_, value| Ok(value),
+            with: Vec::new(),
+            select: Vec::new(),
+            distinct: false,
+            from: None,
+            joins: Vec::new(),
+            conditions: Vec::new(),
+            group: Vec::new(),
+            having: Vec::new(),
+            order: Vec::new(),
+            limit: None,
+            offset: None,
+            lock: None,
+            comments: Vec::new(),
+            includes: Vec::new(),
+            owner: None,
+            error: None,
+        }
+    }
+
+    pub fn fail(&mut self, message: impl Into<String>) {
+        self.error.get_or_insert(message.into());
+    }
+
+    pub fn take_error(&mut self, other: &Relation) {
+        if let Some(message) = &other.error {
+            self.fail(message);
+        }
+    }
+
+    pub fn check(&self) -> Result<()> {
+        self.error.as_ref().map_or(Ok(()), |message| Err(Error::msg(message)))
+    }
+
+    /// Run the query.
+    pub async fn rows(&self, db: &Db) -> Result<Vec<Row>> {
+        self.check()?;
+        let (sql, params) = self.to_sql(db.dialect());
+        db.fetch_all(&sql, &params).await
+    }
+
+    /// `title` becomes `posts.title` when it is a known column, so joins don't make it ambiguous.
+    pub fn resolve(&self, column: &str) -> String {
+        if self.columns.contains(&column) { format!("{}.{column}", self.table) } else { column.to_string() }
+    }
+
+    pub fn primary_key_column(&self) -> String {
+        format!("{}.{}", self.table, self.primary_key)
+    }
+
+    /// The name of one of this table's own columns, given either way (`title`, `posts.title`).
+    pub fn own_column<'a>(&self, column: &'a str) -> Option<&'a str> {
+        let name = match column.rsplit_once('.') {
+            Some((table, name)) if table == self.table => name,
+            Some(_) => return None,
+            None => column,
+        };
+        self.columns.contains(&name).then_some(name)
+    }
+
+    /// A value in the type of the column; `None` for text that isn't one (`id = 'abc'`).
+    pub fn convert(&self, column: &str, value: Value) -> Option<Value> {
+        match self.own_column(column) {
+            Some(name) if !value.is_null() => match (self.cast)(name, value.clone()) {
+                Ok(value) => Some(value),
+                Err(_) if matches!(value, Value::Text(_)) => None,
+                Err(_) => Some(value),
+            },
+            _ => Some(value),
+        }
+    }
+
+    pub fn compare(&self, column: &str, op: &'static str, value: Value) -> Condition {
+        match self.convert(column, value) {
+            Some(value) => Condition::Compare { column: self.resolve(column), op, value },
+            // Everything that has a value differs from something it can't be.
+            None if op == "!=" => Condition::Compare { column: self.resolve(column), op, value: Value::Null },
+            None => Condition::Never,
+        }
+    }
+
+    pub fn compare_list(&self, column: &str, values: impl Iterator<Item = Value>, negated: bool) -> Condition {
+        let values = values.filter_map(|v| self.convert(column, v)).collect();
+        Condition::In { column: self.resolve(column), values, negated }
+    }
+
+    /// Parse the columns of a SELECT or GROUP BY list.
+    pub fn expressions(&self, list: &str) -> Vec<Expr> {
+        let resolve = |e| match e {
+            Expr::Column(name) => Expr::Column(self.resolve(&name)),
+            raw => raw,
+        };
+        Expr::parse(list).into_iter().map(resolve).collect()
+    }
+
+    pub fn push_order(&mut self, mut order: Order) {
+        if let OrderBy::Column(name) | OrderBy::Values(name, _) = &mut order.by {
+            *name = self.resolve(name);
+        }
+        self.order.push(order);
+    }
+
+    /// Use another query inside of this one.
+    pub fn nest(&mut self, mut query: Relation) -> Box<Relation> {
+        self.take_error(&query);
+        query.includes.clear();
+        Box::new(query)
+    }
+
+    /// Use another query as a list of values: its primary keys unless it selects something.
+    pub fn nest_keys(&mut self, mut query: Relation) -> Box<Relation> {
+        if query.select.is_empty() {
+            query.select.push(Expr::Column(query.primary_key_column()));
+        }
+        if query.limit.is_none() && query.offset.is_none() {
+            query.order.clear();
+        }
+        self.nest(query)
+    }
+
+    /// Whether there is an associated record, as a condition on the primary key.
+    pub fn associated(&mut self, path: &str, missing: bool) -> Condition {
+        let mut keys = Relation { associations: self.associations, ..Relation::new(self.table.clone(), self.primary_key, self.columns) };
+        keys.join_association(path, false);
+        Condition::InQuery { column: self.primary_key_column(), query: self.nest_keys(keys), negated: missing }
+    }
+
+    pub fn merge(&mut self, other: Relation) {
+        self.take_error(&other);
+        self.conditions.retain(|c| c.column().is_none_or(|column| !other.conditions.iter().any(|o| o.column() == Some(column))));
+        self.conditions.extend(other.conditions);
+        self.joins.extend(other.joins.into_iter().filter(|j| !self.joins.contains(j)).collect::<Vec<_>>());
+        self.with.extend(other.with);
+        self.group.extend(other.group);
+        self.having.extend(other.having);
+        self.order.extend(other.order);
+        self.distinct |= other.distinct;
+        self.limit = other.limit.or(self.limit);
+        self.offset = other.offset.or(self.offset);
+        self.lock = other.lock.or(self.lock.take());
+        self.comments.extend(other.comments);
+        if self.table == other.table {
+            self.select.extend(other.select);
+            self.includes.extend(other.includes);
+        }
+    }
+
+    /// Whether the query reads from the table.
+    pub fn reads(&self, table: &str) -> bool {
+        self.table == table
+            || self.from.as_ref().is_some_and(|q| q.reads(table))
+            || self.joins.iter().any(|j| matches!(j, Join::Table { table: t, .. } if t == table))
+            || self.conditions.iter().any(|c| c.reads(table))
+    }
+
+    pub fn to_sql(&self, dialect: Dialect) -> (String, Vec<Value>) {
+        let mut sql = Sql::new(dialect);
+        self.write_select(&mut sql);
+        sql.finish()
+    }
+
+    pub fn write_select(&self, sql: &mut Sql) {
+        self.write_with(sql);
+        sql.push(if self.distinct { "SELECT DISTINCT " } else { "SELECT " });
+        if self.select.is_empty() {
+            sql.name(&self.table).push(".*");
+        } else {
+            sql.list(&self.select, ", ", |sql, e| e.write(sql));
+        }
+        self.write_from(sql);
+        self.write_conditions(sql);
+        if !self.group.is_empty() {
+            sql.push(" GROUP BY ").list(&self.group, ", ", |sql, e| e.write(sql));
+        }
+        if !self.having.is_empty() {
+            sql.push(" HAVING ");
+            Condition::write_all(&self.having, sql);
+        }
+        self.write_order(sql);
+        self.write_limit(sql);
+        if let Some(lock) = self.lock.as_deref().filter(|_| sql.dialect != Dialect::Sqlite) {
+            sql.push(" ").push(lock);
+        }
+        for comment in &self.comments {
+            sql.push(" /* ").push(&comment.replace("*/", "").replace("/*", "").replace('?', "??")).push(" */");
+        }
+    }
+
+    fn write_with(&self, sql: &mut Sql) {
+        if self.with.is_empty() {
+            return;
+        }
+        let recursive = self.with.iter().any(|w| matches!(w, With::Raw(_, _, _, true)));
+        sql.push(if recursive { "WITH RECURSIVE " } else { "WITH " });
+        sql.list(&self.with, ", ", |sql, with| match with {
+            With::Query(name, query) => {
+                sql.name(name).push(" AS (");
+                query.write_select(sql);
+                sql.push(")");
+            }
+            With::Raw(name, raw, params, _) => {
+                sql.name(name).push(" AS (").raw(raw, params).push(")");
+            }
+        });
+        sql.push(" ");
+    }
+
+    fn write_from(&self, sql: &mut Sql) {
+        sql.push(" FROM ");
+        if let Some(from) = &self.from {
+            sql.push("(");
+            from.write_select(sql);
+            sql.push(") AS ");
+        }
+        sql.name(&self.table);
+        for join in &self.joins {
+            sql.push(" ");
+            join.write(sql);
+        }
+    }
+
+    pub fn write_conditions(&self, sql: &mut Sql) {
+        if !self.conditions.is_empty() {
+            sql.push(" WHERE ");
+            Condition::write_all(&self.conditions, sql);
+        }
+    }
+
+    pub fn write_order(&self, sql: &mut Sql) {
+        if !self.order.is_empty() {
+            sql.push(" ORDER BY ").list(&self.order, ", ", |sql, o| o.write(sql));
+        }
+    }
+
+    fn write_limit(&self, sql: &mut Sql) {
+        match (self.limit, self.offset, sql.dialect) {
+            (Some(limit), _, _) => {
+                sql.push(&format!(" LIMIT {limit}"));
+            }
+            // SQLite and MySQL have no OFFSET without a LIMIT.
+            (None, Some(_), Dialect::MySql) => {
+                sql.push(" LIMIT 18446744073709551615");
+            }
+            (None, Some(_), Dialect::Sqlite) => {
+                sql.push(" LIMIT -1");
+            }
+            _ => {}
+        }
+        if let Some(offset) = self.offset {
+            sql.push(&format!(" OFFSET {offset}"));
+        }
+    }
+
+    /// Whether the WHERE clause alone decides which rows are meant. (MySQL refuses to change a
+    /// table that a subquery of the WHERE clause reads.)
+    fn is_plain(&self, dialect: Dialect) -> bool {
+        self.joins.is_empty()
+            && (dialect != Dialect::MySql || !self.conditions.iter().any(|c| c.reads(&self.table)))
+            && self.with.is_empty()
+            && self.from.is_none()
+            && self.group.is_empty()
+            && self.having.is_empty()
+            && self.limit.is_none()
+            && self.offset.is_none()
+    }
+
+    /// The WHERE clause of an UPDATE or DELETE. Everything UPDATE and DELETE can't express (joins,
+    /// LIMIT, GROUP BY, ...) moves into a subquery on the primary key.
+    pub fn write_target(&self, sql: &mut Sql) {
+        if self.is_plain(sql.dialect) {
+            return self.write_conditions(sql);
+        }
+        let mut keys = self.clone();
+        let limited = keys.limit.is_some() || keys.offset.is_some();
+        keys.select = vec![Expr::Column(self.primary_key_column())];
+        keys.comments.clear();
+        keys.lock = None;
+        if !limited {
+            keys.order.clear();
+            // Also makes MySQL materialize the subquery; it refuses to read the table it is
+            // changing otherwise.
+            keys.distinct = keys.group.is_empty();
+        }
+        sql.push(" WHERE ").name(self.primary_key).push(" IN (SELECT ").name(self.primary_key).push(" FROM (");
+        keys.write_select(sql);
+        sql.push(") AS ").name("noolara_target").push(")");
+    }
+
+    /// Order by primary key unless there is an order already.
+    pub fn ensure_order(&mut self) {
+        if self.order.is_empty() {
+            self.order.push(Order::new(OrderBy::Column(self.primary_key_column())));
+        }
+    }
+
+    pub fn reverse_order(&mut self) {
+        self.ensure_order();
+        let reversed: Option<Vec<Order>> = std::mem::take(&mut self.order).into_iter().map(Order::reversed).collect();
+        match reversed {
+            Some(order) => self.order = order,
+            None => self.fail("an order made of raw SQL can't be reversed"),
+        }
+    }
+
+    /// Join a (dotted) path of associations; returns the name the last table goes by.
+    pub fn join_association(&mut self, path: &str, left: bool) -> Option<String> {
+        let mut associations = (self.associations)();
+        let mut owner = Side { name: self.table.clone(), primary_key: self.primary_key };
+        for name in path.split('.') {
+            let Some(association) = associations.iter().find(|a| a.name == name) else {
+                self.fail(format!("there is no association `{name}` to join on `{}`", owner.name));
+                return None;
+            };
+            owner = self.join_one(&owner, association, associations, left)?;
+            associations = (association.target.associations)();
+        }
+        Some(owner.name)
+    }
+
+    fn join_one(&mut self, owner: &Side, association: &Association, siblings: &'static [Association], left: bool) -> Option<Side> {
+        let column = |side: &str, column: &str| format!("{side}.{column}");
+        let owner_key = JoinValue::Column(column(&owner.name, owner.primary_key));
+        let (table, primary_key) = ((association.target.table)(), (association.target.primary_key)());
+        let name = match &association.through {
+            Some(Through::Association { .. }) => {
+                let (via, source) = match association.through_parts(siblings) {
+                    Ok(parts) => parts,
+                    Err(message) => {
+                        self.fail(message);
+                        return None;
+                    }
+                };
+                let hop = self.join_one(owner, via, siblings, left)?;
+                return self.join_one(&hop, source, (via.target.associations)(), left);
+            }
+            Some(Through::Table { table: join_table, target_key }) => {
+                let link = self.join_table(left, join_table, &format!("{}_join", association.name), |link| {
+                    vec![(column(link, &association.foreign_key), owner_key.clone())]
+                });
+                let target_key = JoinValue::Column(column(&link, target_key));
+                self.join_table(left, table, association.name, |t| vec![(column(t, primary_key), target_key.clone())])
+            }
+            None => self.join_table(left, table, association.name, |t| {
+                let mut on = vec![match association.kind {
+                    AssociationKind::BelongsTo => {
+                        (column(t, primary_key), JoinValue::Column(column(&owner.name, &association.foreign_key)))
+                    }
+                    _ => (column(t, &association.foreign_key), owner_key.clone()),
+                }];
+                if let Some((type_column, model)) = &association.polymorphic {
+                    on.push((column(t, type_column), JoinValue::Value(Value::from(*model))));
+                }
+                on
+            }),
+        };
+        Some(Side { name, primary_key })
+    }
+
+    /// Join a table unless the same join is there already, and return the name it goes by. A
+    /// table that is used by another part of the query gets `alias` as its name.
+    fn join_table(&mut self, left: bool, table: &str, alias: &str, on: impl Fn(&str) -> Vec<(String, JoinValue)>) -> String {
+        let taken = self.table == table
+            || self.joins.iter().any(|j| matches!(j, Join::Table { table: t, alias, .. } if alias.as_deref().unwrap_or(t) == table));
+        for (name, new_alias) in [(table, None), (alias, Some(alias.to_string()))] {
+            let conditions = on(name);
+            for join in &mut self.joins {
+                if let Join::Table { left: outer, table: t, alias: a, on } = join
+                    && *t == table
+                    && *a == new_alias
+                    && *on == conditions
+                {
+                    *outer = *outer && left;
+                    return name.to_string();
+                }
+            }
+            if new_alias.is_some() || !taken {
+                self.joins.push(Join::Table { left, table: table.to_string(), alias: new_alias, on: conditions });
+                return name.to_string();
+            }
+        }
+        unreachable!("the aliased join is always added")
+    }
+}
+
+/// One side of a join: the name its table goes by, and its key.
+struct Side {
+    name: String,
+    primary_key: &'static str,
+}

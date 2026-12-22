@@ -1,0 +1,73 @@
+tr:
+  date:
+    formats:
+      default: "%d.%m.%Y"
+      short: "%d %b"
+      long: "%d %B %Y"
+    month_names: [~, Ocak, Şubat, Mart, Nisan, Mayıs, Haziran, Temmuz, Ağustos, Eylül, Ekim, Kasım, Aralık]
+    abbr_month_names: [~, Oca, Şub, Mar, Nis, May, Haz, Tem, Ağu, Eyl, Eki, Kas, Ara]
+    day_names: [Pazar, Pazartesi, Salı, Çarşamba, Perşembe, Cuma, Cumartesi]
+    abbr_day_names: [Paz, Pzt, Sal, Çar, Per, Cum, Cmt]
+  time:
+    formats:
+      default: "%d %B %Y %A %H:%M:%S"
+      short: "%d %b %H:%M"
+      long: "%d %B %Y, %H:%M"
+  datetime:
+    distance_in_words:
+      less_than_x_minutes: {one: 1 dakikadan az, other: "%{count} dakikadan az"}
+      x_minutes: {one: 1 dakika, other: "%{count} dakika"}
+      about_x_hours: {one: 1 saat civarı, other: "%{count} saat civarı"}
+      x_days: {one: 1 gün, other: "%{count} gün"}
+      about_x_months: {one: 1 ay civarı, other: "%{count} ay civarı"}
+      x_months: {one: 1 ay, other: "%{count} ay"}
+      about_x_years: {one: 1 yıl civarı, other: "%{count} yıl civarı"}
+      over_x_years: {one: 1 yıldan fazla, other: "%{count} yıldan fazla"}
+      almost_x_years: {one: neredeyse 1 yıl, other: "neredeyse %{count} yıl"}
+  number:
+    format:
+      separator: ","
+      delimiter: "."
+    currency:
+      unit: "₺"
+      separator: ","
+      delimiter: "."
+      unit_after: true
+  helpers:
+    submit:
+      create: "%{model} Oluştur"
+      update: "%{model} Güncelle"
+      submit: "%{model} Kaydet"
+    select:
+      prompt: "Lütfen seçiniz"
+  support:
+    array:
+      words_connector: ", "
+      two_words_connector: " ve "
+      last_word_connector: " ve "
+  errors:
+    format: "%{attribute} %{message}"
+    messages:
+      accepted: kabul edilmelidir
+      blank: boş bırakılamaz
+      confirmation: "%{attribute} ile eşleşmiyor"
+      equal_to: "tam olarak %{count} olmalıdır"
+      even: çift olmalıdır
+      exclusion: kullanılamaz
+      greater_than: "%{count} değerinden büyük olmalıdır"
+      greater_than_or_equal_to: "%{count} değerinden büyük veya ona eşit olmalıdır"
+      inclusion: listede yer almıyor
+      invalid: geçersiz
+      less_than: "%{count} değerinden küçük olmalıdır"
+      less_than_or_equal_to: "%{count} değerinden küçük veya ona eşit olmalıdır"
+      not_a_number: geçerli bir sayı değil
+      not_an_integer: tam sayı olmalıdır
+      odd: tek olmalıdır
+      other_than: "%{count} değerinden farklı olmalıdır"
+      present: boş bırakılmalıdır
+      required: mevcut olmalıdır
+      restrict_dependent_destroy: "Kayıt silinemez, çünkü ona bağlı kayıtlar var: %{record}"
+      taken: zaten kullanılmakta
+      too_long: {one: çok uzun (en fazla 1 karakter olmalı), other: "çok uzun (en fazla %{count} karakter olmalı)"}
+      too_short: {one: çok kısa (en az 1 karakter olmalı), other: "çok kısa (en az %{count} karakter olmalı)"}
+      wrong_length: {one: yanlış uzunlukta (1 karakter olmalı), other: "yanlış uzunlukta (%{count} karakter olmalı)"}

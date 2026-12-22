@@ -30,13 +30,40 @@ impl Row {
     }
 
     pub fn get(&self, column: &str) -> Option<&Value> {
-        self.columns.iter().position(|c| c == column).and_then(|i| self.values.get(i))
+        self.position(column).and_then(|i| self.values.get(i))
     }
 
     /// Read a column as `T`. A missing column reads as NULL (so `Option` fields default to `None`).
     pub fn get_as<T: FromValue>(&self, column: &str) -> Result<T> {
-        let v = self.get(column).cloned().unwrap_or(Value::Null);
-        T::from_value(v).map_err(|e| Error::msg(format!("column `{column}`: {e}")))
+        self.convert(column, self.get(column).cloned())
+    }
+
+    /// Like [`Row::get_as`], but moves the value out of the row.
+    pub fn take<T: FromValue>(&mut self, column: &str) -> Result<T> {
+        let value = self.position(column).map(|i| std::mem::take(&mut self.values[i]));
+        self.convert(column, value)
+    }
+
+    /// Like [`Row::take`], with the type's default when there is no such column.
+    pub fn take_or_default<T: FromValue + Default>(&mut self, column: &str) -> Result<T> {
+        if self.position(column).is_some() { self.take(column) } else { Ok(T::default()) }
+    }
+
+    fn convert<T: FromValue>(&self, column: &str, value: Option<Value>) -> Result<T> {
+        let missing = value.is_none();
+        T::from_value(value.unwrap_or(Value::Null)).map_err(|e| {
+            Error::msg(if missing { format!("the result has no column `{column}`") } else { format!("column `{column}`: {e}") })
+        })
+    }
+
+    fn position(&self, column: &str) -> Option<usize> {
+        self.columns.iter().position(|c| c == column)
+    }
+
+    pub(crate) fn set(&mut self, column: &str, value: Value) {
+        if let Some(i) = self.position(column) {
+            self.values[i] = value;
+        }
     }
 
     /// The first column of the row.

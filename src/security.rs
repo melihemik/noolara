@@ -172,13 +172,31 @@ pub fn generate_secret() -> String {
 /// Password hashing with Argon2id, the engine behind `has_secure_password`.
 pub mod password {
     use super::*;
-    use argon2::Argon2;
     use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng};
+    use argon2::{Algorithm, Argon2, Params, Version};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static MIN_COST: AtomicBool = AtomicBool::new(false);
+
+    /// Hash with as little effort as possible from now on, so that tests are fast
+    /// (`ActiveModel::SecurePassword.min_cost`). Applications do so in the test environment.
+    pub fn set_min_cost(on: bool) {
+        MIN_COST.store(on, Ordering::Relaxed);
+    }
+
+    fn hasher() -> Argon2<'static> {
+        if MIN_COST.load(Ordering::Relaxed)
+            && let Ok(params) = Params::new(Params::MIN_M_COST, Params::MIN_T_COST, Params::MIN_P_COST, None)
+        {
+            return Argon2::new(Algorithm::default(), Version::default(), params);
+        }
+        Argon2::default()
+    }
 
     /// Hash a password into a PHC string suitable for a `password_digest` column.
     pub fn hash(password: &str) -> Result<String> {
         let salt = SaltString::generate(&mut OsRng);
-        Argon2::default()
+        hasher()
             .hash_password(password.as_bytes(), &salt)
             .map(|h| h.to_string())
             .map_err(|e| Error::msg(format!("password hashing failed: {e}")))

@@ -49,6 +49,9 @@ pub use noolara_macros::Model;
 #[doc(hidden)]
 pub use {chrono, log, regex, serde, serde_json, tokio};
 
+// Lets the framework's own models use the derive macro, whose code refers to `::noolara`.
+extern crate self as noolara;
+
 /// Everything an application usually needs: `use noolara::prelude::*;`.
 pub mod prelude {
     pub use crate::Model;
@@ -61,13 +64,16 @@ pub mod prelude {
     pub use crate::jobs::Job;
     pub use crate::mailer::Mail;
     pub use crate::record::{
-        ColumnType, Db, Errors, FromValue, HasSecurePassword, Migration, Model, ModelSchema, Page, Query, Record, Schema, ToValue, Value,
+        BelongsTo, ColumnType, Db, Errors, FromValue, HasMany, HasOne, HasSecurePassword, Id, Migration, Model, ModelSchema, Order, Page,
+        Query, Record, Schema, ToValue, Value,
     };
     pub use crate::routing::{ResourceOptions, Router};
     pub use crate::support::time::{DurationExt, NumericDuration, TimeExt};
     pub use crate::support::{Blank, StringExt};
     pub use crate::view::{TurboStream, context};
     pub use crate::{db_enum, values};
-    pub use chrono::{DateTime, NaiveDate, Utc};
+    pub use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+    pub use rust_decimal::Decimal;
     pub use serde::{Deserialize, Serialize};
+    pub use uuid::Uuid;
 }

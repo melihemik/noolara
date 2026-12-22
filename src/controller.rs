@@ -376,6 +376,7 @@ impl Context {
     pub fn set_locale(&self, locale: &str) {
         if self.app.i18n().is_available(locale) {
             self.state().locale = locale.to_string();
+            crate::support::current::set_locale(locale);
         }
     }
 

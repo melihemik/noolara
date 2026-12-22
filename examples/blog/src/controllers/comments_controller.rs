@@ -13,7 +13,7 @@ fn comment_params(c: &Context) -> noolara::Result<Params> {
 impl Resource for CommentsController {
     /// GET /comments
     async fn index(c: Context) -> noolara::Result<Response> {
-        let comments = Comment::query().order_desc("id").load(c.db()?).await?;
+        let comments = Comment::query().order_desc("id").all(c.db()?).await?;
         c.respond_to().html(|| c.render("comments/index", context! { comments => &comments })).json(|| c.json(&comments)).finish()
     }
 
@@ -26,7 +26,7 @@ impl Resource for CommentsController {
     /// GET /comments/new
     async fn new(c: Context) -> noolara::Result<Response> {
         // `/comments/new?post_id=1` pre-fills the post.
-        let comment = Comment { post_id: c.param_as::<i64>("post_id"), ..Default::default() };
+        let comment = Comment { post_id: c.param_as("post_id").unwrap_or_default(), ..Default::default() };
         c.render("comments/new", context! { comment })
     }
 

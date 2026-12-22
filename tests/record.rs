@@ -5,7 +5,7 @@ mod support;
 use chrono::{DateTime, Utc};
 use noolara::http::Params;
 use noolara::prelude::*;
-use noolara::record::{HasSecurePassword, Migrator};
+use noolara::record::Migrator;
 use noolara::{Error, Result};
 
 noolara::db_enum! {
@@ -22,6 +22,8 @@ pub struct User {
     pub password_digest: String,
     #[validates(numericality(greater_than_or_equal_to = 0, only_integer), allow_blank)]
     pub age: Option<i64>,
+    #[has_many(dependent = "delete_all")]
+    pub posts: HasMany<Post>,
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
 }
@@ -29,14 +31,6 @@ pub struct User {
 impl Model for User {
     fn before_validation(&mut self) {
         self.email = self.email.trim().to_lowercase();
-    }
-
-    fn destroy_dependents(&self, db: &Db) -> impl std::future::Future<Output = Result<()>> + Send {
-        let posts = self.has_many::<Post>("user_id");
-        async move {
-            posts.delete_all(db).await?;
-            Ok(())
-        }
     }
 }
 
@@ -50,6 +44,7 @@ pub struct Post {
     pub status: Status,
     pub views: i64,
     pub user_id: Option<i64>,
+    pub user: BelongsTo<User>,
     #[validates(acceptance)]
     #[model(attribute)]
     pub terms: bool,
@@ -70,7 +65,7 @@ impl Model for Post {
         }
     }
 
-    fn before_save(&mut self) -> Result<()> {
+    async fn before_save(&mut self, _db: &Db) -> Result<()> {
         if self.title == "forbidden" {
             return Err(Error::msg("aborted"));
         }
@@ -217,8 +212,8 @@ async fn queries_and_associations() {
     let either = Post::where_eq("views", 1).or(Post::where_eq("views", 2)).count(&db).await.unwrap();
     assert_eq!(either, 2);
     assert_eq!(Post::query().where_null("user_id").count(&db).await.unwrap(), 7);
-    let counts = Post::query().count_by(&db, "status").await.unwrap();
-    assert_eq!(counts.len(), 2);
+    let counts = Post::query().reorder("status").count_by::<Status>(&db, "status").await.unwrap();
+    assert_eq!(counts, [(Status::Draft, 6), (Status::Published, 6)]);
 
     let page = Post::query().paginate(&db, 2, 5).await.unwrap();
     assert_eq!((page.total, page.total_pages, page.items.len()), (12, 3, 5));
@@ -226,17 +221,16 @@ async fn queries_and_associations() {
     assert!(page.has_next() && page.has_prev());
 
     // associations
-    let posts = u.has_many::<Post>("user_id").all(&db).await.unwrap();
+    let posts = u.posts().all(&db).await.unwrap();
     assert_eq!(posts.len(), 5);
-    let author: User = posts[0].belongs_to(&db, posts[0].user_id).await.unwrap().unwrap();
+    let author = posts[0].user(&db).await.unwrap().unwrap();
     assert_eq!(author.name, "Ayse");
-    let all = Post::all(&db).await.unwrap();
-    let authors = Post::preload_parents::<User>(&db, &all, |p| p.user_id).await.unwrap();
-    assert_eq!(authors.len(), 1);
-    let users = User::all(&db).await.unwrap();
-    let by_user = User::preload_children::<Post>(&db, &users, "user_id").await.unwrap();
-    assert_eq!(by_user[&u.id.unwrap()].len(), 5);
-    let joined = Post::query().joins_belongs_to("users", "user_id").where_eq("users.name", "Ayse").count(&db).await.unwrap();
+    let all = Post::query().includes("user").all(&db).await.unwrap();
+    assert_eq!(all[0].user.get().unwrap().unwrap().name, "Ayse");
+    assert!(all[11].user.get().unwrap().is_none());
+    let users = User::query().includes("posts").all(&db).await.unwrap();
+    assert_eq!(users[0].posts.get().unwrap().len(), 5);
+    let joined = Post::query().joins("user").where_eq("users.name", "Ayse").count(&db).await.unwrap();
     assert_eq!(joined, 5);
 
     // batches

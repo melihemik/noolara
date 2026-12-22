@@ -85,6 +85,11 @@ pub enum Error {
     #[error("Attempted to {0} a stale object: {1}")]
     StaleObject(&'static str, String),
 
+    /// Everything was saved, but a hook that runs after the commit failed. Has the status of the
+    /// hook's error.
+    #[error("Saved, but a hook after the commit failed: {0}")]
+    AfterCommit(Box<Error>),
+
     /// The database rejected a statement (`ActiveRecord::StatementInvalid`) -> 500
     #[error("Database error: {source}\n  in: {sql}")]
     StatementInvalid { sql: String, source: sqlx::Error },
@@ -134,6 +139,7 @@ impl Error {
             Error::RecordNotUnique(_) | Error::InvalidForeignKey(_) | Error::StaleObject(..) => 409,
             Error::TooManyRequests => 429,
             Error::Halt(r) => r.status,
+            Error::AfterCommit(error) => error.status(),
             Error::Status(s, _) => *s,
             _ => 500,
         }
@@ -169,6 +175,7 @@ impl Error {
             Error::NotNullViolation(_) => "not_null_violation",
             Error::CheckViolation(_) => "check_violation",
             Error::StaleObject(..) => "stale_object",
+            Error::AfterCommit(_) => "after_commit",
             Error::StatementInvalid { .. } => "statement_invalid",
             Error::Database(_) => "database_error",
             Error::Migration(_) => "migration_error",

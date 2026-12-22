@@ -61,11 +61,18 @@ pub struct PoolOptions {
     pub acquire_timeout: Duration,
     /// Close connections that were idle for this long.
     pub idle_timeout: Option<Duration>,
+    /// Whether SQLite checks foreign keys. The other databases always do.
+    pub foreign_keys: bool,
 }
 
 impl Default for PoolOptions {
     fn default() -> Self {
-        PoolOptions { max_connections: 5, acquire_timeout: Duration::from_secs(5), idle_timeout: Some(Duration::from_secs(300)) }
+        PoolOptions {
+            max_connections: 5,
+            acquire_timeout: Duration::from_secs(5),
+            idle_timeout: Some(Duration::from_secs(300)),
+            foreign_keys: true,
+        }
     }
 }
 
@@ -168,6 +175,10 @@ impl Pool {
     }
 
     pub(super) fn run<'a>(&'a self, command: Command, sql: &'a str, params: &'a [Value]) -> BoxFuture<'a, Result<Reply>> {
+        #[cfg(feature = "postgres")]
+        if let Pool::Postgres(pool) = self {
+            return Box::pin(async move { postgres::run_prepared(&mut *pool.acquire().await?, command, sql, params, true).await });
+        }
         with_driver!(Pool, self, pool => driver::run(pool, command, sql, params))
     }
 
@@ -198,6 +209,11 @@ impl Pool {
 #[allow(unused_variables)]
 impl Tx {
     pub(super) fn run<'a>(&'a mut self, command: Command, sql: &'a str, params: &'a [Value]) -> BoxFuture<'a, Result<Reply>> {
+        #[cfg(feature = "postgres")]
+        if let Tx::Postgres(tx) = self {
+            // The error has already ended the transaction, but the next one will work.
+            return Box::pin(postgres::run_prepared(tx, command, sql, params, false));
+        }
         with_driver!(Tx, self, tx => driver::run(&mut **tx, command, sql, params))
     }
 

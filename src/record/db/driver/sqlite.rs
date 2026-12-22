@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 pub async fn connect(url: &str, options: &PoolOptions) -> Result<SqlitePool> {
     let in_memory = crate::record::db::is_sqlite_memory(url);
-    let mut connect = SqliteConnectOptions::from_str(url)?.foreign_keys(true).busy_timeout(options.acquire_timeout);
+    let mut connect = SqliteConnectOptions::from_str(url)?.foreign_keys(options.foreign_keys).busy_timeout(options.acquire_timeout);
     if in_memory {
         // The database lives as long as its only connection.
         let pool = pool_options::<Sqlite>(options).max_connections(1).min_connections(1).idle_timeout(None).max_lifetime(None);
@@ -33,7 +33,9 @@ pub async fn connect(url: &str, options: &PoolOptions) -> Result<SqlitePool> {
 }
 
 fn query<'q>(sql: &'q str, params: &'q [Value]) -> sqlx::query::Query<'q, Sqlite, SqliteArguments<'q>> {
-    let mut q = sqlx::query::<Sqlite>(sql);
+    // Prepared again each time, which takes about 15 µs: a statement that sqlx keeps doesn't notice
+    // when its table gets another column, and then loses rows without a word.
+    let mut q = sqlx::query::<Sqlite>(sql).persistent(false);
     for p in params {
         q = match p {
             Value::Null => q.bind(None::<String>),

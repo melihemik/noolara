@@ -3,24 +3,26 @@
 
 mod dialect;
 mod driver;
+mod introspection;
 mod row;
 
 pub use dialect::Dialect;
+pub(crate) use dialect::skip_opaque;
 pub use driver::PoolOptions;
+pub use introspection::{ColumnInfo, ForeignKeyInfo, IndexInfo};
 pub use row::{ExecResult, FromRow, Row};
 
+use super::BoxFuture;
 use super::value::{FromValue, Value};
 use crate::error::{Error, Result};
 use driver::{Command, Pool, Reply, Tx};
 use std::borrow::Cow;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-type HookFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
-type Hook = Box<dyn FnOnce(Db) -> HookFuture + Send>;
+type Hook = Box<dyn FnOnce(Db) -> BoxFuture<'static, Result<()>> + Send>;
 
 /// An open transaction, shared by the handles passed to its closure.
 struct Transaction {
@@ -195,7 +197,8 @@ impl Db {
     }
 
     /// Run `f` inside a transaction: committed when it returns `Ok`, rolled back on `Err` (or
-    /// when the future is dropped).
+    /// when the future is dropped). [`Error::AfterCommit`] means that it was committed, but that
+    /// a hook that ran afterwards failed.
     ///
     /// Inside a transaction this opens a savepoint, so a nested block that fails is undone
     /// without losing the work around it (`transaction(requires_new: true)`).
@@ -295,36 +298,10 @@ impl Db {
         for hook in hooks {
             if let Err(e) = hook(self.clone()).await {
                 log::error!("after_commit hook failed: {e}");
-                outcome = outcome.and(Err(e));
+                outcome = outcome.and(Err(Error::AfterCommit(Box::new(e))));
             }
         }
         outcome
-    }
-
-    /// Whether a table exists.
-    pub async fn table_exists(&self, table: &str) -> Result<bool> {
-        let sql = match self.dialect {
-            Dialect::Sqlite => "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
-            Dialect::Postgres => "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?",
-            Dialect::MySql => "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?",
-        };
-        Ok(self.scalar::<i64>(sql, &[table.into()]).await? > 0)
-    }
-
-    /// Names of all user tables.
-    pub async fn tables(&self) -> Result<Vec<String>> {
-        let sql = match self.dialect {
-            Dialect::Sqlite => "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-            Dialect::Postgres => {
-                "SELECT table_name FROM information_schema.tables \
-                 WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' ORDER BY table_name"
-            }
-            Dialect::MySql => {
-                "SELECT table_name FROM information_schema.tables \
-                 WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' ORDER BY table_name"
-            }
-        };
-        self.fetch_all(sql, &[]).await?.into_iter().map(String::from_row).collect()
     }
 }
 

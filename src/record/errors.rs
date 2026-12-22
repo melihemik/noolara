@@ -1,20 +1,36 @@
-//! `ActiveModel::Errors`: validation messages keyed by attribute.
+//! Validation messages by attribute (`ActiveModel::Errors`).
 
-use crate::support::inflector::humanize;
+use crate::i18n::interpolate;
+use crate::support::current;
 use serde::Serialize;
 use serde::ser::SerializeMap;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ErrorEntry {
     pub attribute: String,
-    /// Machine-readable kind (`blank`, `too_short`, `taken`, ...), usable as an i18n key.
+    /// What is wrong in a form for programs: `blank`, `too_short`, `taken`, ...
     pub kind: String,
     pub message: String,
 }
 
-/// A collection of validation errors.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// The validation errors of a record.
+///
+/// Messages come from the translations of the current request: see
+/// [`I18n::error_message`](crate::i18n::I18n::error_message) for where they are looked up.
+///
+/// ```
+/// use noolara::record::Errors;
+/// let mut errors = Errors::new();
+/// errors.add_kind("title", "blank");
+/// errors.add("published_at", "is on a weekend");
+/// errors.add("base", "Nothing works today");
+/// assert_eq!(errors.full_messages(), ["Title can't be blank", "Published at is on a weekend", "Nothing works today"]);
+/// ```
+#[derive(Debug, Clone, Default)]
 pub struct Errors {
+    /// The model the errors are about, for messages and names of its own.
+    model: Option<String>,
+    context: String,
     entries: Vec<ErrorEntry>,
 }
 
@@ -23,13 +39,45 @@ impl Errors {
         Self::default()
     }
 
-    /// `errors.add(:title, "is invalid")`. Use `"base"` for errors not tied to an attribute.
-    pub fn add(&mut self, attribute: &str, message: impl Into<String>) {
-        self.add_kind(attribute, "invalid", message);
+    pub(crate) fn of_model(name: String, context: &str) -> Self {
+        Errors { model: Some(name), context: context.to_string(), entries: Vec::new() }
     }
 
-    pub fn add_kind(&mut self, attribute: &str, kind: &str, message: impl Into<String>) {
-        self.entries.push(ErrorEntry { attribute: attribute.to_string(), kind: kind.to_string(), message: message.into() });
+    /// What the record is validated for: `"create"`, `"update"`, or the context given to
+    /// [`Record::save_in`](crate::record::Record::save_in).
+    pub fn context(&self) -> &str {
+        &self.context
+    }
+
+    /// Add a message of your own. The attribute `"base"` stands for the record as a whole.
+    pub fn add(&mut self, attribute: &str, message: impl Into<String>) {
+        self.push(ErrorEntry { attribute: attribute.into(), kind: "invalid".into(), message: message.into() });
+    }
+
+    /// Add an error by its kind, with the message from the translations:
+    /// `errors.add_kind("title", "blank")`.
+    pub fn add_kind(&mut self, attribute: &str, kind: &str) {
+        self.add_kind_with(attribute, kind, &[]);
+    }
+
+    /// Like [`Errors::add_kind`], with values for the message:
+    /// `errors.add_kind_with("title", "too_short", &[("count", "3")])`.
+    pub fn add_kind_with(&mut self, attribute: &str, kind: &str, values: &[(&str, &str)]) {
+        let (i18n, locale) = current::translations();
+        let message = i18n.error_message(&locale, self.model.as_deref(), attribute, kind, values);
+        self.push(ErrorEntry { attribute: attribute.into(), kind: kind.into(), message });
+    }
+
+    /// Add an error with the message of the validation, or the usual one.
+    pub(crate) fn report(&mut self, attribute: &str, kind: &str, message: Option<&str>, values: &[(&str, &str)]) {
+        match message {
+            Some(m) => self.push(ErrorEntry { attribute: attribute.into(), kind: kind.into(), message: interpolate(m, values) }),
+            None => self.add_kind_with(attribute, kind, values),
+        }
+    }
+
+    pub fn push(&mut self, error: ErrorEntry) {
+        self.entries.push(error);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -54,16 +102,16 @@ impl Errors {
         self.entries.iter().any(|e| e.attribute == attribute)
     }
 
-    /// Whether the attribute has an error of the given kind.
+    /// Whether the attribute has an error of the given kind (`errors.of_kind?`).
     pub fn has_kind(&self, attribute: &str, kind: &str) -> bool {
         self.entries.iter().any(|e| e.attribute == attribute && e.kind == kind)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &ErrorEntry> {
+    pub fn iter(&self) -> std::slice::Iter<'_, ErrorEntry> {
         self.entries.iter()
     }
 
-    /// Attribute names that have errors, in order of first appearance.
+    /// The attributes that have errors, in order of first appearance.
     pub fn attributes(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for e in &self.entries {
@@ -74,17 +122,27 @@ impl Errors {
         out
     }
 
-    fn full_message(e: &ErrorEntry) -> String {
-        if e.attribute == "base" { e.message.clone() } else { format!("{} {}", humanize(&e.attribute), e.message) }
+    pub(crate) fn human_attribute_name(&self, attribute: &str) -> String {
+        let (i18n, locale) = current::translations();
+        i18n.human_attribute_name(&locale, self.model.as_deref(), attribute)
+    }
+
+    fn full_message(&self, error: &ErrorEntry) -> String {
+        if error.attribute == "base" {
+            return error.message.clone();
+        }
+        let (i18n, locale) = current::translations();
+        let attribute = self.human_attribute_name(&error.attribute);
+        i18n.t_or(&locale, "errors.format", "%{attribute} %{message}", &[("attribute", &attribute), ("message", &error.message)])
     }
 
     /// `["Title can't be blank", "Body is too short (minimum is 10 characters)"]`
     pub fn full_messages(&self) -> Vec<String> {
-        self.entries.iter().map(Self::full_message).collect()
+        self.entries.iter().map(|e| self.full_message(e)).collect()
     }
 
     pub fn full_messages_for(&self, attribute: &str) -> Vec<String> {
-        self.entries.iter().filter(|e| e.attribute == attribute).map(Self::full_message).collect()
+        self.entries.iter().filter(|e| e.attribute == attribute).map(|e| self.full_message(e)).collect()
     }
 
     /// Append all errors of `other`.
@@ -98,12 +156,34 @@ impl Errors {
     }
 }
 
+impl PartialEq for Errors {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl IntoIterator for Errors {
+    type Item = ErrorEntry;
+    type IntoIter = std::vec::IntoIter<ErrorEntry>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Errors {
+    type Item = &'a ErrorEntry;
+    type IntoIter = std::slice::Iter<'a, ErrorEntry>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 impl Serialize for Errors {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let attrs = self.attributes();
-        let mut map = s.serialize_map(Some(attrs.len()))?;
-        for a in attrs {
-            map.serialize_entry(&a, &self.on(&a))?;
+        let attributes = self.attributes();
+        let mut map = s.serialize_map(Some(attributes.len()))?;
+        for attribute in attributes {
+            map.serialize_entry(&attribute, &self.on(&attribute))?;
         }
         map.end()
     }
@@ -118,16 +198,30 @@ impl std::fmt::Display for Errors {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::I18n;
 
     #[test]
     fn messages() {
         let mut e = Errors::new();
-        e.add_kind("title", "blank", "can't be blank");
-        e.add_kind("author_id", "blank", "must exist");
+        e.add_kind("title", "blank");
+        e.add_kind("author_id", "required");
         e.add("base", "Something went wrong");
-        assert_eq!(e.full_messages(), vec!["Title can't be blank", "Author must exist", "Something went wrong"]);
-        assert_eq!(e.on("title"), vec!["can't be blank"]);
-        assert!(e.has_kind("title", "blank"));
+        assert_eq!(e.full_messages(), ["Title can't be blank", "Author must exist", "Something went wrong"]);
+        assert_eq!(e.on("title"), ["can't be blank"]);
+        assert!(e.has_kind("title", "blank") && !e.has_kind("title", "taken"));
         assert_eq!(e.to_json()["author_id"][0], "must exist");
+    }
+
+    #[tokio::test]
+    async fn messages_follow_the_locale() {
+        let mut i18n = I18n::new("en");
+        i18n.add_translations("tr", serde_json::json!({"activerecord": {"attributes": {"post": {"title": "Başlık"}}}}));
+        current::scope_with(i18n.into(), "tr".into(), async {
+            let mut e = Errors::of_model("post".into(), "create");
+            e.add_kind_with("title", "too_short", &[("count", "3")]);
+            e.report("title", "blank", Some("%{count} kere boş"), &[("count", "2")]);
+            assert_eq!(e.full_messages(), ["Başlık çok kısa (en az 3 karakter olmalı)", "Başlık 2 kere boş"]);
+        })
+        .await;
     }
 }

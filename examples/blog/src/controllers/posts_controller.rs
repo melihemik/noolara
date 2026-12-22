@@ -22,14 +22,14 @@ fn post_params(c: &Context) -> noolara::Result<Params> {
 impl Resource for PostsController {
     /// GET /posts
     async fn index(c: Context) -> noolara::Result<Response> {
-        let posts = Post::query().order_desc("id").load(c.db()?).await?;
+        let posts = Post::query().order_desc("id").all(c.db()?).await?;
         c.respond_to().html(|| c.render("posts/index", context! { posts => &posts })).json(|| c.json(&posts)).finish()
     }
 
     /// GET /posts/:id
     async fn show(c: Context) -> noolara::Result<Response> {
         let post = Post::find(c.db()?, c.id()?).await?;
-        let comments = post.comments().load(c.db()?).await?;
+        let comments = post.comments().all(c.db()?).await?;
         c.respond_to().html(|| c.render("posts/show", context! { post => &post, comments => &comments })).json(|| c.json(&post)).finish()
     }
 

@@ -1,0 +1,195 @@
+//! Counting and other aggregates, for all rows or by group.
+
+use super::{Expr, Query, Relation, Sql};
+use crate::error::Result;
+use crate::record::db::{Db, FromRow, Row};
+use crate::record::value::{FromValue, Value};
+
+/// `SUM(column)`, given a column or an SQL expression.
+fn call(function: &str, column: &Expr) -> Expr {
+    match column {
+        Expr::Column(name) => Expr::Column(format!("{function}({name})")),
+        Expr::Raw(sql) => Expr::Raw(format!("{function}({sql})")),
+    }
+}
+
+impl Relation {
+    /// Whether the rows have to be determined first, before anything is computed from them.
+    fn is_limited(&self) -> bool {
+        self.limit.is_some() || self.offset.is_some() || self.distinct || !self.group.is_empty()
+    }
+
+    async fn calculate(&self, db: &Db, function: &str, column: Expr) -> Result<Value> {
+        self.check()?;
+        let mut rows = self.clone();
+        rows.lock = None;
+        if rows.limit.is_none() && rows.offset.is_none() {
+            rows.order.clear();
+        }
+        if !self.is_limited() {
+            rows.select = vec![call(function, &column)];
+            return Ok(first_value(rows.rows(db).await?));
+        }
+        let mut sql = Sql::new(db.dialect());
+        sql.push("SELECT ").push(function).push("(noolara_value) FROM (");
+        let mut inner = Sql::new(db.dialect());
+        column.write(&mut inner);
+        let (text, params) = inner.finish();
+        debug_assert!(params.is_empty());
+        rows.select = vec![Expr::Raw(format!("{text} AS noolara_value"))];
+        rows.write_select(&mut sql);
+        sql.push(") AS noolara_rows");
+        let (sql, params) = sql.finish();
+        db.scalar(&sql, &params).await
+    }
+
+    fn expression(&self, column: &str) -> Expr {
+        let mut parts = self.expressions(column);
+        if parts.len() == 1 { parts.remove(0) } else { Expr::Raw(column.to_string()) }
+    }
+}
+
+fn first_value(rows: Vec<Row>) -> Value {
+    rows.into_iter().next().and_then(|row| row.into_values().into_iter().next()).unwrap_or_default()
+}
+
+impl<M> Query<M> {
+    /// The number of rows. With `distinct`, joined tables don't count a record twice.
+    pub async fn count(&self, db: &Db) -> Result<i64> {
+        let r = &self.relation;
+        r.check()?;
+        if r.distinct && r.select.is_empty() && !r.columns.is_empty() && r.group.is_empty() && r.limit.is_none() && r.offset.is_none() {
+            return self.count_distinct(db, r.primary_key).await;
+        }
+        let mut rows = r.clone();
+        rows.lock = None;
+        if rows.limit.is_none() && rows.offset.is_none() {
+            rows.order.clear();
+        }
+        if !r.is_limited() {
+            rows.select = vec![Expr::Raw("COUNT(*)".into())];
+            return i64::from_value(first_value(rows.rows(db).await?));
+        }
+        if !rows.distinct {
+            // The columns don't matter, and grouped rows may not have any but the grouped ones.
+            rows.select = vec![Expr::Raw("1 AS one".into())];
+        }
+        let (sql, params) = rows.to_sql(db.dialect());
+        db.scalar(&format!("SELECT COUNT(*) FROM ({sql}) AS noolara_rows"), &params).await
+    }
+
+    /// The number of different values of a column.
+    pub async fn count_distinct(&self, db: &Db, column: &str) -> Result<i64> {
+        let mut query = self.relation.clone();
+        query.distinct = false;
+        let column = match query.expression(column) {
+            Expr::Column(name) => Expr::Raw(db.dialect().quote(&name)),
+            raw => raw,
+        };
+        if query.is_limited() {
+            let Expr::Raw(sql) = column else { unreachable!("turned into SQL above") };
+            query.select = vec![Expr::Raw(format!("{sql} AS noolara_value"))];
+            let (sql, params) = query.to_sql(db.dialect());
+            return db.scalar(&format!("SELECT COUNT(DISTINCT noolara_value) FROM ({sql}) AS noolara_rows"), &params).await;
+        }
+        i64::from_value(query.calculate(db, "COUNT", Expr::Raw(format!("DISTINCT {}", as_sql(&column)))).await?)
+    }
+
+    /// The sum of a column (or of an SQL expression such as `price * quantity`); 0 without rows.
+    pub async fn sum<T: FromValue>(&self, db: &Db, column: &str) -> Result<T> {
+        let sum = self.relation.calculate(db, "SUM", self.relation.expression(column)).await?;
+        T::from_value(if sum.is_null() { Value::Int(0) } else { sum })
+    }
+
+    pub async fn average<T: FromValue>(&self, db: &Db, column: &str) -> Result<Option<T>> {
+        optional(self.relation.calculate(db, "AVG", self.relation.expression(column)).await?)
+    }
+
+    pub async fn minimum<T: FromValue>(&self, db: &Db, column: &str) -> Result<Option<T>> {
+        optional(self.relation.calculate(db, "MIN", self.relation.expression(column)).await?)
+    }
+
+    pub async fn maximum<T: FromValue>(&self, db: &Db, column: &str) -> Result<Option<T>> {
+        optional(self.relation.calculate(db, "MAX", self.relation.expression(column)).await?)
+    }
+
+    /// The number of rows for each value of a column (`group(:status).count`), or of several:
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # #[derive(Model, Clone, Default)] struct Post { id: Id, status: String, user_id: i64 }
+    /// # impl Model for Post {}
+    /// # async fn demo(db: &Db) -> noolara::Result<()> {
+    /// for (status, posts) in Post::query().count_by::<String>(db, "status").await? {
+    ///     println!("{status}: {posts}");
+    /// }
+    /// let top = Post::query().order_sql("COUNT(*) DESC", ()).limit(3).count_by::<(i64, String)>(db, "user_id, status").await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// The groups are sorted by value unless the query has an order.
+    pub async fn count_by<K: FromRow>(&self, db: &Db, columns: &str) -> Result<Vec<(K, i64)>> {
+        self.by(db, columns, "COUNT(*)".into()).await
+    }
+
+    /// The sum of a column for each value of another (`group(:user_id).sum(:amount)`).
+    pub async fn sum_by<K: FromRow, V: FromValue>(&self, db: &Db, columns: &str, column: &str) -> Result<Vec<(K, V)>> {
+        self.by(db, columns, self.call("SUM", column, db)).await
+    }
+
+    pub async fn average_by<K: FromRow, V: FromValue>(&self, db: &Db, columns: &str, column: &str) -> Result<Vec<(K, V)>> {
+        self.by(db, columns, self.call("AVG", column, db)).await
+    }
+
+    pub async fn minimum_by<K: FromRow, V: FromValue>(&self, db: &Db, columns: &str, column: &str) -> Result<Vec<(K, V)>> {
+        self.by(db, columns, self.call("MIN", column, db)).await
+    }
+
+    pub async fn maximum_by<K: FromRow, V: FromValue>(&self, db: &Db, columns: &str, column: &str) -> Result<Vec<(K, V)>> {
+        self.by(db, columns, self.call("MAX", column, db)).await
+    }
+
+    fn call(&self, function: &str, column: &str, db: &Db) -> String {
+        let mut sql = Sql::new(db.dialect());
+        call(function, &self.relation.expression(column)).write(&mut sql);
+        sql.finish().0
+    }
+
+    async fn by<K: FromRow, V: FromValue>(&self, db: &Db, columns: &str, value: String) -> Result<Vec<(K, V)>> {
+        let mut query = self.relation.clone();
+        query.lock = None;
+        query.group = query.expressions(columns);
+        query.select = query.group.clone();
+        query.select.push(Expr::Raw(value));
+        let grouped = Query::<M> { relation: query, _model: std::marker::PhantomData };
+        let query = if grouped.relation.order.is_empty() { grouped.order_by_groups() } else { grouped };
+        let split = |row: Row| {
+            let columns = row.columns().to_vec();
+            let mut values = row.into_values();
+            let value = V::from_value(values.pop().unwrap_or_default())?;
+            Ok((K::from_row(Row::new(columns[..values.len()].into(), values))?, value))
+        };
+        query.rows(db).await?.into_iter().map(split).collect()
+    }
+
+    fn order_by_groups(mut self) -> Self {
+        let groups = self.relation.group.clone();
+        for group in groups {
+            self = match group {
+                Expr::Column(name) => self.order_asc(&name),
+                Expr::Raw(sql) => self.order_sql(&sql, ()),
+            };
+        }
+        self
+    }
+}
+
+fn as_sql(expression: &Expr) -> &str {
+    match expression {
+        Expr::Raw(sql) | Expr::Column(sql) => sql,
+    }
+}
+
+fn optional<T: FromValue>(value: Value) -> Result<Option<T>> {
+    if value.is_null() { Ok(None) } else { T::from_value(value).map(Some) }
+}

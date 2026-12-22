@@ -313,3 +313,35 @@ async fn scripts_run_as_written() {
     let lines: Vec<String> = db.fetch_all("SELECT line FROM log", &[]).await.unwrap().iter().map(|r| r.get_as("line").unwrap()).collect();
     assert_eq!(lines, vec!["start", "a;b?", "c"]);
 }
+
+#[tokio::test]
+async fn prepared_statements_notice_changed_tables() {
+    let db = support::database("prepared").await;
+    db.execute("CREATE TABLE parts (label VARCHAR(20))", &[]).await.unwrap();
+    let all = async |db: &Db| db.fetch_all("SELECT * FROM parts", &[]).await;
+    db.execute("INSERT INTO parts (label) VALUES ('a')", &[]).await.unwrap();
+    // Prepare the statement on every connection of the pool.
+    let prepare = async || {
+        let held = (0..4).map(|_| db.transaction(|tx| async move { tx.fetch_all("SELECT * FROM parts", &[]).await }));
+        for transaction in held {
+            transaction.await.unwrap();
+        }
+        futures_util::future::join_all((0..8).map(|_| all(&db))).await
+    };
+    let before = prepare().await.remove(0).unwrap()[0].values().len();
+    db.execute("ALTER TABLE parts ADD COLUMN color VARCHAR(20)", &[]).await.unwrap();
+    for rows in futures_util::future::join_all((0..8).map(|_| all(&db))).await {
+        assert_eq!(rows.unwrap()[0].values().len(), before + 1);
+    }
+    db.execute("ALTER TABLE parts DROP COLUMN color", &[]).await.unwrap();
+    // Inside a transaction there may be one error, but not a second one.
+    let inside = async || db.transaction(|tx| async move { tx.fetch_all("SELECT * FROM parts", &[]).await }).await;
+    let results = futures_util::future::join_all((0..8).map(|_| inside())).await;
+    assert!(results.iter().flatten().all(|rows| rows[0].values().len() == before));
+    for _ in 0..8 {
+        if let Err(e) = inside().await {
+            assert!(e.to_string().contains("cached plan"), "{e}");
+        }
+    }
+    assert_eq!(inside().await.unwrap()[0].values().len(), before);
+}

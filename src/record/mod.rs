@@ -4,50 +4,75 @@
 //! ```no_run
 //! use noolara::prelude::*;
 //!
-//! #[derive(Model, Debug, Clone, Default, serde::Serialize)]
+//! #[derive(Model, Debug, Clone, Default, Serialize)]
 //! pub struct Post {
-//!     pub id: Option<i64>,
+//!     pub id: Id,
 //!     #[validates(presence, length(min = 3, max = 120))]
+//!     #[normalizes(squish)]
 //!     pub title: String,
 //!     pub body: String,
 //!     pub published: bool,
 //!     pub user_id: Option<i64>,
-//!     pub created_at: Option<chrono::DateTime<chrono::Utc>>,
-//!     pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
+//!     pub user: BelongsTo<User>,
+//!     pub created_at: Option<DateTime<Utc>>,
+//!     pub updated_at: Option<DateTime<Utc>>,
 //! }
 //!
+//! #[derive(Model, Debug, Clone, Default, Serialize)]
+//! pub struct User {
+//!     pub id: Id,
+//!     #[validates(presence)]
+//!     pub name: String,
+//!     #[has_many(dependent = "destroy")]
+//!     pub posts: HasMany<Post>,
+//! }
+//!
+//! impl Model for User {}
 //! impl Model for Post {
-//!     fn before_save(&mut self) -> noolara::Result<()> {
-//!         self.title = self.title.trim().to_string();
+//!     async fn before_save(&mut self, _db: &Db) -> noolara::Result<()> {
+//!         if self.published && self.body.is_blank() {
+//!             return Err(Error::msg("there is nothing to publish"));
+//!         }
 //!         Ok(())
 //!     }
 //! }
 //!
 //! impl Post {
 //!     pub fn published() -> Query<Post> {
-//!         Post::query().where_eq("published", true)
+//!         Post::where_eq("published", true)
 //!     }
 //! }
 //!
 //! # async fn demo(db: &Db) -> noolara::Result<()> {
-//! let mut post = Post { title: "Hello".into(), ..Default::default() };
-//! post.save(db).await?;
-//! let recent = Post::published().order_desc("created_at").limit(5).all(db).await?;
+//! let user = User::create(db, User { name: "Ada".into(), ..Default::default() }).await?;
+//! let post = user.posts().create(db, Post { title: "Hello".into(), ..Default::default() }).await?;
+//! let recent = Post::published().order_desc("created_at").limit(5).includes("user").all(db).await?;
 //! # Ok(()) }
 //! ```
 
+pub mod associations;
 pub mod db;
+mod dirty;
 pub mod errors;
+mod insert;
+pub mod key;
 pub mod migration;
 pub mod model;
+pub mod persistence;
 pub mod query;
 pub mod validations;
 pub mod value;
 
+pub use associations::{BelongsTo, HasMany, HasOne};
 pub use db::{Db, Dialect, ExecResult, FromRow, Row};
 pub use errors::{ErrorEntry, Errors};
-pub use migration::{ColumnDef, ColumnType, Migration, MigrationStatus, Migrator, OnDelete, Schema, TableBuilder};
-pub use model::{DigestField, HasSecurePassword, Model, ModelSchema, Record, TimestampField, cast_param};
-pub use query::{Page, Query};
+pub use key::{Change, Id, KeyField, PrimaryKey};
+pub use migration::{ColumnDef, ColumnType, IndexDef, Migration, MigrationStatus, Migrator, OnDelete, Schema, TableBuilder};
+pub use model::{HasSecurePassword, Model, ModelSchema};
+pub use persistence::Record;
+pub use query::{Clause, Order, Page, Query};
 pub use validations::UniquenessRule;
 pub use value::{FromValue, IntoValues, Json, ToValue, Value};
+
+/// A future whose type doesn't tell what it does.
+pub(crate) type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;

@@ -11,9 +11,10 @@
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
 
-/// The current UTC time (`Time.current`).
+/// The current UTC time (`Time.current`), in microseconds like the databases store it.
 pub fn now() -> DateTime<Utc> {
-    Utc::now()
+    let now = Utc::now();
+    DateTime::from_timestamp_micros(now.timestamp_micros()).unwrap_or(now)
 }
 
 /// Today's date in UTC (`Date.current`).
