@@ -63,7 +63,7 @@ cargo run --example ping_api --features mongodb  # real MongoDB ping
 | Rails.cache | `Cache` (memory/null) with `fetch`, `increment`, TTLs |
 | ActiveJob | `Job` trait; `async`, `inline`, `database` (persistent queue, `jobs:work`) and `test` adapters with retries |
 | ActionMailer | `Mail`, templates in `app/views/<mailer>/`, `deliver_now`/`deliver_later`, attachments, previews at `/noolara/mailers`, interceptors; `log`, `test`, `file`, `smtp` or your own delivery |
-| ActionCable / Turbo | `Channel` trait speaking `actioncable-v1-json`; `turbo_stream_from`, `TurboStream` responses and broadcasts |
+| ActionCable / Turbo | `Channel`s and `Connection`s speaking the protocol of `@rails/actioncable`, streams, remote disconnects, broadcasts across processes through the database; `turbo_stream_from`, `TurboStream` responses, broadcasts of records and page refreshes |
 | ActiveStorage | Disk service with blobs, attachments and signed URLs |
 | Credentials | `config/credentials.toml.enc` + `config/master.key`, `credentials:edit` |
 | Integration tests | `noolara::testing::TestClient` with a cookie jar and assertions |
@@ -234,8 +234,46 @@ impl Job for WelcomeJob {
 }
 
 WelcomeJob { user_id: 1 }.perform_later().await?;
-c.app().cable().broadcast("chat_1", &serde_json::json!({ "text": "hi" }));
 let blob = c.app().storage().upload(c.db()?, c.file("post[cover]").unwrap()).await?;
+```
+
+Pages with `{{ turbo_stream_from(post, 'comments') }}` change by themselves:
+
+```rust
+impl Model for Comment {
+    async fn after_commit(&self, _db: &Db) -> noolara::Result<()> {
+        // Appends, replaces or removes app/views/comments/_comment.html
+        self.broadcast_to((Post::dom_id_for(self.post_id), "comments")).changes().await
+    }
+}
+```
+
+For everything else there are channels, for the scripts of `@rails/actioncable`:
+
+```rust
+#[derive(Default)]
+struct ChatChannel;
+
+impl Channel for ChatChannel {
+    async fn subscribed(&mut self, sub: &Subscription) -> noolara::Result<()> {
+        let room = Room::find(sub.db()?, sub.params().id()?).await?;
+        sub.stream_for(&room);
+        Ok(())
+    }
+
+    async fn perform(&mut self, sub: &Subscription, action: &str, data: Params) -> noolara::Result<()> {
+        match action {
+            "speak" => {
+                Message::create(sub.db()?, Message::new_from(&data.permit(&["text"]))?).await?;
+                Ok(())
+            }
+            _ => Err(Error::ActionNotFound(action.into())),
+        }
+    }
+}
+
+Application::new()?.channel::<ChatChannel>().cable_connection::<Visitor>();
+ChatChannel::broadcast_to(&room, &message).await?; // from anywhere: an action, a job, a hook
 ```
 
 ### Testing
@@ -277,6 +315,9 @@ force_ssl = true
 
 [jobs]
 adapter = "database"
+
+[cable]
+adapter = "database"                      # reach the pages of all processes
 ```
 
 Cargo features: `sqlite` (default), `postgres`, `mysql`, `smtp` (SMTP delivery via

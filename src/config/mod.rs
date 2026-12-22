@@ -44,6 +44,7 @@ struct FileConfig {
     i18n: I18nConfig,
     mailer: MailerConfig,
     jobs: JobsConfig,
+    cable: CableConfig,
     cache: CacheConfig,
     storage: StorageConfig,
     views: ViewsConfig,
@@ -67,6 +68,7 @@ pub struct Config {
     pub i18n: I18nConfig,
     pub mailer: MailerConfig,
     pub jobs: JobsConfig,
+    pub cable: CableConfig,
     pub cache: CacheConfig,
     pub storage: StorageConfig,
     pub views: ViewsConfig,
@@ -112,6 +114,8 @@ fn env_defaults(env: Environment) -> toml::Value {
             [mailer]
             delivery_method = "test"
             [jobs]
+            adapter = "test"
+            [cable]
             adapter = "test"
             [cache]
             store = "null"
@@ -285,6 +289,7 @@ impl Config {
             i18n: file.i18n,
             mailer: file.mailer,
             jobs: file.jobs,
+            cable: file.cable,
             cache: file.cache,
             storage: file.storage,
             views: file.views,
@@ -309,6 +314,9 @@ impl Config {
             return Err(Error::Config(
                 "cors.allow_credentials would let every site act for its visitors: name the origins in cors.allow_origin".into(),
             ));
+        }
+        if !self.cable.path.is_empty() && !self.cable.path.starts_with('/') {
+            return Err(Error::Config(format!("cable.path starts with a slash: \"/{}\"", self.cable.path)));
         }
         if self.session.same_site == crate::http::SameSite::None && !self.session.secure {
             return Err(Error::Config("session.same_site = \"none\" needs session.secure = true".into()));

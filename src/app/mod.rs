@@ -60,6 +60,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use tokio::sync::watch;
 
 /// Middleware: receives the context and the rest of the chain.
 ///
@@ -102,6 +103,8 @@ pub(crate) struct AppInner {
     mailer: crate::mailer::Mailer,
     cable: crate::cable::Cable,
     storage: crate::storage::Storage,
+    /// Whether the server has been asked to stop.
+    ending: watch::Sender<bool>,
 }
 
 /// A running application. Cheap to clone.
@@ -195,6 +198,32 @@ impl App {
         self.0.extensions.get(&TypeId::of::<T>()).and_then(|b| b.downcast_ref::<T>())
     }
 
+    /// Completes when the server is asked to stop. Responses and tasks that would go on for ever
+    /// should end then, because the server waits for them.
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # async fn look_around() {}
+    /// # fn f(app: App) {
+    /// tokio::spawn(async move {
+    ///     tokio::select! {
+    ///         _ = app.ending() => log::info!("bye"),
+    ///         _ = look_around() => {}
+    ///     }
+    /// });
+    /// # }
+    /// ```
+    pub fn ending(&self) -> impl Future<Output = ()> + Send + use<> {
+        let mut ending = self.0.ending.subscribe();
+        async move {
+            let _ = ending.wait_for(|ending| *ending).await;
+        }
+    }
+
+    pub(crate) fn end(&self) {
+        self.0.ending.send_replace(true);
+    }
+
     /// Run `db/seeds`.
     pub async fn seed(&self) -> Result<()> {
         match &self.0.seeds {
@@ -209,7 +238,7 @@ impl App {
     /// ```no_run
     /// # use noolara::prelude::*;
     /// # async fn f() -> noolara::Result<()> {
-    /// App::current()?.cable().broadcast("news", &"Something has happened");
+    /// App::current()?.cable().broadcast("news", "Something has happened").await?;
     /// # Ok(())
     /// # }
     /// ```
@@ -245,12 +274,13 @@ impl App {
     }
 
     /// A migrator over the app's migrations plus the framework's own tables
-    /// (jobs, Active Storage).
+    /// (jobs, Action Cable, Active Storage).
     pub fn migrator(&self) -> Result<crate::record::Migrator<'_>> {
         let db = self.db().ok_or_else(|| Error::Config("no database configured".into()))?;
         let mut all: Vec<&dyn Migration> = self.0.migrations.iter().map(|m| m.as_ref()).collect();
         all.extend(crate::storage::migrations().iter().copied());
         all.extend(crate::jobs::migrations().iter().copied());
+        all.extend(crate::cable::migrations().iter().copied());
         Ok(crate::record::Migrator::from_refs(db, all))
     }
 

@@ -937,6 +937,7 @@ async fn scripts() {
         "@hotwired/stimulus-loading",
         "@hotwired/turbo",
         "@hotwired/turbo-rails",
+        "@rails/actioncable",
         "application",
         "chart.js",
         "controllers",
@@ -946,10 +947,11 @@ async fn scripts() {
     assert!(lines.contains(&format!("<script type=\"module\" nonce=\"{nonce}\">import \"application\"</script>").as_str()));
     assert!(lines.contains(&format!("<script nonce=\"{nonce}\">x</script>").as_str()));
 
-    // Each of them is there, and may be kept for as long as its content is the same.
+    // Each of them is there, and may be kept for as long as its content is the same. Those that
+    // no script of the app imports aren't loaded early.
     for (name, url) in modules {
         let is_preloaded = page.body.contains(&format!("<link rel=\"modulepreload\" href=\"{url}\" nonce=\"{nonce}\">"));
-        assert_eq!(is_preloaded, name != "chart.js", "{name}");
+        assert_eq!(is_preloaded, !["chart.js", "@rails/actioncable"].contains(&name), "{name}");
         if name != "chart.js" {
             let script = site.get(url).await.assert_ok();
             assert!(script.header("content-type").unwrap().starts_with("text/javascript"), "{name}");

@@ -1,17 +1,19 @@
 //! The HTTP server (Puma's role): it reads requests from the network, gives them to
-//! [`App::handle`] and writes the responses. WebSockets connect at `/cable`.
+//! [`App::handle`] and writes the responses.
 
 use crate::app::App;
+use crate::cable;
 use crate::error::{Error, Result};
-use crate::http::{Request, Response, url};
+use crate::http::{Request, Response};
 use actix_web::body::{BodyStream, SizedStream};
+use actix_web::dev::ServerHandle;
 use actix_web::http::StatusCode;
-use actix_web::http::header::{HeaderName, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
+use actix_web::http::header::{HeaderName, HeaderValue};
 use actix_web::middleware::{Compress, Condition};
 use actix_web::{HttpRequest, HttpResponse, HttpResponseBuilder, web};
 use bytes::{Bytes, BytesMut};
 use futures_util::{StreamExt, stream};
-use std::time::Duration;
+use std::future::pending;
 
 /// Start the server and block until it stops.
 pub async fn serve(app: App) -> Result<()> {
@@ -32,35 +34,65 @@ pub async fn serve_on(app: App, host: &str, port: u16) -> Result<()> {
         actix_web::App::new()
             .app_data(data.clone())
             .wrap(Condition::new(config.server.compress, Compress::default()))
-            .route("/cable", web::get().to(cable))
             .default_service(web::to(dispatch))
     });
     let server = server.workers(config.server.workers.max(1)).bind((host, port)).map_err(|e| {
         let reason = if e.kind() == std::io::ErrorKind::AddrInUse { "another program is using this port".into() } else { e.to_string() };
         Error::Config(format!("can't listen on {host}:{port}: {reason}"))
     })?;
-    // Jobs run here instead of between the requests of one of the server's threads.
+    // These run here instead of between the requests of one of the server's threads.
     app.jobs().start_in_server();
-    let outcome = server.run().await;
+    app.cable().start_in_server();
+    let server = server.disable_signals().shutdown_timeout(config.server.shutdown_timeout).run();
+    let stopping = tokio::spawn(stop_when_asked(app.clone(), server.handle()));
+    let outcome = server.await;
+    stopping.abort();
     app.jobs().stop().await;
     Ok(outcome?)
 }
 
-/// Wait for Ctrl-C, or for SIGTERM, which is how servers are asked to end.
-pub(crate) async fn asked_to_end() {
-    #[cfg(unix)]
-    if let Ok(mut terminate) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+/// Take no more requests as soon as the process is asked to end. Those that are being answered
+/// have some time, unless somebody is in a hurry and has pressed Ctrl-C.
+async fn stop_when_asked(app: App, server: ServerHandle) {
+    let is_patient = asked_to_end().await == Asked::Politely;
+    log::info!("Stopping");
+    app.end();
+    if is_patient {
+        // Ctrl-C, or being asked once more, ends the waiting.
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = terminate.recv() => {}
+            _ = server.stop(true) => return,
+            _ = asked_to_end() => {}
         }
-        return;
     }
-    let _ = tokio::signal::ctrl_c().await;
+    server.stop(false).await;
 }
 
-async fn dispatch(http: HttpRequest, payload: web::Payload, app: web::Data<App>) -> HttpResponse {
+#[derive(Debug, PartialEq)]
+pub(crate) enum Asked {
+    /// SIGTERM, which is how servers are asked to end.
+    Politely,
+    /// Ctrl-C
+    ByHand,
+}
+
+/// Wait until the process is asked to end.
+pub(crate) async fn asked_to_end() -> Asked {
+    #[cfg(unix)]
+    if let Ok(mut terminate) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        return tokio::select! {
+            _ = tokio::signal::ctrl_c() => Asked::ByHand,
+            _ = terminate.recv() => Asked::Politely,
+        };
+    }
+    let _ = tokio::signal::ctrl_c().await;
+    Asked::ByHand
+}
+
+async fn dispatch(http: HttpRequest, payload: web::Payload, app: web::Data<App>) -> actix_web::Result<HttpResponse> {
     let mut request = to_request(&http, &app);
+    if cable::wants_cable(&app, &http) {
+        return cable::accept(&app, &http, payload, request);
+    }
     let method = request.method.clone();
     let response = match read_body(&request, payload, app.config().security.max_payload_bytes).await {
         Ok(body) => {
@@ -69,7 +101,7 @@ async fn dispatch(http: HttpRequest, payload: web::Payload, app: web::Data<App>)
         }
         Err(e) => app.refuse(request, e).await,
     };
-    to_http(response, &method, app.config().server.compress)
+    Ok(to_http(&app, response, &method))
 }
 
 /// The body, unless it is larger than allowed. That is often clear before it's there.
@@ -119,9 +151,9 @@ fn to_request(http: &HttpRequest, app: &App) -> Request {
     request
 }
 
-fn to_http(mut response: Response, method: &str, compresses: bool) -> HttpResponse {
+fn to_http(app: &App, mut response: Response, method: &str) -> HttpResponse {
     // The compressed page isn't the same byte for byte, which a strong tag would promise.
-    if compresses
+    if app.config().server.compress
         && let Some(etag) = response.header("etag").filter(|etag| etag.starts_with('"'))
         && response.content_type().is_some_and(|mime| mime.starts_with("text/") || mime.contains("javascript") || mime.contains("json"))
     {
@@ -145,9 +177,13 @@ fn to_http(mut response: Response, method: &str, compresses: bool) -> HttpRespon
             None => http.body(BodyStream::new(nothing)),
         };
     }
+    // Browsers ask for the events again, and then another process may answer.
+    let is_endless = response.content_type().is_some_and(|mime| mime.starts_with("text/event-stream"));
     match response.body.into_parts() {
         Ok(bytes) => http.body(bytes),
         Err((size, chunks)) => {
+            let ending = app.ending();
+            let chunks = chunks.take_until(async move { if is_endless { ending.await } else { pending().await } });
             let chunks = chunks.map(|chunk| chunk.inspect_err(|e| log::error!("a response broke off: {e}")));
             match size {
                 Some(size) => http.body(SizedStream::new(size, chunks)),
@@ -165,57 +201,4 @@ fn append_header(http: &mut HttpResponseBuilder, name: &str, value: &str) {
         }
         _ => log::error!("the header {name:?} can't have the value {value:?}"),
     }
-}
-
-/// Whether a page may open a WebSocket. Browsers let every page try, and send the cookies along.
-fn is_allowed_origin(app: &App, request: &Request) -> bool {
-    let Some(origin) = request.header("origin") else { return true };
-    let host = url::host_of(origin).unwrap_or_default();
-    host == request.host_name() || app.trusts_origin(origin) || app.config().env.is_development() && app.is_host_allowed(&host)
-}
-
-/// `/cable`: ActionCable WebSocket endpoint.
-async fn cable(http: HttpRequest, stream: web::Payload, app: web::Data<App>) -> std::result::Result<HttpResponse, actix_web::Error> {
-    let app: App = app.get_ref().clone();
-    let request = to_request(&http, &app);
-    if !app.is_host_allowed(&request.host) || !is_allowed_origin(&app, &request) {
-        log::warn!("[ActionCable] refused a connection to {} from {}", request.host, request.header("origin").unwrap_or("-"));
-        return Ok(HttpResponse::Forbidden().finish());
-    }
-    let session = app.session_from_request(&request);
-    let (mut response, mut ws, msg_stream) = actix_ws::handle(&http, stream)?;
-    let offered = request.header("sec-websocket-protocol").unwrap_or("");
-    if offered.split(',').any(|p| p.trim() == crate::cable::PROTOCOL) {
-        response.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(crate::cable::PROTOCOL));
-    }
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let mut msg_stream = msg_stream.max_frame_size(1 << 20).aggregate_continuations();
-
-    actix_web::rt::spawn(async move {
-        let mut conn = crate::cable::Connection::open(app, session, tx);
-        let mut ping = tokio::time::interval(Duration::from_secs(3));
-        loop {
-            tokio::select! {
-                Some(out) = rx.recv() => {
-                    if ws.text(out).await.is_err() { break; }
-                }
-                _ = ping.tick() => {
-                    if ws.text(crate::cable::Connection::ping_frame()).await.is_err() { break; }
-                }
-                msg = msg_stream.next() => {
-                    match msg {
-                        Some(Ok(actix_ws::AggregatedMessage::Text(text))) => conn.receive(&text).await,
-                        Some(Ok(actix_ws::AggregatedMessage::Ping(bytes))) => {
-                            if ws.pong(&bytes).await.is_err() { break; }
-                        }
-                        Some(Ok(actix_ws::AggregatedMessage::Close(_))) | None | Some(Err(_)) => break,
-                        Some(Ok(_)) => {}
-                    }
-                }
-            }
-        }
-        conn.close().await;
-        let _ = ws.close(None).await;
-    });
-    Ok(response)
 }

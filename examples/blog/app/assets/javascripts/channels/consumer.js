@@ -1,3 +1,3 @@
-import { createConsumer } from "https://cdn.jsdelivr.net/npm/@rails/actioncable@8/+esm"
+import { createConsumer } from "/assets/actioncable.js"
 
-export default createConsumer("/cable")
+export default createConsumer()

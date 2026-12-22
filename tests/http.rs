@@ -5,6 +5,7 @@ use noolara::config::Config;
 use noolara::jobs::JobStats;
 use noolara::prelude::*;
 use noolara::testing::TestClient;
+use serde_json::json;
 use std::path::Path;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Model)]
@@ -97,19 +98,23 @@ impl Job for ArticleCreated {
     }
 }
 
-pub struct ChatChannel;
+#[derive(Default)]
+pub struct ChatChannel {
+    stream: String,
+}
 
 impl Channel for ChatChannel {
-    async fn subscribed(sub: &mut Subscription) -> noolara::Result<()> {
-        let room = sub.param("room").ok_or_else(|| Error::msg("room required"))?;
-        sub.stream_from(&format!("chat_{room}"));
+    async fn subscribed(&mut self, sub: &Subscription) -> noolara::Result<()> {
+        self.stream = format!("chat_{}", sub.params().fetch::<i64>("room")?);
+        sub.stream_from(&self.stream);
         Ok(())
     }
 
-    async fn receive(sub: &Subscription, data: serde_json::Value) -> noolara::Result<()> {
-        let room = sub.param("room").unwrap_or_default();
-        sub.app().cable().broadcast(&format!("chat_{room}"), &data);
-        Ok(())
+    async fn perform(&mut self, sub: &Subscription, action: &str, data: Params) -> noolara::Result<()> {
+        match action {
+            "speak" => sub.app().cable().broadcast(&self.stream, &data.to_value()).await,
+            _ => Err(Error::ActionNotFound(action.into())),
+        }
     }
 }
 
@@ -227,7 +232,7 @@ async fn full_request_cycle() {
     assert_eq!(Article::count(client.app().db().unwrap()).await.unwrap(), 0);
 
     // JSON API without CSRF (skip_csrf), nested params.
-    let res: serde_json::Value = client.post_json("/api/echo", &serde_json::json!({"a": {"b": 1}})).await.assert_ok().json();
+    let res: serde_json::Value = client.post_json("/api/echo", &json!({"a": {"b": 1}})).await.assert_ok().json();
     assert_eq!(res["a"]["b"], 1);
 
     // Security headers and request id.
@@ -277,25 +282,13 @@ async fn jobs_mail_storage_and_cable() {
     assert_eq!(storage.attached(db, "Article", 1, "attachment").await.unwrap().len(), 1);
     assert!(!storage.path_for(&blob.key).exists(), "replaced blob was purged");
 
-    // ActionCable protocol.
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut conn = noolara::cable::Connection::open(app.clone(), Default::default(), tx);
-    assert_eq!(rx.recv().await.unwrap(), r#"{"type":"welcome"}"#);
-    let identifier = r#"{"channel":"ChatChannel","room":"1"}"#;
-    conn.receive(&serde_json::json!({"command": "subscribe", "identifier": identifier}).to_string()).await;
-    let confirm: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
-    assert_eq!(confirm["type"], "confirm_subscription");
-    assert_eq!(app.cable().subscriber_count("chat_1"), 1);
-    conn.receive(
-        &serde_json::json!({"command": "message", "identifier": identifier, "data": "{\"action\":\"speak\",\"text\":\"hi\"}"}).to_string(),
-    )
-    .await;
-    let msg: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
-    assert_eq!(msg["message"]["text"], "hi");
-    conn.receive(&serde_json::json!({"command": "subscribe", "identifier": r#"{"channel":"Missing"}"#}).to_string()).await;
-    let reject: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
-    assert_eq!(reject["type"], "reject_subscription");
-    conn.close().await;
+    // Channels.
+    let cable = client.cable().await;
+    assert!(cable.try_subscribe("ChatChannel", json!({})).await.is_none(), "there is no room");
+    let chat = cable.subscribe("ChatChannel", json!({ "room": 1 })).await;
+    chat.perform("speak", json!({ "text": "hi" })).await;
+    assert_eq!(chat.receive().await, json!({ "text": "hi" }));
+    cable.disconnect().await;
     assert_eq!(app.cable().subscriber_count("chat_1"), 0);
 
     client.get("/robots.txt").await.assert_ok().assert_contains("User-agent");

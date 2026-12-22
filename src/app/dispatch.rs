@@ -9,6 +9,7 @@ use crate::http::{Body, Params, Request, Response, UploadedFile, status_text};
 use crate::routing::{Handler, handler};
 use crate::security::sha256_hex;
 use crate::support::current;
+use crate::view::PageRequest;
 use log::Level;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -62,6 +63,9 @@ impl App {
 
     async fn answer(&self, request: Arc<Request>, readable: Result<()>) -> Response {
         let started = Instant::now();
+        if let Some(id) = request.header("x-turbo-request-id") {
+            current::set(PageRequest(id.to_string()));
+        }
         let mut early = self.redirect_or_block(&request).or_else(|| cors::preflight(&self.config().cors, &request));
         if early.is_none() {
             early = self.static_file(&request).await;
@@ -167,11 +171,12 @@ impl App {
     /// In development there is a page about migrations that haven't run yet, instead of errors
     /// about missing tables.
     async fn check_migrations(&self, c: &Context) -> Result<()> {
-        let is_known = self.0.migrated.load(Ordering::Relaxed) || self.0.migrations.is_empty();
-        let Some(db) = self.db().filter(|_| !is_known && self.config().env.is_development() && c.path() != MIGRATE_PATH) else {
+        let is_known = self.0.migrated.load(Ordering::Relaxed) || self.0.migrations.is_empty() || self.db().is_none();
+        if is_known || !self.config().env.is_development() || c.path() == MIGRATE_PATH {
             return Ok(());
-        };
-        let pending = crate::record::Migrator::new(db, &self.0.migrations).pending().await?;
+        }
+        let migrator = self.migrator()?;
+        let pending = migrator.pending().await?;
         if pending.is_empty() {
             self.0.migrated.store(true, Ordering::Relaxed);
             return Ok(());

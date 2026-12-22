@@ -1,7 +1,9 @@
 //! The server with real connections: what the network adds to a request and a response.
 
 use futures_util::StreamExt;
+use noolara::controller::Event;
 use noolara::prelude::*;
+use serde_json::json;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -48,16 +50,10 @@ impl Server {
         config.database.url = String::new();
         config.server.workers = 1;
         configure(&mut config);
-        let app = Application::with_config(config).routes(routes).build().await.unwrap();
-        // Another program may take the port in between, though hardly ever.
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let app = Application::with_config(config).channel::<EchoChannel>().routes(routes).build().await.unwrap();
+        let port = free_port();
         let task = tokio::spawn(async move { noolara::server::serve_on(app, "127.0.0.1", port).await });
-        for _ in 0..200 {
-            if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_for(port).await;
         Server { port, task, _dir: dir }
     }
 
@@ -94,6 +90,126 @@ impl Server {
     }
 }
 
+/// Another program may take the port in between, though hardly ever.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+async fn wait_for(port: u16) {
+    for _ in 0..500 {
+        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("nobody listens at {port}");
+}
+
+/// The end of a WebSocket that a browser has.
+struct Socket {
+    stream: TcpStream,
+    unread: Vec<u8>,
+}
+
+impl Socket {
+    /// Fails with the status if it isn't the one for WebSockets.
+    async fn open(port: u16, host: &str, origin: &str) -> Result<Socket, u16> {
+        let request = format!(
+            "GET /cable HTTP/1.1\r\nhost: {host}\r\nconnection: upgrade\r\nupgrade: websocket\r\norigin: {origin}\r\n\
+             sec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             sec-websocket-protocol: actioncable-v1-json, actioncable-unsupported\r\n\r\n"
+        );
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        let answer = parse(&head);
+        if answer.status != 101 {
+            return Err(answer.status);
+        }
+        assert_eq!(answer.header("sec-websocket-protocol"), Some("actioncable-v1-json"));
+        assert_eq!(answer.header("sec-websocket-accept"), Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+        Ok(Socket { stream, unread: Vec::new() })
+    }
+
+    async fn frame(&mut self, kind: u8, content: &[u8]) {
+        let mut frame = vec![0x80 | kind];
+        match content.len() {
+            size @ ..126 => frame.push(0x80 | size as u8),
+            size => {
+                frame.push(0x80 | 126);
+                frame.extend((size as u16).to_be_bytes());
+            }
+        }
+        // Clients have to encrypt their messages, and this key doesn't change them.
+        frame.extend([0; 4]);
+        frame.extend(content);
+        self.stream.write_all(&frame).await.unwrap();
+    }
+
+    async fn send(&mut self, message: serde_json::Value) {
+        self.frame(1, message.to_string().as_bytes()).await;
+    }
+
+    async fn subscribe(&mut self, identifier: &str) {
+        self.send(json!({ "command": "subscribe", "identifier": identifier })).await;
+        assert_eq!(self.next().await, Some(json!({ "type": "confirm_subscription", "identifier": identifier })));
+    }
+
+    /// The next frame, if it's there already.
+    fn take(&mut self) -> Option<(u8, Vec<u8>)> {
+        let (first, second) = (*self.unread.first()?, *self.unread.get(1)?);
+        let (start, size) = match second {
+            126 => (4, u16::from_be_bytes(self.unread.get(2..4)?.try_into().unwrap()) as usize),
+            127 => (10, u64::from_be_bytes(self.unread.get(2..10)?.try_into().unwrap()) as usize),
+            size => (2, size as usize),
+        };
+        let content = self.unread.get(start..start + size)?.to_vec();
+        self.unread.drain(..start + size);
+        Some((first & 0xf, content))
+    }
+
+    /// The next message, or nothing when the server has closed the connection.
+    async fn next(&mut self) -> Option<serde_json::Value> {
+        loop {
+            match self.take() {
+                Some((1, text)) => return Some(serde_json::from_slice(&text).unwrap()),
+                Some((8, _)) => return None,
+                Some((9, content)) => self.frame(10, &content).await,
+                Some(_) => {}
+                None => {
+                    let read = tokio::time::timeout(Duration::from_secs(10), self.stream.read_buf(&mut self.unread)).await;
+                    if read.expect("nothing comes from the server").unwrap_or(0) == 0 {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Says what it hears, and writes down who has left.
+#[derive(Default)]
+struct EchoChannel;
+
+impl Channel for EchoChannel {
+    async fn subscribed(&mut self, _sub: &Subscription) -> noolara::Result<()> {
+        Ok(())
+    }
+
+    async fn perform(&mut self, sub: &Subscription, action: &str, data: Params) -> noolara::Result<()> {
+        sub.transmit(&json!({ action: data.to_value() }))
+    }
+
+    async fn unsubscribed(&mut self, sub: &Subscription) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let name = sub.param("name").unwrap_or_default();
+        std::fs::write(sub.app().config().root.join("left"), name).unwrap();
+    }
+}
+
 fn parse(answer: &[u8]) -> Answer {
     let end =
         answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or_else(|| panic!("no answer: {:?}", String::from_utf8_lossy(answer)));
@@ -120,7 +236,7 @@ fn parse(answer: &[u8]) -> Answer {
 
 async fn describe(c: Context) -> noolara::Result<Response> {
     let request = c.request();
-    c.json(&serde_json::json!({
+    c.json(&json!({
         "url": request.url(),
         "ip": request.remote_ip,
         "path": c.path(),
@@ -295,20 +411,161 @@ async fn websocket_connections() {
         config.security.allowed_hosts = vec!["example.com".into()];
         config.security.trusted_origins = vec!["https://app.example.com".into()];
     };
-    let server = Server::start(&[], configure, |_| {}).await;
-    let connect = async |host: &str, origin: &str| -> u16 {
-        let request = format!(
-            "GET /cable HTTP/1.1\r\nhost: {host}\r\nconnection: upgrade\r\nupgrade: websocket\r\norigin: {origin}\r\n\
-             sec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\nsec-websocket-protocol: actioncable-v1-json\r\n\r\n"
-        );
-        let mut stream = TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
-        stream.write_all(request.as_bytes()).await.unwrap();
-        let mut buffer = [0; 1000];
-        let size = stream.read(&mut buffer).await.unwrap();
-        String::from_utf8_lossy(&buffer[..size]).split(' ').nth(1).unwrap().parse().unwrap()
-    };
-    assert_eq!(connect("example.com", "https://example.com").await, 101);
-    assert_eq!(connect("example.com", "https://app.example.com").await, 101);
-    assert_eq!(connect("example.com", "https://evil.com").await, 403);
-    assert_eq!(connect("evil.com", "https://evil.com").await, 403);
+    let page = |_c: Context| async { Ok(Response::text("A page")) };
+    let server = Server::start(&[], configure, |r| {
+        r.get("/cable", page);
+    })
+    .await;
+    for (host, origin, expected) in [
+        ("example.com", "https://example.com", None),
+        ("example.com", "https://app.example.com", None),
+        ("example.com", "https://evil.com", Some(403)),
+        ("evil.com", "https://evil.com", Some(403)),
+    ] {
+        assert_eq!(Socket::open(server.port, host, origin).await.err(), expected, "{host} for {origin}");
+    }
+    let page = server.send("GET /cable", &["host: example.com"], b"").await;
+    assert_eq!((page.status, page.text().as_str()), (200, "A page"));
+
+    let mut socket = Socket::open(server.port, "example.com", "https://example.com").await.unwrap();
+    assert_eq!(socket.next().await, Some(json!({ "type": "welcome" })));
+    let identifier = json!({ "channel": "EchoChannel", "name": "Çiğdem" }).to_string();
+    socket.subscribe(&identifier).await;
+    let long = "ş".repeat(30_000);
+    for text in ["Merhaba", &long] {
+        let data = json!({ "action": "say", "text": text }).to_string();
+        socket.send(json!({ "command": "message", "identifier": identifier, "data": data })).await;
+        assert_eq!(socket.next().await, Some(json!({ "identifier": identifier, "message": { "say": { "text": text } } })));
+    }
+    // Nonsense doesn't end the conversation.
+    for frame in [&b"nonsense"[..], b"{}", b"[]"] {
+        socket.frame(1, frame).await;
+    }
+    socket.frame(9, b"are you there?").await;
+    // The page can tell that the connection works.
+    let ping = socket.next().await.unwrap();
+    assert_eq!(ping["type"], "ping");
+    assert!((Utc::now().timestamp() - ping["message"].as_i64().unwrap()).abs() < 5);
+    socket.frame(8, &1000u16.to_be_bytes()).await;
+    assert_eq!(socket.next().await, None);
+}
+
+/// Set for the process that runs [`a_server_that_is_asked_to_stop`]: the port and the directory.
+const PROCESS: &str = "NOOLARA_TEST_PROCESS";
+
+/// Part of [`stopping`], which starts it in a process of its own. Otherwise it does nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_is_asked_to_stop() {
+    let Ok(settings) = std::env::var(PROCESS) else { return };
+    let (port, dir) = settings.split_once(' ').unwrap();
+    let mut config = Config::defaults(Environment::Test);
+    (config.root, config.database.url) = (dir.into(), String::new());
+    let app = Application::with_config(config).channel::<EchoChannel>().routes(|r| {
+        r.get("/slow", |_c: Context| async {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            Ok(Response::text("done"))
+        });
+        r.get("/never", |_c: Context| async { std::future::pending().await });
+        r.get("/events", |_c: Context| async {
+            let ticks = futures_util::stream::unfold(1, |n| async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Some((Event::new(n.to_string()), n + 1))
+            });
+            Ok(Response::events(ticks))
+        });
+    });
+    noolara::server::serve_on(app.build().await.unwrap(), "127.0.0.1", port.parse().unwrap()).await.unwrap();
+}
+
+#[cfg(unix)]
+struct Process {
+    child: std::process::Child,
+    port: u16,
+    dir: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl Process {
+    async fn start() -> Process {
+        let (port, dir) = (free_port(), tempfile::tempdir().unwrap());
+        let mut program = std::process::Command::new(std::env::current_exe().unwrap());
+        program.args(["--exact", "a_server_that_is_asked_to_stop", "--nocapture"]).env(PROCESS, format!("{port} {}", dir.path().display()));
+        let child = program.stdout(std::process::Stdio::null()).spawn().unwrap();
+        wait_for(port).await;
+        Process { child, port, dir }
+    }
+
+    /// Send a signal: `TERM` or `INT`.
+    fn ask(&self, signal: &str) {
+        let done = std::process::Command::new("kill").args([format!("-{signal}"), self.child.id().to_string()]).status();
+        assert!(done.unwrap().success());
+    }
+
+    async fn request(&self, path: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
+        stream.write_all(format!("GET {path} HTTP/1.1\r\nhost: localhost\r\n\r\n").as_bytes()).await.unwrap();
+        stream
+    }
+
+    async fn end(&mut self) -> std::process::ExitStatus {
+        for _ in 0..500 {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the process is still there");
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stopping() {
+    let (mut patient, mut hasty, mut stuck) = tokio::join!(Process::start(), Process::start(), Process::start());
+
+    let mut socket = Socket::open(patient.port, "localhost", "http://localhost").await.unwrap();
+    assert_eq!(socket.next().await, Some(json!({ "type": "welcome" })));
+    socket.subscribe(r#"{"channel":"EchoChannel","name":"Ada"}"#).await;
+    let (mut slow, mut events) = (patient.request("/slow").await, patient.request("/events").await);
+    let mut seen = Vec::new();
+    while !seen.windows(7).any(|text| text == b"data: 1") {
+        assert!(events.read_buf(&mut seen).await.unwrap() > 0);
+    }
+    patient.ask("TERM");
+    assert_eq!(socket.next().await, Some(json!({ "type": "disconnect", "reason": "server_restart", "reconnect": true })));
+    assert_eq!(socket.next().await, None);
+    events.read_to_end(&mut seen).await.unwrap();
+    let events = parse(&seen).text();
+    assert!(events.starts_with("data: 1\n\n"), "it ends properly: {events}");
+    let mut answer = Vec::new();
+    slow.read_to_end(&mut answer).await.unwrap();
+    assert_eq!(parse(&answer).text(), "done", "there is time to finish");
+    assert!(patient.end().await.success());
+    assert_eq!(std::fs::read_to_string(patient.dir.path().join("left")).unwrap(), "Ada", "channels know that the page is gone");
+
+    let mut never = hasty.request("/never").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    hasty.ask("INT");
+    let started = std::time::Instant::now();
+    assert!(hasty.end().await.success());
+    assert!(started.elapsed() < Duration::from_secs(3), "nobody waits after Ctrl-C");
+    assert_eq!(never.read(&mut [0; 10]).await.unwrap_or(0), 0);
+
+    let _never = stuck.request("/never").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stuck.ask("TERM");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(stuck.child.try_wait().unwrap().is_none(), "it waits for the answer");
+    stuck.ask("INT");
+    let started = std::time::Instant::now();
+    assert!(stuck.end().await.success());
+    assert!(started.elapsed() < Duration::from_secs(3), "until it's asked again");
 }

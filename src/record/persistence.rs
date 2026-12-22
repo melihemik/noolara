@@ -156,8 +156,15 @@ pub trait Record: Model {
         dirty::is_new(self)
     }
 
+    /// Whether the record is in the database, as far as it knows.
     fn is_persisted(&self) -> bool {
-        !self.is_new_record()
+        !self.is_new_record() && !self.is_destroyed()
+    }
+
+    /// Whether [`Record::destroy`] was called for this record or a copy of it. Models whose key is
+    /// a plain `Option` instead of an [`Id`](super::Id) don't know.
+    fn is_destroyed(&self) -> bool {
+        self.history().is_some_and(|history| history.is_destroyed())
     }
 
     /// Set attributes from request parameters. Unknown and protected ones are ignored.
@@ -432,9 +439,14 @@ pub trait Record: Model {
 
     /// An id for the element that shows the record: `post_1`, or `new_post`.
     fn dom_id(&self) -> String {
-        match self.id() {
-            Some(id) => format!("{}_{id}", Self::param_key()),
-            None => format!("new_{}", Self::param_key()),
+        Self::dom_id_for(self.id_value())
+    }
+
+    /// The same for a record that isn't loaded: `Post::dom_id_for(comment.post_id)`.
+    fn dom_id_for(id: impl ToValue) -> String {
+        match id.to_value() {
+            Value::Null => format!("new_{}", Self::param_key()),
+            id => format!("{}_{id}", Self::param_key()),
         }
     }
 
@@ -720,6 +732,7 @@ async fn destroy<M: Model>(record: &M, db: &Db) -> Result<()> {
             let parents = stored_parent_keys(record, &tx).await?;
             // Somebody else may have deleted it already, and then has taken care of the counters.
             let deleted = row.delete_all(&tx).await? > 0;
+            set_destroyed(record, true);
             if version.is_some() && !deleted {
                 return Err(Error::StaleObject("destroy", M::model_name().to_string()));
             }
@@ -731,7 +744,16 @@ async fn destroy<M: Model>(record: &M, db: &Db) -> Result<()> {
         .await;
     match result {
         Ok(()) | Err(Error::AfterCommit(_)) => result.and(committed(record, db, Event::Destroy).await),
-        failed => failed,
+        failed => {
+            set_destroyed(record, false);
+            failed
+        }
+    }
+}
+
+fn set_destroyed<M: ModelSchema>(record: &M, is_destroyed: bool) {
+    if let Some(history) = record.history() {
+        history.set_destroyed(is_destroyed);
     }
 }
 

@@ -159,6 +159,8 @@ pub(crate) struct Services {
     pub cache: Cache,
     /// Signs the names of streams for `turbo_stream_from`.
     pub stream_signer: MessageVerifier,
+    /// Where pages connect to for them.
+    pub cable_path: String,
     /// Whether fields with errors are put into `<div class="field_with_errors">`.
     pub mark_errors: bool,
     pub extensions: Vec<Extension>,
@@ -383,8 +385,13 @@ impl ViewEngine {
         layout: Option<&str>,
     ) -> Result<String> {
         let format = Format::Other(format.to_string());
-        let globals = crate::context! { locale => page.locale, env => self.env, app_name => self.app_name };
+        let globals = self.globals(&page);
         self.render_in(page, std::slice::from_ref(&format), template, data, globals, layout, &format).map(|page| page.body)
+    }
+
+    /// The variables of all pages that aren't rendered for a request.
+    fn globals(&self, page: &RenderState) -> Value {
+        crate::context! { locale => page.locale, env => self.env, app_name => self.app_name }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -425,7 +432,8 @@ impl ViewEngine {
     /// Render an inline template (useful in tests and for small snippets). It's HTML.
     pub fn render_str<S: Serialize>(&self, source: &str, data: &S) -> Result<String> {
         let page = Arc::new(self.page(None, current::locale()));
-        let variables = merge([crate::context! { __noolara => Value::from_dyn_object(page.clone()) }, to_value(data)]);
+        let this = Value::from_dyn_object(page.clone());
+        let variables = merge([crate::context! { __noolara => this }, to_value(data), self.globals(&page)]);
         let _ = page.base.set(variables.clone());
         Ok(page.templates.environment.render_named_str("inline.html", source, variables)?)
     }

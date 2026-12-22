@@ -34,6 +34,8 @@ mongodb = ["dep:mongodb"]
 noolara-macros = { version = "0.2.0", path = "noolara-macros" }
 
 actix-web = "4"
+# Not used directly: earlier versions may drop connections while the server stops.
+actix-server = "2.11"
 actix-ws = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "signal"] }
 futures-util = "0.3"

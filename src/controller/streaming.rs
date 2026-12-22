@@ -65,7 +65,8 @@ impl std::fmt::Display for Event {
 }
 
 impl Response {
-    /// Send events for as long as the stream has some and the browser is connected.
+    /// Send events for as long as the stream has some and the browser is connected. When the server
+    /// stops, the response ends, and the browser asks again.
     ///
     /// ```
     /// use noolara::controller::Event;

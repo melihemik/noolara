@@ -1,5 +1,6 @@
 //! The sections of `config/settings.toml`, with their defaults.
 
+use crate::cable::Adapter as CableAdapter;
 use crate::http::SameSite;
 use crate::jobs::Adapter;
 use crate::mailer::DeliveryMethod;
@@ -28,6 +29,8 @@ pub struct ServerConfig {
     pub static_max_age: u64,
     /// Compress responses for the clients that accept it.
     pub compress: bool,
+    /// For how many seconds requests may go on when the server is asked to stop.
+    pub shutdown_timeout: u64,
 }
 
 impl Default for ServerConfig {
@@ -40,6 +43,7 @@ impl Default for ServerConfig {
             static_files: true,
             static_max_age: 0,
             compress: false,
+            shutdown_timeout: 20,
         }
     }
 }
@@ -308,6 +312,25 @@ impl Default for JobsConfig {
             shutdown_timeout: 5,
             keep_finished_hours: 24,
         }
+    }
+}
+
+/// `[cable]`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CableConfig {
+    /// `async` (only reaches the pages that are connected to this process), `database` (those of
+    /// all processes) or `test` (like `async`, and remember what was sent).
+    pub adapter: CableAdapter,
+    /// Where browsers open WebSockets. Nowhere when empty.
+    pub path: String,
+    /// How often to look for messages of other processes.
+    pub poll_interval_ms: u64,
+}
+
+impl Default for CableConfig {
+    fn default() -> Self {
+        CableConfig { adapter: CableAdapter::Async, path: "/cable".into(), poll_interval_ms: 100 }
     }
 }
 

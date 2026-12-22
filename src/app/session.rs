@@ -1,11 +1,12 @@
 //! The session and the flash, which live in an encrypted cookie.
 
 use super::App;
-use crate::controller::Context;
+use crate::controller::{Context, Target};
 use crate::error::{Error, Result};
-use crate::http::{CookieOptions, Request, Response, SetCookie};
+use crate::http::{CookieOptions, Params, Request, Response, SetCookie};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Map, Value};
+use std::sync::Arc;
 
 /// Browsers ignore cookies whose name and value are longer.
 const MAX_COOKIE: usize = 4096;
@@ -14,12 +15,14 @@ const FLASH: &str = "_flash";
 type Session = Map<String, Value>;
 
 impl App {
-    /// The decrypted session of a request (without flash), e.g. for WebSocket auth.
-    pub fn session_from_request(&self, request: &Request) -> Map<String, Value> {
-        let key = &self.config().session.key;
-        let mut session = request.cookies().get(key).and_then(|cookie| self.decrypt_session(cookie)).unwrap_or_default().0;
-        session.remove(FLASH);
-        session
+    /// The context of a request that opens a WebSocket. It has a session, but there is no
+    /// response that could change it.
+    pub(crate) fn context_for_cable(&self, request: Request) -> Context {
+        let params = Params::parse_query(&request.query);
+        let target = Target { controller: "noolara/cable".into(), action: "connect".into(), ..Default::default() };
+        let c = Context::for_target(self.clone(), Arc::new(request), params, Vec::new(), target);
+        self.load_session(&c);
+        c
     }
 
     /// The session, and when it ends if nobody uses it.

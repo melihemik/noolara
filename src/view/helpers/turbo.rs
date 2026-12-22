@@ -2,7 +2,7 @@
 
 use super::super::engine::RenderState;
 use super::super::tags::{Attributes, block, element, error, html_of, is_nothing, safe, text_of, void_element};
-use super::super::turbo::{Target, id_of, stream_tag};
+use super::super::turbo::{Target, id_of, refresh_tag, stream_tag};
 use super::super::value::Struct;
 use super::capture::render;
 use minijinja::value::{Kwargs, Object, ObjectRepr, Rest, Value, ValueKind, from_args};
@@ -12,6 +12,11 @@ use std::sync::Arc;
 pub(super) fn register(env: &mut Environment<'static>) {
     env.add_global("turbo_stream", Value::from_object(Streams));
     env.add_function("turbo_stream_from", turbo_stream_from);
+    env.add_function("action_cable_meta_tag", |state: &State| -> Result<Value, Error> {
+        let page = RenderState::of(state)?;
+        let path = page.services.cable_path.as_str();
+        Ok(safe(void_element("meta", &Attributes::new([("name", "action-cable-url"), ("content", path)]))))
+    });
     env.add_function("turbo_frame_tag", turbo_frame_tag);
     env.add_function("turbo_refreshes_with", turbo_refreshes_with);
     env.add_function("turbo_exempts_page_from_cache", || turbo_meta("cache-control", "no-cache"));
@@ -85,7 +90,7 @@ fn turbo_meta(name: &str, content: &str) -> Value {
 ///
 /// ```text
 /// {{ turbo_stream.append("posts", post) }}                  {# the partial of the record #}
-/// {{ turbo_stream.replace(post, partial="posts/row") }}
+/// {{ turbo_stream.replace(post, partial="posts/row", locals={"compact": true}) }}
 /// {% call turbo_stream.update("count") %}{{ posts | length }}{% endcall %}
 /// {{ turbo_stream.remove_all(".notice") }}
 /// ```
@@ -106,7 +111,7 @@ impl Object for Streams {
         }
         if method == "refresh" {
             let (kwargs,): (Kwargs,) = from_args(args)?;
-            return Ok(safe(stream_tag("refresh", &Target::Nothing, Attributes::default().with(&kwargs, &[])?, None)));
+            return Ok(safe(refresh_tag(Attributes::default().with(&kwargs, &[])?)));
         }
         let (action, is_all) = method.strip_suffix("_all").map_or((method, false), |action| (action, true));
         if ACTIONS.contains(&action) { stream(state, action, is_all, args) } else { Err(ErrorKind::UnknownMethod.into()) }
@@ -123,28 +128,28 @@ fn stream(state: &State, action: &str, is_all: bool, args: &[Value]) -> Result<V
     };
     let id = if is_all { text_of(target) } else { id_for(std::slice::from_ref(target), "")? };
     let attributes = Attributes::default().with(&kwargs, &["partial", "locals", "collection", "as"])?;
+    let mut options: Vec<(&str, Value)> = Vec::new();
+    for name in ["locals", "collection", "as"] {
+        options.extend(kwargs.get::<Option<Value>>(name)?.map(|value| (name, value)));
+    }
+    // `turbo_stream.replace(post)` shows the post anew.
+    let shown = content.or_else(|| Struct::of(target).map(|_| target));
     let html = if action == "remove" {
         None
     } else if let Some(html) = block(state, &kwargs, &[])? {
         Some(html)
     } else if let Some(partial) = kwargs.get::<Option<Value>>("partial")? {
-        let mut options: Vec<(&str, Value)> = Vec::new();
-        for name in ["locals", "collection", "as"] {
-            if let Some(value) = kwargs.get::<Option<Value>>(name)? {
-                options.push((name, value));
-            }
+        if !options.iter().any(|(name, _)| *name == "collection") {
+            let is_list = shown.is_some_and(|shown| [ValueKind::Seq, ValueKind::Iterable].contains(&shown.kind()));
+            options.extend(shown.map(|shown| (if is_list { "collection" } else { "object" }, shown.clone())));
         }
-        let record = Struct::of(target).filter(|_| !options.iter().any(|(name, _)| *name == "collection"));
-        options.extend(record.map(|_| ("object", target.clone())));
         Some(render(state, Rest(vec![partial, Kwargs::from_iter(options).into()]))?.to_string())
     } else {
-        match content {
-            Some(content) if [ValueKind::Map, ValueKind::Seq, ValueKind::Iterable].contains(&content.kind()) => {
-                Some(render(state, Rest(vec![content.clone()]))?.to_string())
+        match shown {
+            Some(shown) if [ValueKind::Map, ValueKind::Seq, ValueKind::Iterable].contains(&shown.kind()) => {
+                Some(render(state, Rest(vec![shown.clone(), Kwargs::from_iter(options).into()]))?.to_string())
             }
-            Some(content) => Some(html_of(content)),
-            // `turbo_stream.replace(post)` shows the post anew.
-            None if Struct::of(target).is_some() => Some(render(state, Rest(vec![target.clone()]))?.to_string()),
+            Some(shown) => Some(html_of(shown)),
             None => Some(String::new()),
         }
     };

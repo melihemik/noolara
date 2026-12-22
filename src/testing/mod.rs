@@ -14,6 +14,10 @@
 //! }
 //! ```
 
+mod cable;
+
+pub use cable::{TestCable, TestSubscription};
+
 use crate::app::{App, Application};
 use crate::error::Result;
 use crate::http::cookies::{cookie_pair, parse_set_cookie};
@@ -61,8 +65,8 @@ impl TestClient {
         self.cookies.lock().unwrap().clear();
     }
 
-    /// Send a request through the whole stack.
-    pub async fn request(&self, mut req: Request) -> TestResponse {
+    /// Add what the client sends with every request.
+    fn prepare(&self, mut req: Request) -> Request {
         for (k, v) in self.headers.lock().unwrap().iter() {
             if req.header(k).is_none() {
                 req = req.with_header(k, v.clone());
@@ -72,6 +76,12 @@ impl TestClient {
         if !jar.is_empty() && req.header("cookie").is_none() {
             req = req.with_header("cookie", jar);
         }
+        req
+    }
+
+    /// Send a request through the whole stack.
+    pub async fn request(&self, req: Request) -> TestResponse {
+        let req = self.prepare(req);
         let base_url = req.base_url();
         let mut res = self.app.handle(req).await;
         let body = std::mem::take(&mut res.body).into_bytes().await;
@@ -150,6 +160,28 @@ impl TestClient {
         assert!(url::is_local(location, &Request::new("GET", &res.base_url).host), "the redirect leads to another site: {location}");
         let is_whole = location.contains("://");
         self.get(&if is_whole { location.to_string() } else { format!("{}{location}", res.base_url) }).await
+    }
+
+    /// Connect to the [cable](crate::cable), as a page of this client does.
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # use noolara::testing::TestClient;
+    /// # use serde_json::json;
+    /// # async fn f(client: TestClient) {
+    /// let chat = client.cable().await.subscribe("ChatChannel", json!({ "id": 7 })).await;
+    /// chat.perform("speak", json!({ "text": "Hi" })).await;
+    /// assert_eq!(chat.receive().await, json!({ "text": "Hi" }));
+    /// # }
+    /// ```
+    pub async fn cable(&self) -> TestCable {
+        self.try_cable().await.unwrap_or_else(|reason| panic!("the connection was refused: {reason}"))
+    }
+
+    /// The same, or why the connection was refused: `"unauthorized"`.
+    pub async fn try_cable(&self) -> std::result::Result<TestCable, String> {
+        let request = Request::new("GET", &self.app.config().cable.path);
+        TestCable::open(self.app.context_for_cable(self.prepare(request))).await
     }
 
     /// GET a page and return the CSRF token from its form or `csrf_meta_tags`.

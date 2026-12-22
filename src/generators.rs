@@ -802,7 +802,7 @@ fn channel(g: &Gen, name: &str) -> Result<()> {
     g.create(
         &format!("src/channels/{file}.rs"),
         &format!(
-            "use noolara::prelude::*;\n\npub struct {class};\n\nimpl Channel for {class} {{\n    async fn subscribed(sub: &mut Subscription) -> noolara::Result<()> {{\n        sub.stream_from(\"{base}\");\n        Ok(())\n    }}\n\n    async fn receive(sub: &Subscription, data: serde_json::Value) -> noolara::Result<()> {{\n        sub.app().cable().broadcast(\"{base}\", &data);\n        Ok(())\n    }}\n}}\n"
+            "use noolara::prelude::*;\n\n#[derive(Default)]\npub struct {class};\n\nimpl Channel for {class} {{\n    async fn subscribed(&mut self, sub: &Subscription) -> noolara::Result<()> {{\n        sub.stream_from(\"{base}\");\n        Ok(())\n    }}\n\n    async fn perform(&mut self, sub: &Subscription, _action: &str, data: Params) -> noolara::Result<()> {{\n        sub.app().cable().broadcast(\"{base}\", &data.to_value()).await\n    }}\n}}\n"
         ),
     )?;
     g.create(
@@ -813,7 +813,7 @@ fn channel(g: &Gen, name: &str) -> Result<()> {
     )?;
     g.create(
         "app/assets/javascripts/channels/consumer.js",
-        "import { createConsumer } from \"https://cdn.jsdelivr.net/npm/@rails/actioncable@8/+esm\"\n\nexport default createConsumer(\"/cable\")\n",
+        "import { createConsumer } from \"/assets/actioncable.js\"\n\nexport default createConsumer()\n",
     )?;
     g.append_line("src/channels/mod.rs", &format!("pub mod {file};"))?;
     g.inject_before("src/channels/mod.rs", "// noolara:channels", &format!("        .channel::<{file}::{class}>()\n"))

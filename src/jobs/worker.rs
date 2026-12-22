@@ -119,7 +119,11 @@ impl Worker {
 
     fn store(&self) -> Result<(App, Store)> {
         let app = App::upgrade(&self.app).ok_or_else(|| Error::msg("the app has ended"))?;
-        let store = app.jobs().store()?;
+        let mut store = app.jobs().store()?;
+        if let Store::Database(database) = &mut store {
+            // Looking for jobs several times per second would fill the log.
+            database.db = database.db.clone().with_query_logging(false);
+        }
         Ok((app, store))
     }
 

@@ -42,7 +42,8 @@ use syn::{DeriveInput, parse_macro_input};
 /// # On the struct: `#[model(...)]`
 ///
 /// * `table = "people"`: the table; by default the plural of the name (`BlogPost`: `blog_posts`).
-/// * `param_key = "post"`: the name used by forms and translations.
+/// * `param_key = "post"`: the name used by forms and translations. Templates only see what is
+///   serialized, so add `#[serde(rename = "Post")]` for them.
 /// * `sti = "Car"`: the table is shared by several models, and rows of this one have `Car` in
 ///   their `type` column. Needs a field `r#type: String`.
 ///

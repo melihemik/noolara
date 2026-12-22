@@ -1,8 +1,9 @@
 //! JavaScript modules that browsers load without a build step (`importmap-rails`).
 //!
 //! `import "controllers/hello_controller"` works for every file in `app/javascript`. The names
-//! `@hotwired/turbo-rails`, `@hotwired/stimulus` and `@hotwired/stimulus-loading` stand for what
-//! comes with the framework. Others are listed in `config/importmap.toml`:
+//! `@hotwired/turbo-rails`, `@hotwired/stimulus`, `@hotwired/stimulus-loading` and
+//! `@rails/actioncable` stand for what comes with the framework. Others are listed in
+//! `config/importmap.toml`:
 //!
 //! ```toml
 //! "lodash" = "lodash.js"                                    # in vendor/javascript
@@ -17,11 +18,12 @@ use crate::error::{Error, Result};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-const BUILT_IN: [(&str, &str); 4] = [
+const BUILT_IN: [(&str, &str); 5] = [
     ("@hotwired/turbo-rails", "turbo.js"),
     ("@hotwired/turbo", "turbo.js"),
     ("@hotwired/stimulus", "stimulus.js"),
     ("@hotwired/stimulus-loading", "stimulus-loading.js"),
+    ("@rails/actioncable", "actioncable.js"),
 ];
 
 /// A module that scripts can import.
@@ -172,6 +174,7 @@ mod tests {
                 ("@hotwired/turbo", "/assets/turbo.js", false),
                 ("@hotwired/stimulus", "https://cdn.com/stimulus.js", true),
                 ("@hotwired/stimulus-loading", "/assets/stimulus-loading.js", false),
+                ("@rails/actioncable", "/assets/actioncable.js", false),
                 ("application", "/assets/application.js", true),
                 ("controllers/admin/map_controller", "/assets/controllers/admin/map_controller.js", false),
                 ("controllers", "/assets/controllers/index.js", true),

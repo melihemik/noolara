@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use tokio::sync::watch;
 
 /// Builder for an [`App`] (`config/application.rb` + `config/routes.rb`).
 pub struct Application {
@@ -35,7 +36,7 @@ pub struct Application {
     recurring: Vec<crate::jobs::Recurring>,
     /// What can't work. [`Application::build`] tells.
     problems: Vec<Error>,
-    channels: crate::cable::ChannelRegistry,
+    cable: crate::cable::Registry,
     mail: crate::mailer::Hooks,
     db: Option<Db>,
 }
@@ -60,7 +61,7 @@ impl Application {
             jobs: crate::jobs::JobRegistry::new(),
             recurring: Vec::new(),
             problems: Vec::new(),
-            channels: Default::default(),
+            cable: crate::cable::Registry::new(),
             mail: Default::default(),
             db: None,
         }
@@ -232,9 +233,16 @@ impl Application {
         self
     }
 
-    /// Register an ActionCable channel.
+    /// Let pages subscribe to a [channel](crate::cable).
     pub fn channel<C: crate::cable::Channel>(mut self) -> Self {
-        self.channels.register::<C>();
+        self.problems.extend(self.cable.channel::<C>().err());
+        self
+    }
+
+    /// Find out who opens a WebSocket before they can subscribe to channels, see
+    /// [`Connection`](crate::cable::Connection).
+    pub fn cable_connection<C: crate::cable::Connection>(mut self) -> Self {
+        self.cable.connection::<C>();
         self
     }
 
@@ -273,6 +281,10 @@ impl Application {
             None => None,
         };
 
+        if config.cable.adapter == crate::cable::Adapter::Database && db.is_none() {
+            return Err(Error::Config("cable.adapter = \"database\" needs a database: set database.url".into()));
+        }
+
         let mut i18n = I18n::new(&config.i18n.default_locale);
         i18n.set_available_locales(config.i18n.available_locales.clone());
         let locales_dir = config.path("config/locales");
@@ -298,6 +310,7 @@ impl Application {
             import_map: ImportMap::new(&config)?,
             cache: cache.clone(),
             stream_signer: MessageVerifier::new(keys.generate_key("turbo-stream")),
+            cable_path: config.cable.path.clone(),
             mark_errors: config.views.field_with_errors,
             extensions: self.helpers,
         };
@@ -324,8 +337,9 @@ impl Application {
             extensions: self.extensions,
             jobs: crate::jobs::JobSystem::new(&config, self.jobs, self.recurring, app.clone()),
             mailer: mailer.of_app(app.clone()),
-            cable: crate::cable::Cable::new(self.channels),
+            cable: crate::cable::Cable::new(&config, self.cable, app.clone()),
             storage: crate::storage::Storage::new(config.path(&config.storage.root)),
+            ending: watch::channel(false).0,
             db,
             config: *config,
         }));
