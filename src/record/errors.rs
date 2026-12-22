@@ -5,12 +5,15 @@ use crate::support::current;
 use serde::Serialize;
 use serde::ser::SerializeMap;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ErrorEntry {
     pub attribute: String,
     /// What is wrong in a form for programs: `blank`, `too_short`, `taken`, ...
     pub kind: String,
     pub message: String,
+    /// Which of the associated records it is about, for attributes like `comments.body`. The
+    /// first is 0.
+    pub position: Option<usize>,
 }
 
 /// The validation errors of a record.
@@ -43,6 +46,11 @@ impl Errors {
         Errors { model: Some(name), context: context.to_string(), entries: Vec::new() }
     }
 
+    /// The model that the errors are about: `"blog_post"`.
+    pub(crate) fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
     /// What the record is validated for: `"create"`, `"update"`, or the context given to
     /// [`Record::save_in`](crate::record::Record::save_in).
     pub fn context(&self) -> &str {
@@ -51,7 +59,7 @@ impl Errors {
 
     /// Add a message of your own. The attribute `"base"` stands for the record as a whole.
     pub fn add(&mut self, attribute: &str, message: impl Into<String>) {
-        self.push(ErrorEntry { attribute: attribute.into(), kind: "invalid".into(), message: message.into() });
+        self.push(ErrorEntry { attribute: attribute.into(), kind: "invalid".into(), message: message.into(), position: None });
     }
 
     /// Add an error by its kind, with the message from the translations:
@@ -65,15 +73,13 @@ impl Errors {
     pub fn add_kind_with(&mut self, attribute: &str, kind: &str, values: &[(&str, &str)]) {
         let (i18n, locale) = current::translations();
         let message = i18n.error_message(&locale, self.model.as_deref(), attribute, kind, values);
-        self.push(ErrorEntry { attribute: attribute.into(), kind: kind.into(), message });
+        self.push(ErrorEntry { attribute: attribute.into(), kind: kind.into(), message, position: None });
     }
 
     /// Add an error with the message of the validation, or the usual one.
     pub(crate) fn report(&mut self, attribute: &str, kind: &str, message: Option<&str>, values: &[(&str, &str)]) {
-        match message {
-            Some(m) => self.push(ErrorEntry { attribute: attribute.into(), kind: kind.into(), message: interpolate(m, values) }),
-            None => self.add_kind_with(attribute, kind, values),
-        }
+        let Some(message) = message else { return self.add_kind_with(attribute, kind, values) };
+        self.push(ErrorEntry { attribute: attribute.into(), kind: kind.into(), message: interpolate(message, values), position: None });
     }
 
     pub fn push(&mut self, error: ErrorEntry) {
@@ -145,6 +151,23 @@ impl Errors {
         self.entries.iter().filter(|e| e.attribute == attribute).map(|e| self.full_message(e)).collect()
     }
 
+    /// The errors of an associated record, with the names that its attributes have there:
+    /// `comments.body` of the second comment is `body`.
+    pub(crate) fn of_child(&self, association: &str, position: Option<usize>, model: Option<String>) -> Errors {
+        let entries = self.entries.iter().filter(|error| position.is_none() || error.position == position);
+        let own = entries.filter_map(|error| {
+            let attribute = error.attribute.strip_prefix(association)?.strip_prefix('.')?;
+            Some(ErrorEntry { attribute: attribute.into(), position: None, ..error.clone() })
+        });
+        Errors { model, context: self.context.clone(), entries: own.collect() }
+    }
+
+    /// Drop all errors about an attribute except for the first one.
+    pub(crate) fn keep_first(&mut self, attribute: &str) {
+        let mut is_first = true;
+        self.entries.retain(|error| error.attribute != attribute || std::mem::take(&mut is_first));
+    }
+
     /// Append all errors of `other`.
     pub fn merge(&mut self, other: Errors) {
         self.entries.extend(other.entries);
@@ -180,6 +203,9 @@ impl<'a> IntoIterator for &'a Errors {
 
 impl Serialize for Errors {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if crate::view::offer::<S>(|| minijinja::Value::from_object(self.clone())) {
+            return s.serialize_unit();
+        }
         let attributes = self.attributes();
         let mut map = s.serialize_map(Some(attributes.len()))?;
         for attribute in attributes {

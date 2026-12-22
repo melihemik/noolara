@@ -9,6 +9,8 @@
 //! assert!(3.hours().from_now() > now());
 //! ```
 
+use super::current;
+use crate::i18n::I18n;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
 
 /// The current UTC time (`Time.current`), in microseconds like the databases store it.
@@ -186,43 +188,64 @@ pub fn parse_timestamp(s: &str) -> Option<DateTime<Utc>> {
     None
 }
 
-/// Approximate distance between two times in words, like Rails' `distance_of_time_in_words`.
+/// Roughly how far apart two times are, in the language of the current request or job
+/// (`distance_of_time_in_words`): `"about 2 hours"`.
 pub fn distance_of_time_in_words(from: DateTime<Utc>, to: DateTime<Utc>) -> String {
-    let secs = (to - from).num_seconds().abs();
-    let minutes = (secs as f64 / 60.0).round() as i64;
-    match minutes {
-        0 => {
-            if secs < 30 {
-                "less than a minute".into()
-            } else {
-                "1 minute".into()
-            }
-        }
-        1 => "1 minute".into(),
-        2..=44 => format!("{minutes} minutes"),
-        45..=89 => "about 1 hour".into(),
-        90..=1439 => format!("about {} hours", (minutes as f64 / 60.0).round() as i64),
-        1440..=2519 => "1 day".into(),
-        2520..=43199 => format!("{} days", (minutes as f64 / 1440.0).round() as i64),
-        43200..=86399 => "about 1 month".into(),
-        86400..=525599 => format!("{} months", (minutes as f64 / 43200.0).round() as i64),
-        _ => {
-            let years = minutes / 525600;
-            let remainder = minutes % 525600;
-            if remainder < 131400 {
-                if years == 1 { "about 1 year".into() } else { format!("about {years} years") }
-            } else if remainder < 394200 {
-                format!("over {years} {}", if years == 1 { "year" } else { "years" })
-            } else {
-                format!("almost {} years", years + 1)
-            }
-        }
-    }
+    let (i18n, locale) = current::translations();
+    i18n.distance_of_time_in_words(&locale, from, to, false)
 }
 
 /// `time_ago_in_words(3.minutes().ago())` -> `"3 minutes"`.
 pub fn time_ago_in_words(time: DateTime<Utc>) -> String {
     distance_of_time_in_words(time, Utc::now())
+}
+
+/// The translation for a distance, and the number in it.
+fn distance(from: DateTime<Utc>, to: DateTime<Utc>, include_seconds: bool) -> (&'static str, i64) {
+    const YEAR: i64 = 525_600;
+    let (from, to) = (from.min(to), from.max(to));
+    let seconds = (to - from).num_seconds();
+    let rounded = |unit: i64| (seconds + unit * 30) / (unit * 60);
+    let minutes = rounded(1);
+    match minutes {
+        0 | 1 if include_seconds => match seconds {
+            0..=4 => ("less_than_x_seconds", 5),
+            5..=9 => ("less_than_x_seconds", 10),
+            10..=19 => ("less_than_x_seconds", 20),
+            20..=39 => ("half_a_minute", 1),
+            40..=59 => ("less_than_x_minutes", 1),
+            _ => ("x_minutes", 1),
+        },
+        0 => ("less_than_x_minutes", 1),
+        1..=44 => ("x_minutes", minutes),
+        45..=89 => ("about_x_hours", 1),
+        90..=1439 => ("about_x_hours", rounded(60)),
+        1440..=2519 => ("x_days", 1),
+        2520..=43199 => ("x_days", rounded(1440)),
+        43200..=86399 => ("about_x_months", rounded(43200)),
+        86400..YEAR => ("x_months", rounded(43200)),
+        _ => {
+            // Years are 365 days here, so leap days don't count.
+            let first = from.year() + i32::from(from.month() >= 3);
+            let last = to.year() - i32::from(to.month() < 3);
+            let leap_days = (first..=last).filter(|year| NaiveDate::from_ymd_opt(*year, 2, 29).is_some()).count();
+            let minutes = minutes - leap_days as i64 * 1440;
+            let years = minutes / YEAR;
+            match minutes % YEAR {
+                rest if rest < YEAR / 4 => ("about_x_years", years),
+                rest if rest < YEAR * 3 / 4 => ("over_x_years", years),
+                _ => ("almost_x_years", years + 1),
+            }
+        }
+    }
+}
+
+impl I18n {
+    /// Roughly how far apart two times are, optionally also below a minute.
+    pub fn distance_of_time_in_words(&self, locale: &str, from: DateTime<Utc>, to: DateTime<Utc>, include_seconds: bool) -> String {
+        let (key, count) = distance(from, to, include_seconds);
+        self.t(locale, &format!("datetime.distance_in_words.{key}"), &[("count", &count.to_string())])
+    }
 }
 
 #[cfg(test)]
@@ -241,13 +264,31 @@ mod tests {
 
     #[test]
     fn words() {
-        let base = ymd(2024, 1, 1);
-        assert_eq!(distance_of_time_in_words(base, base + 10.seconds()), "less than a minute");
-        assert_eq!(distance_of_time_in_words(base, base + 3.minutes()), "3 minutes");
-        assert_eq!(distance_of_time_in_words(base, base + 50.minutes()), "about 1 hour");
-        assert_eq!(distance_of_time_in_words(base, base + 5.hours()), "about 5 hours");
-        assert_eq!(distance_of_time_in_words(base, base + 3.days()), "3 days");
-        assert_eq!(distance_of_time_in_words(base, base + 400.days()), "about 1 year");
+        let base = ymd(2023, 1, 1);
+        let distances = [
+            (10.seconds(), "less than a minute"),
+            (30.seconds(), "1 minute"),
+            (3.minutes(), "3 minutes"),
+            (50.minutes(), "about 1 hour"),
+            (5.hours(), "about 5 hours"),
+            (30.hours(), "1 day"),
+            (3.days(), "3 days"),
+            (40.days(), "about 1 month"),
+            (59.days(), "about 2 months"),
+            (100.days(), "3 months"),
+            (365.days(), "about 1 year"),
+            (500.days(), "over 1 year"),
+            (700.days(), "almost 2 years"),
+            (1461.days(), "about 4 years"),
+        ];
+        for (distance, words) in distances {
+            assert_eq!(distance_of_time_in_words(base, base + distance), words);
+            assert_eq!(distance_of_time_in_words(base + distance, base), words);
+        }
+        let i18n = I18n::new("en");
+        let precisely = |seconds: i64, locale| i18n.distance_of_time_in_words(locale, base, base + seconds.seconds(), true);
+        assert_eq!((precisely(7, "en"), precisely(25, "tr")), ("less than 10 seconds".into(), "yarım dakika".into()));
+        assert_eq!(precisely(7200, "tr"), "2 saat civarı");
     }
 
     #[test]

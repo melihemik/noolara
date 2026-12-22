@@ -4,6 +4,7 @@ use crate::error::{Error, Result};
 use crate::record::validations::Length;
 use crate::record::value::Value;
 use crate::support::Blank;
+use crate::view::Unsaved;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 fn not_loaded<F>() -> Error {
@@ -105,7 +106,11 @@ macro_rules! single_association {
         }
         impl<T: Serialize> Serialize for $name<T> {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                self.state.as_ref().and_then(Option::as_ref).serialize(serializer)
+                let record = self.state.as_ref().and_then(Option::as_ref).serialize(serializer);
+                if self.pending == Pending::Destroy {
+                    crate::view::report_unsaved::<S>(|| Unsaved { ids: None, destroyed: Some(Vec::new()) });
+                }
+                record
             }
         }
         impl<'de, T: Deserialize<'de>> Deserialize<'de> for $name<T> {
@@ -273,7 +278,18 @@ impl<T: PartialEq> PartialEq for HasMany<T> {
 }
 impl<T: Serialize> Serialize for HasMany<T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.records.serialize(serializer)
+        let records = self.records.serialize(serializer);
+        if let Some(changes) = &self.changes {
+            let id = |key: &Value| match key {
+                Value::Int(id) => (*id).into(),
+                key => key.to_string().into(),
+            };
+            crate::view::report_unsaved::<S>(|| Unsaved {
+                ids: changes.ids.as_ref().map(|ids| ids.iter().map(id).collect()),
+                destroyed: Some(changes.destroy.iter().map(Value::to_string).collect()),
+            });
+        }
+        records
     }
 }
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for HasMany<T> {

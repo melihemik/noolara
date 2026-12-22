@@ -143,6 +143,21 @@ pub(crate) fn set_locale(locale: &str) {
     with(|c| c.locale = locale.to_string());
 }
 
+/// Run something in another language than that of the request.
+pub(crate) fn in_locale<T>(locale: &str, f: impl FnOnce() -> T) -> T {
+    /// Goes back to the language that was there, also after a panic.
+    struct Back(Option<String>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            if let Some(locale) = self.0.take() {
+                with(|c| c.locale = locale);
+            }
+        }
+    }
+    let _back = Back(with(|c| std::mem::replace(&mut c.locale, locale.to_string())));
+    f()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,6 +172,16 @@ mod tests {
             scope(async { assert_eq!(get::<u8>(), None) }).await;
             assert_eq!((get::<u8>(), get::<&str>(), get::<u16>()), (Some(1), Some("text"), None));
             assert_eq!((take::<u8>(), get::<u8>()), (Some(1), None));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn another_language_for_a_moment() {
+        assert_eq!(in_locale("tr", locale), "en", "there is no request");
+        scope(async {
+            assert_eq!(in_locale("tr", || (locale(), in_locale("de", locale), locale())), ("tr".into(), "de".into(), "tr".into()));
+            assert_eq!(locale(), "en");
         })
         .await;
     }

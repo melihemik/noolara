@@ -2,6 +2,7 @@
 
 use super::fields::{HasMany, HasOne, Pending};
 use crate::error::{Error, Result};
+use crate::record::dirty::assign_param;
 use crate::record::model::Model;
 use crate::record::value::{FromValue, Value};
 use crate::support::inflector::singularize;
@@ -44,10 +45,8 @@ fn all_blank(attributes: &Map<String, Json>) -> bool {
 }
 
 fn assign<T: Model>(record: &mut T, attributes: &Map<String, Json>) -> Result<()> {
-    for (name, value) in attributes.iter().filter(|(name, _)| *name != "id" && *name != "_destroy") {
-        record.assign_attribute(name, value)?;
-    }
-    Ok(())
+    let own = attributes.iter().filter(|(name, _)| *name != "id" && *name != "_destroy");
+    own.into_iter().try_for_each(|(name, value)| assign_param(record, name, value))
 }
 
 /// `post[comments_attributes][0][body]=...` (`accepts_nested_attributes_for :comments`). An

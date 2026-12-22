@@ -68,7 +68,8 @@ impl<K: PrimaryKey> KeyField for Option<K> {
 /// It reads like an `Option` and prints like the key itself. It also remembers the record as it
 /// is stored in the database, so saving writes only what changed, and `changes()` or
 /// `saved_change_to("title")` can tell what that was. (A plain `Option<i64>` works too; then
-/// every save writes every column.)
+/// every save writes every column, and a request parameter that doesn't fit its attribute is an
+/// error at once instead of one of the validation errors.)
 ///
 /// A record with a new `Id` is a new record. To give a stored record another key, change the one
 /// it has: `*country.code = Some("TR".into())`.
@@ -200,6 +201,7 @@ impl<K: Hash> Hash for Id<K> {
 }
 impl<K: Serialize> Serialize for Id<K> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        crate::view::report_key::<S>(self.history.param.as_ref(), &self.history.refused);
         self.key.serialize(serializer)
     }
 }
@@ -230,11 +232,26 @@ pub struct History {
     stored: Option<Arc<Row>>,
     before: Option<Arc<Row>>,
     created: bool,
+    /// How the stored record appears in URLs, if that isn't just its key.
+    param: Option<Arc<str>>,
+    refused: Vec<Refused>,
+}
+
+/// A request parameter that doesn't fit the type of its attribute.
+#[derive(Debug, Clone)]
+pub(crate) struct Refused {
+    pub attribute: String,
+    /// What is wrong with it, as the kind of a validation error.
+    pub kind: String,
+    /// What was sent. The visitor sees it again in the form.
+    pub param: serde_json::Value,
+    /// What the attribute has been all the while. If it gets another value, this is over.
+    pub kept: Option<Value>,
 }
 
 impl History {
     fn loaded(row: Row) -> Self {
-        History { stored: Some(Arc::new(row)), before: None, created: false }
+        History { stored: Some(Arc::new(row)), ..History::default() }
     }
 
     /// The row as it is stored now; `None` for a record that isn't saved yet.
@@ -255,6 +272,7 @@ impl History {
     pub(crate) fn save(&mut self, row: Row) {
         self.created = self.stored.is_none();
         self.before = self.stored.replace(Arc::new(row));
+        self.refused.clear();
     }
 
     /// The stored row now has this value, without a save having taken place.
@@ -262,6 +280,24 @@ impl History {
         if let Some(row) = &mut self.stored {
             Arc::make_mut(row).set(column, value);
         }
+    }
+
+    pub(crate) fn set_param(&mut self, param: Option<String>) {
+        self.param = param.map(Arc::from);
+    }
+
+    pub(crate) fn refused(&self) -> &[Refused] {
+        &self.refused
+    }
+
+    /// Remember whether the last parameter for an attribute was refused.
+    pub(crate) fn set_refused(&mut self, attribute: &str, refused: Option<Refused>) {
+        self.refused.retain(|earlier| earlier.attribute != attribute);
+        self.refused.extend(refused);
+    }
+
+    pub(crate) fn forget_refused(&mut self) {
+        self.refused.clear();
     }
 
     pub(crate) fn clear(&mut self) {

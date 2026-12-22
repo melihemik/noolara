@@ -34,11 +34,13 @@ mod cors;
 mod dispatch;
 mod errors;
 mod hosts;
+mod importmap;
 mod session;
 mod static_files;
 
 pub use assets::Assets;
 pub use builder::Application;
+pub(crate) use importmap::ImportMap;
 
 use crate::cache::{Cache, RateLimiter};
 use crate::config::Config;

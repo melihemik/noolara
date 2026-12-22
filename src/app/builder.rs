@@ -1,7 +1,7 @@
 //! Putting an application together.
 
 use super::hosts::AllowedHosts;
-use super::{App, AppInner, Assets, Middleware, Next, SeedFn};
+use super::{App, AppInner, Assets, ImportMap, Middleware, Next, SeedFn};
 use crate::cache::{Cache, RateLimiter};
 use crate::config::Config;
 use crate::controller::Context;
@@ -11,8 +11,8 @@ use crate::http::network::TrustedProxies;
 use crate::i18n::I18n;
 use crate::record::{Db, Migration};
 use crate::routing::Router;
-use crate::security::{KeyGenerator, MessageEncryptor};
-use crate::view::ViewEngine;
+use crate::security::{KeyGenerator, MessageEncryptor, MessageVerifier};
+use crate::view::{Extension, Services, ViewEngine};
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::future::Future;
@@ -29,6 +29,7 @@ pub struct Application {
     extensions: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
     initializers: Vec<Box<dyn FnOnce(&App) + Send>>,
     i18n_setup: Vec<Box<dyn FnOnce(&mut I18n) + Send>>,
+    helpers: Vec<Extension>,
     jobs: crate::jobs::JobRegistry,
     channels: crate::cable::ChannelRegistry,
     db: Option<Db>,
@@ -50,6 +51,7 @@ impl Application {
             extensions: HashMap::new(),
             initializers: Vec::new(),
             i18n_setup: Vec::new(),
+            helpers: Vec::new(),
             jobs: Default::default(),
             channels: Default::default(),
             db: None,
@@ -117,6 +119,28 @@ impl Application {
         self
     }
 
+    /// Add functions and filters of your own to templates (`app/helpers`).
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # fn f(app: Application) -> Application {
+    /// app.helpers(|env| {
+    ///     // {{ reading_time(post.body) }}, and {{ post.body | reading_time }}
+    ///     fn reading_time(text: &str) -> String {
+    ///         format!("{} min", text.split_whitespace().count().div_ceil(200))
+    ///     }
+    ///     env.add_function("reading_time", reading_time);
+    ///     env.add_filter("reading_time", reading_time);
+    /// })
+    /// # }
+    /// ```
+    ///
+    /// The closure runs again whenever templates are reloaded.
+    pub fn helpers(mut self, f: impl Fn(&mut minijinja::Environment<'static>) + Send + Sync + 'static) -> Self {
+        self.helpers.push(Arc::new(f));
+        self
+    }
+
     /// Register a background job type (needed by the `database` adapter and `jobs:work`).
     pub fn job<J: crate::jobs::Job>(mut self) -> Self {
         self.jobs.register::<J>();
@@ -173,17 +197,26 @@ impl Application {
         let i18n = Arc::new(i18n);
 
         let assets = Arc::new(Assets::new(&config));
-        let views = ViewEngine::new(&config, assets.clone(), routes.clone(), i18n.clone());
         let cache = match config.cache.store.as_str() {
             "null" => Cache::null(),
             "memory" => Cache::memory(config.cache.max_entries),
             other => return Err(Error::Config(format!("cache.store: there is no {other:?}, only \"memory\" and \"null\""))),
         };
         let keys = KeyGenerator::new(&config.secret_key_base);
+        let services = Services {
+            routes: routes.clone(),
+            i18n: i18n.clone(),
+            assets: assets.clone(),
+            import_map: ImportMap::new(&config)?,
+            cache: cache.clone(),
+            stream_signer: MessageVerifier::new(keys.generate_key("turbo-stream")),
+            mark_errors: config.views.field_with_errors,
+            extensions: self.helpers,
+        };
 
         let app = App(Arc::new(AppInner {
             routes,
-            views,
+            views: ViewEngine::new(&config, services),
             assets,
             i18n,
             cache,
@@ -205,7 +238,6 @@ impl Application {
             config,
         }));
         app.0.jobs.attach(&app);
-        app.0.views.set_stream_signer(app.message_verifier("turbo-stream"));
         for initializer in self.initializers {
             initializer(&app);
         }

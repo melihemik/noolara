@@ -2,19 +2,23 @@ tr:
   date:
     formats:
       default: "%d.%m.%Y"
-      short: "%d %b"
-      long: "%d %B %Y"
+      short: "%-d %b"
+      long: "%-d %B %Y"
     month_names: [~, Ocak, Şubat, Mart, Nisan, Mayıs, Haziran, Temmuz, Ağustos, Eylül, Ekim, Kasım, Aralık]
     abbr_month_names: [~, Oca, Şub, Mar, Nis, May, Haz, Tem, Ağu, Eyl, Eki, Kas, Ara]
     day_names: [Pazar, Pazartesi, Salı, Çarşamba, Perşembe, Cuma, Cumartesi]
     abbr_day_names: [Paz, Pzt, Sal, Çar, Per, Cum, Cmt]
   time:
     formats:
-      default: "%d %B %Y %A %H:%M:%S"
-      short: "%d %b %H:%M"
-      long: "%d %B %Y, %H:%M"
+      default: "%-d %B %Y %A %H:%M:%S"
+      short: "%-d %b %H:%M"
+      long: "%-d %B %Y, %H:%M"
+    am: öö
+    pm: ös
   datetime:
     distance_in_words:
+      half_a_minute: yarım dakika
+      less_than_x_seconds: {one: 1 saniyeden az, other: "%{count} saniyeden az"}
       less_than_x_minutes: {one: 1 dakikadan az, other: "%{count} dakikadan az"}
       x_minutes: {one: 1 dakika, other: "%{count} dakika"}
       about_x_hours: {one: 1 saat civarı, other: "%{count} saat civarı"}
@@ -28,11 +32,21 @@ tr:
     format:
       separator: ","
       delimiter: "."
+      precision: 3
     currency:
-      unit: "₺"
-      separator: ","
-      delimiter: "."
-      unit_after: true
+      format: {format: "%n %u", unit: "₺", precision: 2}
+    percentage:
+      format: {format: "%%n", delimiter: "", precision: 1}
+    precision:
+      format: {delimiter: ""}
+    human:
+      format: {delimiter: "", precision: 3, significant: true, strip_insignificant_zeros: true}
+      storage_units:
+        format: "%n %u"
+        units: {byte: Bayt, kb: KB, mb: MB, gb: GB, tb: TB, pb: PB, eb: EB}
+      decimal_units:
+        format: "%n %u"
+        units: {unit: "", thousand: Bin, million: Milyon, billion: Milyar, trillion: Trilyon, quadrillion: Katrilyon}
   helpers:
     submit:
       create: "%{model} Oluştur"
@@ -47,6 +61,10 @@ tr:
       last_word_connector: " ve "
   errors:
     format: "%{attribute} %{message}"
+    template:
+      header:
+        one: "%{model} kaydedilemedi, 1 hata var:"
+        other: "%{model} kaydedilemedi, %{count} hata var:"
     pages:
       "400": "Tarayıcınızın gönderdiği istek anlaşılamadı. Lütfen kontrol edip yeniden deneyin."
       "401": "Bu sayfayı görmek için lütfen giriş yapın."

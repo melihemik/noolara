@@ -167,7 +167,7 @@ fn assignment(model: &Model, associations: TokenStream) -> TokenStream {
     let assignable = model.fields.iter().filter(|f| (f.is_virtual() || f.is_column() && !is_protected(f)) && !f.protected);
     let arms = assignable.map(|f| {
         let (name, ident) = (&f.name, &f.ident);
-        quote!(#name => self.#ident = ::noolara::record::value::cast_param(param)?,)
+        quote!(#name => self.#ident = ::noolara::record::value::cast_param(#name, param)?,)
     });
     // Without a field to keep it in, the password is hashed at once. An empty field of a form
     // stands for the password there is.

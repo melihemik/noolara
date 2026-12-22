@@ -1,10 +1,10 @@
 //! What changed in a record since it was loaded or saved (`ActiveModel::Dirty`).
 
 use super::db::Row;
-use super::key::{Change, History};
-use super::model::ModelSchema;
+use super::key::{Change, History, Refused};
+use super::model::{Model, ModelSchema};
 use super::value::Value;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 pub(crate) const LOCK_VERSION: &str = "lock_version";
 
@@ -72,7 +72,7 @@ pub(crate) fn saved_changes<M: ModelSchema>(record: &M) -> Vec<Change> {
 }
 
 /// The record has been written the way it is now, apart from changes to read-only columns.
-pub(crate) fn mark_saved<M: ModelSchema>(record: &mut M, created: bool) {
+pub(crate) fn mark_saved<M: Model>(record: &mut M, created: bool) {
     let (mut names, mut values) = (Vec::new(), Vec::new());
     for (column, value) in columns(record) {
         let kept = stored(record).filter(|_| !created && M::readonly_columns().contains(&column)).and_then(|row| row.get(column));
@@ -82,13 +82,55 @@ pub(crate) fn mark_saved<M: ModelSchema>(record: &mut M, created: bool) {
     if let Some(history) = record.history_mut() {
         history.save(Row::new(names.into(), values));
     }
+    remember_param(record);
+}
+
+/// Set an attribute from a request parameter. If that isn't possible, the record remembers it for
+/// the validations.
+pub(crate) fn assign_param<M: ModelSchema>(record: &mut M, name: &str, param: &serde_json::Value) -> Result<()> {
+    let error = match record.assign_attribute(name, param) {
+        Ok(_) => None,
+        Err(missing @ Error::RecordNotFound(_)) => return Err(missing),
+        Err(error) => Some(error),
+    };
+    if record.history().is_none() {
+        return error.map_or(Ok(()), Err);
+    }
+    let kept = record.attribute(name);
+    let refused = error.map(|error| {
+        log::debug!("{} can't take {name}: {error}", M::model_name());
+        let kind = error.validation_errors().and_then(|errors| errors.iter().next()).map_or("invalid", |error| &error.kind);
+        Refused { attribute: name.to_string(), kind: kind.to_string(), param: param.clone(), kept }
+    });
+    if let Some(history) = record.history_mut() {
+        history.set_refused(name, refused);
+    }
+    Ok(())
+}
+
+/// The attributes that couldn't take the last parameter for them, and what is wrong with it.
+pub(crate) fn refused_params<M: ModelSchema>(record: &M) -> Vec<(String, String)> {
+    let all = record.history().map(History::refused).unwrap_or_default();
+    let current = all.iter().filter(|refused| record.attribute(&refused.attribute) == refused.kept);
+    current.map(|refused| (refused.attribute.clone(), refused.kind.clone())).collect()
+}
+
+/// Keep how the stored record appears in URLs, for templates: a title that isn't saved yet must
+/// not change the address that its form is sent to.
+pub(crate) fn remember_param<M: Model>(record: &mut M) {
+    let param = record.to_param();
+    let is_key = param == record.id_value().to_string();
+    if let Some(history) = record.history_mut() {
+        history.set_param((!is_key).then_some(param));
+    }
 }
 
 /// The database holds this value now, without the record having been saved.
-pub(crate) fn overwrite<M: ModelSchema>(record: &mut M, column: &str, value: Value) -> Result<()> {
+pub(crate) fn overwrite<M: Model>(record: &mut M, column: &str, value: Value) -> Result<()> {
     record.set_attribute(column, value.clone())?;
     if let Some(history) = record.history_mut() {
         history.overwrite(column, value);
     }
+    remember_param(record);
     Ok(())
 }

@@ -2,10 +2,12 @@
 //! string and number formatting.
 
 pub mod current;
+pub mod html;
 pub mod inflector;
 pub mod number;
 pub mod time;
 
+pub use html::*;
 pub use inflector::*;
 pub use number::*;
 pub use time::*;
@@ -192,37 +194,6 @@ pub(crate) async fn unblock<T: Send + 'static>(work: impl FnOnce() -> T + Send +
     tokio::task::spawn_blocking(work).await.map_err(|e| crate::Error::msg(format!("a task failed: {e}")))
 }
 
-/// Escape a string for safe inclusion in HTML text or attribute values.
-pub fn escape_html(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 8);
-    for c in input.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// Remove HTML tags from a string (`strip_tags`).
-pub fn strip_tags(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut in_tag = false;
-    for c in input.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            _ if !in_tag => out.push(c),
-            _ => {}
-        }
-    }
-    out
-}
-
 /// Generate a cryptographically secure random token of `bytes` length, hex-encoded.
 pub fn secure_random_hex(bytes: usize) -> String {
     use rand::RngCore;
@@ -296,8 +267,6 @@ mod tests {
         assert_eq!("  foo   bar \n baz ".squish(), "foo bar baz");
         assert_eq!("one two three four".truncate_words(2), "one two...");
         assert_eq!("  a\n    b\n  c".strip_heredoc(), "a\n  b\nc");
-        assert_eq!(escape_html("<a href=\"x\">&</a>"), "&lt;a href=&quot;x&quot;&gt;&amp;&lt;/a&gt;");
-        assert_eq!(strip_tags("<p>Hello <b>World</b></p>"), "Hello World");
         assert_eq!(secure_random_hex(16).len(), 32);
         assert!(secure_random_base58(24).chars().all(|c| c.is_ascii_alphanumeric() && !"0OIl".contains(c)));
     }

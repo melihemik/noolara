@@ -1,89 +1,64 @@
-//! ActionView: Jinja-style templates in `app/views` with implicit layouts, partials,
-//! `content_for`, route helpers (`post_path(post)`), form builders and the usual
-//! Rails view helpers (`link_to`, `button_to`, `time_ago_in_words`, ...).
+//! ActionView: templates in `app/views` with layouts, partials, forms and helpers.
 //!
 //! `c.render("posts/index", ...)` renders `posts/index.html`, or for clients that prefer another
 //! format, `posts/index.json` or `posts/index.turbo_stream`. HTML is wrapped in
-//! `layouts/<layout>.html`, where the page is available as `{{ content }}` (alias `{{ yield }}`).
+//! `layouts/application.html`, where the page is `{{ content }}` (or `{{ yield }}`). A page that
+//! begins with `{% extends "layouts/plain.html" %}` has its layout already.
 //!
 //! ```text
 //! {# app/views/posts/index.html #}
 //! {{ provide("title", "Posts") }}
-//! <h1>{{ t("posts.title") }}</h1>
-//! {% for post in posts %}
-//!   {{ render("post", post=post) }}            {# app/views/posts/_post.html #}
-//! {% endfor %}
+//! <h1>{{ t(".title") }}</h1>
+//! {{ render(posts) }}                          {# app/views/posts/_post.html for each #}
 //! {{ link_to("New post", new_post_path(), class="button") }}
 //! ```
+//!
+//! The templates are Jinja ([minijinja]), with helpers in place of Ruby's blocks:
+//! `{% call form_with(...) %}...{% endcall %}`. Everything is escaped that isn't known to be HTML.
+//!
+//! # Variants of templates
+//!
+//! `about.tr.html` is `about.html` in Turkish, and `about+phone.html` is for phones, after
+//! [`Context::set_variant("phone")`](crate::controller::Context::set_variant).
+//!
+//! # Helpers
+//!
+//! | | |
+//! | --- | --- |
+//! | Pages | `render`, `content_for`, `provide`, `has_content_for`, `cache`, `cache_if`, `cycle`, `debug` |
+//! | Links | `post_path(post)`, `post_url(post)`, `url_for`, `link_to`, `link_to_if`, `link_to_unless`, `link_to_unless_current`, `button_to`, `mail_to`, `phone_to`, `sms_to`, `current_page`, `back_url` |
+//! | Forms | `form_with`, `fields`, `fields_for`, `options_for_select`, `text_field_tag` and the like |
+//! | Tags | `tag.div("...", class="...")`, `class_names`, `dom_id`, `dom_class` |
+//! | Assets | `stylesheet_link_tag`, `javascript_importmap_tags`, `javascript_include_tag`, `javascript_tag`, `image_tag`, `picture_tag`, `video_tag`, `audio_tag`, `favicon_link_tag`, `preload_link_tag`, `auto_discovery_link_tag`, `asset_path`, `asset_url` |
+//! | Text | `truncate`, `truncate_words`, `simple_format`, `highlight`, `excerpt`, `word_wrap`, `sanitize`, `strip_tags`, `strip_links`, `to_sentence`, `pluralize`, `safe_join` |
+//! | Numbers | `number_to_currency`, `number_with_delimiter`, `number_with_precision`, `number_to_percentage`, `number_to_human`, `number_to_human_size`, `number_to_phone` |
+//! | Dates | `l`, `time_ago_in_words`, `distance_of_time_in_words`, `time_tag`, `strftime` |
+//! | Languages | `t`, `human_model_name`, `human_attribute_name` |
+//! | Turbo | `turbo_frame_tag`, `turbo_stream_from`, `turbo_stream.append(...)`, `turbo_refreshes_with` |
+//! | Security | `csrf_meta_tags`, `csp_meta_tag`, `csp_nonce`, `authenticity_token` |
+//!
+//! Those for text, numbers and dates are filters as well: `{{ post.title | truncate(20) }}`.
+//! [`Application::helpers`](crate::Application::helpers) adds your own.
+//!
+//! # Variables
+//!
+//! Besides those given to `render`, there are `notice`, `alert`, `flash`, `params`, `session`,
+//! `request`, `current_path`, `controller_name`, `action_name`, `locale`, `format`, `env`,
+//! `app_name`, and what [`Context::assign`](crate::controller::Context::assign) has set.
 
 mod engine;
-mod form;
 mod globals;
 mod helpers;
+mod tags;
+mod turbo;
+mod value;
 
-pub(crate) use engine::write_value;
+pub use crate::context;
+pub(crate) use engine::{Extension, Services, write_value};
 pub use engine::{Page, ViewEngine};
-pub use form::FormBuilder;
-pub use minijinja::context;
-
-/// Turbo Stream actions (`turbo_stream.append`, `replace`, ...).
-///
-/// ```
-/// use noolara::view::TurboStream;
-/// let html = TurboStream::new().append("messages", "<p>Hi</p>").remove("message_1").to_html();
-/// assert!(html.contains(r#"<turbo-stream action="append" target="messages"><template><p>Hi</p></template></turbo-stream>"#));
-/// ```
-#[derive(Debug, Clone, Default)]
-pub struct TurboStream {
-    parts: Vec<String>,
-}
-
-impl TurboStream {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn action(mut self, action: &str, target: &str, html: Option<&str>) -> Self {
-        let target = crate::support::escape_html(target);
-        let part = match html {
-            Some(h) => format!("<turbo-stream action=\"{action}\" target=\"{target}\"><template>{h}</template></turbo-stream>"),
-            None => format!("<turbo-stream action=\"{action}\" target=\"{target}\"></turbo-stream>"),
-        };
-        self.parts.push(part);
-        self
-    }
-
-    pub fn append(self, target: &str, html: &str) -> Self {
-        self.action("append", target, Some(html))
-    }
-    pub fn prepend(self, target: &str, html: &str) -> Self {
-        self.action("prepend", target, Some(html))
-    }
-    pub fn replace(self, target: &str, html: &str) -> Self {
-        self.action("replace", target, Some(html))
-    }
-    pub fn update(self, target: &str, html: &str) -> Self {
-        self.action("update", target, Some(html))
-    }
-    pub fn before(self, target: &str, html: &str) -> Self {
-        self.action("before", target, Some(html))
-    }
-    pub fn after(self, target: &str, html: &str) -> Self {
-        self.action("after", target, Some(html))
-    }
-    pub fn remove(self, target: &str) -> Self {
-        self.action("remove", target, None)
-    }
-
-    pub fn to_html(&self) -> String {
-        self.parts.join("\n")
-    }
-
-    /// As a response with the Turbo Stream content type.
-    pub fn into_response(self) -> crate::http::Response {
-        crate::http::Response::html(self.to_html()).with_content_type(crate::http::Format::TurboStream.mime())
-    }
-}
+pub use turbo::TurboStream;
+pub(crate) use value::{Unsaved, offer, report_key, report_unsaved};
+pub use value::{to_value, variables};
 
 #[cfg(test)]
 mod tests {
@@ -102,8 +77,17 @@ mod tests {
         config.root = dir.to_path_buf();
         config.views.path = "views".into();
         config.assets.paths = vec!["assets".into()];
-        let assets = Arc::new(crate::app::Assets::new(&config));
-        ViewEngine::new(&config, assets, Arc::new(r.build().unwrap()), Arc::new(I18n::new("en")))
+        let services = Services {
+            routes: Arc::new(r.build().unwrap()),
+            i18n: Arc::new(I18n::new("en")),
+            assets: Arc::new(crate::app::Assets::new(&config)),
+            import_map: crate::app::ImportMap::new(&config).unwrap(),
+            cache: crate::cache::Cache::memory(100),
+            stream_signer: crate::security::MessageVerifier::new("secret"),
+            mark_errors: true,
+            extensions: Vec::new(),
+        };
+        ViewEngine::new(&config, services)
     }
 
     #[test]

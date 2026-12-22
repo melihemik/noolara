@@ -13,8 +13,12 @@ en:
       default: "%a, %d %b %Y %H:%M:%S %z"
       short: "%d %b %H:%M"
       long: "%B %d, %Y %H:%M"
+    am: am
+    pm: pm
   datetime:
     distance_in_words:
+      half_a_minute: half a minute
+      less_than_x_seconds: {one: less than 1 second, other: "less than %{count} seconds"}
       less_than_x_minutes: {one: less than a minute, other: "less than %{count} minutes"}
       x_minutes: {one: 1 minute, other: "%{count} minutes"}
       about_x_hours: {one: about 1 hour, other: "about %{count} hours"}
@@ -28,11 +32,21 @@ en:
     format:
       separator: "."
       delimiter: ","
+      precision: 3
     currency:
-      unit: "$"
-      separator: "."
-      delimiter: ","
-      unit_after: false
+      format: {format: "%u%n", unit: "$", precision: 2}
+    percentage:
+      format: {format: "%n%", delimiter: "", precision: 1}
+    precision:
+      format: {delimiter: ""}
+    human:
+      format: {delimiter: "", precision: 3, significant: true, strip_insignificant_zeros: true}
+      storage_units:
+        format: "%n %u"
+        units: {byte: {one: Byte, other: Bytes}, kb: KB, mb: MB, gb: GB, tb: TB, pb: PB, eb: EB}
+      decimal_units:
+        format: "%n %u"
+        units: {unit: "", thousand: Thousand, million: Million, billion: Billion, trillion: Trillion, quadrillion: Quadrillion}
   helpers:
     submit:
       create: "Create %{model}"
@@ -47,6 +61,10 @@ en:
       last_word_connector: ", and "
   errors:
     format: "%{attribute} %{message}"
+    template:
+      header:
+        one: "1 error prohibited this %{model} from being saved:"
+        other: "%{count} errors prohibited this %{model} from being saved:"
     pages:
       "400": "Your browser sent something that we couldn't understand. Please check it and try again."
       "401": "Please sign in to see this page."

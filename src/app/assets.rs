@@ -8,6 +8,21 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+/// What comes with the framework: Turbo and Stimulus. A file of the app with the same name is used
+/// instead.
+const BUILT_IN: [(&str, &str); 3] = [
+    ("turbo.js", include_str!("../assets/turbo.js")),
+    ("stimulus.js", include_str!("../assets/stimulus.js")),
+    ("stimulus-loading.js", include_str!("../assets/stimulus-loading.js")),
+];
+
+/// What an asset is made of.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Content {
+    File(PathBuf),
+    BuiltIn(&'static str),
+}
+
 /// The files that `/assets/...` stands for. They are looked up in the directories of
 /// `assets.paths`, and their URLs change with their content, so that browsers can keep them.
 pub struct Assets {
@@ -39,6 +54,11 @@ impl Assets {
         self.dirs.iter().map(|dir| dir.join(name)).find(|path| path.is_file())
     }
 
+    pub(crate) fn content(&self, name: &str) -> Option<Content> {
+        let built_in = || BUILT_IN.iter().find(|(known, _)| *known == name).map(|(_, content)| Content::BuiltIn(content));
+        self.find(name).map(Content::File).or_else(built_in)
+    }
+
     /// `asset_path("application.css")`: `/assets/application.css?v=1a2b3c4d`. Paths from the root
     /// (`/logo.png` in `public/`) and URLs stay as they are.
     pub fn path(&self, name: &str) -> String {
@@ -55,14 +75,21 @@ impl Assets {
         if let (Some((_, digest)), false) = (&known, self.reload) {
             return Some(digest.clone());
         }
-        let path = self.find(name)?;
-        let modified = path.metadata().ok()?.modified().ok();
+        let content = self.content(name)?;
+        let modified = match &content {
+            Content::File(path) => path.metadata().ok()?.modified().ok(),
+            Content::BuiltIn(_) => None,
+        };
         if let Some((time, digest)) = known
             && time == modified
         {
             return Some(digest);
         }
-        let digest = sha256_hex(std::fs::read(path).ok()?)[..8].to_string();
+        let digest = match content {
+            Content::File(path) => sha256_hex(std::fs::read(path).ok()?),
+            Content::BuiltIn(content) => sha256_hex(content),
+        };
+        let digest = digest[..8].to_string();
         self.digests.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), (modified, digest.clone()));
         Some(digest)
     }
@@ -107,6 +134,18 @@ mod tests {
         let later = std::fs::File::options().write(true).open(dir.path().join("icons/a.svg")).unwrap();
         later.set_modified(SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
         assert_ne!(assets.path("icons/a.svg"), version, "the file has changed");
+    }
+
+    #[test]
+    fn built_in_scripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets = Assets::in_dir(dir.path().to_path_buf());
+        for (name, _) in BUILT_IN {
+            assert!(assets.path(name).contains("?v=") && matches!(assets.content(name), Some(Content::BuiltIn(_))), "{name}");
+        }
+        std::fs::write(dir.path().join("turbo.js"), "mine").unwrap();
+        assert_eq!(assets.path("turbo.js"), format!("/assets/turbo.js?v={}", &sha256_hex("mine")[..8]));
+        assert_eq!(assets.content("other.js"), None);
     }
 
     #[test]

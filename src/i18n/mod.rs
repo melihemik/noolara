@@ -15,7 +15,7 @@
 
 use crate::error::{Error, Result};
 use crate::support::{current, humanize};
-use chrono::{DateTime, Datelike, Utc};
+use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::Path;
@@ -173,7 +173,7 @@ impl I18n {
 
     /// The first of several keys that is translated: all of them in the locale itself, then in
     /// the default locale, then in English.
-    fn first_of(&self, locale: &str, keys: &[String], vars: &[(&str, &str)]) -> Option<String> {
+    pub(crate) fn first_of(&self, locale: &str, keys: &[String], vars: &[(&str, &str)]) -> Option<String> {
         [locale, &self.default_locale, "en"].iter().find_map(|locale| keys.iter().find_map(|key| self.find(locale, key, vars)))
     }
 
@@ -217,31 +217,86 @@ impl I18n {
         self.translate(locale, key, vars).unwrap_or_else(|| interpolate(default, vars))
     }
 
-    /// `I18n.l(time, format: :short)` – localized `strftime` with month/day names.
+    /// `I18n.l(time, format: :short)`: a format from `time.formats`, or a pattern like
+    /// `"%d %B %Y"`. Months and days have their names in the language.
     pub fn localize(&self, locale: &str, time: &DateTime<Utc>, format: &str) -> String {
-        let fmt = self.translate(locale, &format!("time.formats.{format}"), &[]).unwrap_or_else(|| format.to_string());
-        self.strftime(locale, time, &fmt)
+        self.write_time(locale, time, "time", format)
     }
 
-    /// `I18n.l(date, format:)` using `date.formats.*`.
+    /// `I18n.l(date, format:)` using `date.formats`.
     pub fn localize_date(&self, locale: &str, time: &DateTime<Utc>, format: &str) -> String {
-        let fmt = self.translate(locale, &format!("date.formats.{format}"), &[]).unwrap_or_else(|| format.to_string());
-        self.strftime(locale, time, &fmt)
+        self.write_time(locale, time, "date", format)
     }
 
-    fn strftime(&self, locale: &str, time: &DateTime<Utc>, format: &str) -> String {
-        let (month, day) = (time.month() as usize, time.weekday().num_days_from_sunday() as usize);
-        let names =
-            [("%B", "month_names", month), ("%b", "abbr_month_names", month), ("%A", "day_names", day), ("%a", "abbr_day_names", day)];
-        let mut format = format.to_string();
-        for (specifier, key, index) in names {
-            let name = self.lookup_value(locale, &format!("date.{key}")).and_then(|names| names.get(index)?.as_str());
-            if let Some(name) = name {
-                format = format.replace(specifier, name);
-            }
+    fn write_time(&self, locale: &str, time: &DateTime<Utc>, kind: &str, format: &str) -> String {
+        if format.contains('%') {
+            return self.strftime(locale, time, format);
         }
-        time.format(&format).to_string()
+        match self.translate(locale, &format!("{kind}.formats.{format}"), &[]) {
+            Some(pattern) => self.strftime(locale, time, &pattern),
+            None => format!("translation missing: {locale}.{kind}.formats.{format}"),
+        }
     }
+
+    /// Like `strftime`, with names from the translations. A pattern that makes no sense is
+    /// returned as it is.
+    fn strftime(&self, locale: &str, time: &DateTime<Utc>, pattern: &str) -> String {
+        let (month, day) = (time.month() as usize, time.weekday().num_days_from_sunday() as usize);
+        let named =
+            |key: &str, index: usize| self.lookup_value(locale, &format!("date.{key}")).and_then(|names| names.get(index)?.as_str());
+        let mut out = String::new();
+        let mut rest = pattern;
+        while let Some(position) = rest.find('%') {
+            out.push_str(&rest[..position]);
+            let specifier = &rest[position + 1..];
+            // `%^B` is in capitals.
+            let (upcase, specifier) = specifier.strip_prefix('^').map_or((false, specifier), |rest| (true, rest));
+            let name = match specifier.chars().next() {
+                Some('B') => named("month_names", month),
+                Some('b' | 'h') => named("abbr_month_names", month),
+                Some('A') => named("day_names", day),
+                Some('a') => named("abbr_day_names", day),
+                Some('p' | 'P') => self.lookup_value(locale, if time.hour() < 12 { "time.am" } else { "time.pm" }).and_then(Value::as_str),
+                _ => None,
+            };
+            let first = specifier.chars().next().map_or(0, char::len_utf8);
+            match name {
+                Some(name) if upcase || specifier.starts_with('p') => out.push_str(&name.to_uppercase()),
+                Some(name) => out.push_str(name),
+                None => {
+                    // `%-d` has a flag before the letter.
+                    let flags = specifier.chars().take_while(|c| matches!(c, '-' | '_' | '0'..='9' | '.' | ':' | '+' | '#')).count();
+                    let length = specifier.chars().nth(flags).map_or(specifier.len(), |c| flags + c.len_utf8());
+                    match format_time(time, &format!("%{}", &specifier[..length])) {
+                        Some(text) => out.push_str(&text),
+                        None => return pattern.to_string(),
+                    }
+                    rest = &specifier[length..];
+                    continue;
+                }
+            }
+            rest = &specifier[first..];
+        }
+        out + rest
+    }
+
+    /// `["a", "b", "c"].to_sentence`: "a, b, and c".
+    pub fn to_sentence(&self, locale: &str, items: &[String]) -> String {
+        let connector = |name: &str| self.translate(locale, &format!("support.array.{name}"), &[]).unwrap_or_else(|| ", ".into());
+        match items {
+            [] => String::new(),
+            [one] => one.clone(),
+            [one, two] => format!("{one}{}{two}", connector("two_words_connector")),
+            [first @ .., last] => format!("{}{}{last}", first.join(&connector("words_connector")), connector("last_word_connector")),
+        }
+    }
+}
+
+/// `time.strftime(pattern)`. None if there is a mistake in the pattern.
+pub(crate) fn format_time(time: &DateTime<Utc>, pattern: &str) -> Option<String> {
+    use std::fmt::Write;
+    let mut out = String::new();
+    write!(out, "{}", time.format(pattern)).ok().map(|()| out)
 }
 
 /// Translate in the locale of the current request or job, for code without a `Context`:
@@ -313,6 +368,15 @@ mod tests {
         assert_eq!(i.localize_date("en", &t, "long"), "December 19, 2026");
         assert_eq!(i.localize("tr", &t, "short"), "19 Ara 10:30");
         assert_eq!(i.localize("tr", &t, "%a"), "Cmt");
+        assert_eq!(i.localize("en", &t, "%-I:%M %p %P, %^b %%B%% %3f %Y"), "10:30 AM am, DEC %B% 000 2026");
+        assert_eq!(i.localize("en", &t, "%Q %d"), "%Q %d", "no such thing");
+        assert_eq!(i.localize("en", &t, "shrot"), "translation missing: en.time.formats.shrot");
+        let words = |n: usize| ["a", "b", "c"][..n].iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!((i.to_sentence("en", &words(3)), i.to_sentence("tr", &words(3))), ("a, b, and c".into(), "a, b ve c".into()));
+        assert_eq!(
+            (i.to_sentence("en", &words(2)), i.to_sentence("en", &words(1)), i.to_sentence("en", &[])),
+            ("a and b".into(), "a".into(), "".into())
+        );
     }
 
     #[test]

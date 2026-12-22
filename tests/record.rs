@@ -171,8 +171,9 @@ async fn crud_validations_and_callbacks() {
     assert_eq!(p.id, reloaded.id, "id is protected from mass assignment");
     let p2 = Post::find(&db, p.id.unwrap()).await.unwrap();
     assert_eq!((p2.title.as_str(), p2.views), ("Updated", 7));
-    let bad_params = Params::parse_query("views=abc");
-    assert!(matches!(p.clone().assign(&bad_params), Err(Error::RecordInvalid(_))));
+    // Without an `Id`, a record can't remember this for its validations.
+    let error = p.clone().assign(&Params::parse_query("views=abc")).unwrap_err();
+    assert_eq!(error.validation_errors().unwrap().full_messages(), ["Views is not a number"]);
 
     // new_from + find_by + increment + update_column
     let mut p3 = Post::new_from(&Params::parse_query("title=Third&terms=1")).unwrap();

@@ -296,11 +296,13 @@ pub struct ViewsConfig {
     pub path: String,
     /// The layout of controllers that don't choose one. None when empty.
     pub default_layout: String,
+    /// Put form fields that have errors into `<div class="field_with_errors">`.
+    pub field_with_errors: bool,
 }
 
 impl Default for ViewsConfig {
     fn default() -> Self {
-        ViewsConfig { reload: false, path: "app/views".into(), default_layout: "application".into() }
+        ViewsConfig { reload: false, path: "app/views".into(), default_layout: "application".into(), field_with_errors: true }
     }
 }
 
@@ -317,7 +319,8 @@ pub struct AssetsConfig {
 impl Default for AssetsConfig {
     fn default() -> Self {
         let paths = ["builds", "stylesheets", "javascripts", "images", "fonts"].map(|dir| format!("app/assets/{dir}"));
-        AssetsConfig { host: String::new(), paths: paths.into_iter().chain(strings(&["app/assets", "vendor/assets"])).collect() }
+        let others = strings(&["app/assets", "app/javascript", "vendor/assets", "vendor/javascript"]);
+        AssetsConfig { host: String::new(), paths: paths.into_iter().chain(others).collect() }
     }
 }
 

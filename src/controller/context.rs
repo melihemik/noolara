@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// What changes while a request is answered, shared by all clones of a [`Context`].
@@ -29,10 +29,12 @@ pub(crate) struct RequestState {
     pub flash_read: bool,
     pub cookies_out: Vec<SetCookie>,
     pub headers_out: Vec<(String, String)>,
-    pub assigns: Map<String, Value>,
+    /// Variables for templates.
+    pub assigns: BTreeMap<String, minijinja::Value>,
     locals: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
     locale: String,
     layout: Option<String>,
+    variant: Option<String>,
     /// The format that `respond_to` chose.
     pub format: Option<Format>,
     path_defaults: Vec<(String, String)>,
@@ -392,14 +394,10 @@ impl Context {
 
     // ----- per-request values --------------------------------------------
 
-    /// Expose a value to templates (like a controller instance variable).
+    /// Give a value to the templates of this request, for example in a filter for all actions of a
+    /// controller: `c.assign("current_user", &user)`.
     pub fn assign<T: Serialize>(&self, key: &str, value: T) {
-        match serde_json::to_value(value) {
-            Ok(value) => {
-                self.state().assigns.insert(key.to_string(), value);
-            }
-            Err(e) => log::error!("could not assign {key:?}: {e}"),
-        }
+        self.state().assigns.insert(key.to_string(), crate::view::to_value(&value));
     }
 
     /// Store a typed value for later filters/actions (e.g. the current user).
@@ -431,6 +429,26 @@ impl Context {
 
     pub(crate) fn layout(&self) -> Option<String> {
         self.state().layout.clone()
+    }
+
+    /// Prefer templates for this kind of client, if there are any (`request.variant = :phone`):
+    /// after `c.set_variant("phone")`, `show+phone.html` is rendered instead of `show.html`. The
+    /// same goes for partials and layouts.
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// fn detect_phones(c: &Context) {
+    ///     if c.header("user-agent").is_some_and(|browser| browser.contains("Mobile")) {
+    ///         c.set_variant("phone");
+    ///     }
+    /// }
+    /// ```
+    pub fn set_variant<'a>(&self, variant: impl Into<Option<&'a str>>) {
+        self.state().variant = variant.into().map(String::from);
+    }
+
+    pub fn variant(&self) -> Option<String> {
+        self.state().variant.clone()
     }
 
     // ----- i18n -----------------------------------------------------------

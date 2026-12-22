@@ -4,6 +4,7 @@ use super::{Condition, Expr, Query, Relation};
 use crate::error::{Error, Result};
 use crate::record::associations::preload_all;
 use crate::record::db::{Db, Dialect, FromRow, Row};
+use crate::record::dirty::remember_param;
 use crate::record::key::LookupKey;
 use crate::record::model::{Model, ModelSchema};
 use crate::record::value::{ToValue, Value};
@@ -109,6 +110,7 @@ impl<M: ModelSchema> Query<M> {
 fn load<M: Model>(row: Row) -> Result<M> {
     let mut record = M::from_row(row)?;
     record.after_find();
+    remember_param(&mut record);
     Ok(record)
 }
 

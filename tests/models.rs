@@ -983,8 +983,17 @@ async fn validations_and_their_contexts() {
 
     // From request parameters: only what may be set, and as the type it has.
     let form = |values: serde_json::Value| Params::from_value(values);
-    let error = Booking::new_from(&form(json!({ "seats": "many" }))).unwrap_err();
-    assert_eq!(error.validation_errors().unwrap().full_messages(), ["Seats is invalid"]);
+    let mut odd = Booking::new_from(&form(json!({ "guest": "Eve", "seats": "many", "starts_on": "tomorrow", "code": "xxx" }))).unwrap();
+    let error = odd.save(&db).await.unwrap_err();
+    assert_eq!(error.validation_errors().unwrap().full_messages(), ["Seats is not a number", "Starts on is invalid", "Code is reserved"]);
+    odd.assign(&form(json!({ "seats": "2", "code": "" }))).unwrap();
+    assert_eq!(messages(odd.clone()).await, ["Starts on is invalid"]);
+    odd.starts_on = day(5);
+    odd.save(&db).await.unwrap();
+    odd.assign(&form(json!({ "seats": "" }))).unwrap();
+    assert_eq!(messages(odd.clone()).await, ["Seats can't be blank"]);
+    odd.restore_attributes().unwrap();
+    assert_eq!(messages(odd).await, [""; 0]);
     let values = json!({ "guest": "Eve", "seats": "2", "paid": "1", "receipt": "r", "discount": "100", "id": "77", "terms": "1", "starts_on": "2026-05-05", "origin": "web", "unknown": "x" });
     let mut eve = Booking::new_from(&form(values)).unwrap();
     assert!(eve.paid && eve.id.is_none() && eve.discount == 0 && eve.starts_on == day(5) && eve.terms == Some(true));

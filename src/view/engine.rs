@@ -1,8 +1,11 @@
 //! Finding and rendering templates.
 
 use super::globals::Globals;
-use super::helpers;
-use crate::app::Assets;
+use super::tags::error;
+use super::value::merge;
+use super::{helpers, to_value};
+use crate::app::{Assets, ImportMap};
+use crate::cache::Cache;
 use crate::config::Config;
 use crate::controller::Context;
 use crate::error::{Error, Result};
@@ -11,28 +14,40 @@ use crate::i18n::I18n;
 use crate::routing::RouteTable;
 use crate::security::{MessageVerifier, sha256_hex};
 use crate::support::{current, escape_html};
-use minijinja::value::{Object, Value, merge_maps};
-use minijinja::{AutoEscape, Environment, ErrorKind, Output, State, UndefinedBehavior, context, escape_formatter};
+use minijinja::value::{Object, Value, ValueKind};
+use minijinja::{AutoEscape, Environment, Output, State, UndefinedBehavior, escape_formatter};
+use regex::Regex;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::{Instant, SystemTime};
+
+/// How deep partials may render partials, before it looks like they'll never stop.
+const MAX_DEPTH: usize = 64;
+
+/// Adds functions, filters and tests of the app to templates.
+pub(crate) type Extension = Arc<dyn Fn(&mut Environment<'static>) + Send + Sync>;
 
 /// What helpers need to know about the page that is being rendered. Templates have it in the
 /// variable `__noolara`.
-#[derive(Default)]
 pub(crate) struct RenderState {
+    pub services: Arc<Services>,
+    pub templates: Arc<Templates>,
     /// Nothing for mails and other pages that aren't rendered for a request.
     pub request: Option<Context>,
     pub locale: String,
+    /// `phone`, for templates like `show+phone.html`.
+    pub variant: Option<String>,
     /// `https://example.com`, for URLs.
     pub base_url: String,
-    pub content_for: Mutex<HashMap<String, String>>,
     /// The variables that partials see as well.
-    pub base: Mutex<Value>,
-    pub cycle: Mutex<HashMap<String, usize>>,
+    pub base: OnceLock<Value>,
+    content_for: Mutex<HashMap<String, String>>,
+    /// The values of each `cycle`, and which one is next.
+    cycles: Mutex<HashMap<String, (Vec<Value>, usize)>>,
+    depth: Mutex<usize>,
 }
 
 impl Object for RenderState {}
@@ -43,26 +58,70 @@ impl std::fmt::Debug for RenderState {
     }
 }
 
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl RenderState {
-    pub fn of(state: &State) -> Option<Arc<RenderState>> {
-        state.lookup("__noolara").and_then(|v| v.downcast_object::<RenderState>())
+    /// The page that a template belongs to.
+    pub fn of(state: &State) -> std::result::Result<Arc<RenderState>, minijinja::Error> {
+        let page = state.lookup("__noolara").and_then(|page| page.downcast_object::<RenderState>());
+        page.ok_or_else(|| error("this only works in templates of the app"))
     }
 
     /// The token for forms. The session only starts if a page asks for it.
     pub fn authenticity_token(&self) -> Option<String> {
         self.request.as_ref().map(|c| c.authenticity_token())
     }
+
+    /// The nonce for scripts, if the content security policy wants one.
+    pub fn csp_nonce(&self) -> Option<String> {
+        let c = self.request.as_ref()?;
+        let policy = c.config().security.content_security_policy.as_deref().unwrap_or_default();
+        policy.contains("{nonce}").then(|| c.csp_nonce())
+    }
+
+    pub fn content_for(&self) -> MutexGuard<'_, HashMap<String, String>> {
+        lock(&self.content_for)
+    }
+
+    pub fn cycles(&self) -> MutexGuard<'_, HashMap<String, (Vec<Value>, usize)>> {
+        lock(&self.cycles)
+    }
+
+    /// Translate with the language of the page.
+    pub fn translate(&self, key: &str, vars: &[(&str, &str)]) -> String {
+        self.services.i18n.t(&self.locale, key, vars)
+    }
+
+    /// Render a template with these variables, and those that the page was rendered with.
+    pub fn render_template(&self, file: &str, locals: Value) -> std::result::Result<String, minijinja::Error> {
+        let template = self.templates.environment.get_template(file)?;
+        *lock(&self.depth) += 1;
+        let result = if *lock(&self.depth) > MAX_DEPTH {
+            Err(error(format!("{file} is rendered inside of {MAX_DEPTH} other partials: does it render itself?")))
+        } else {
+            template.render(merge([locals, self.base.get().cloned().unwrap_or_default()]))
+        };
+        *lock(&self.depth) -= 1;
+        result
+    }
 }
 
-/// Write the value of `{{ ... }}`: nothing for `none`, and in HTML only what is needed escaped, so
-/// that addresses stay legible.
+/// Write the value of `{{ ... }}`: nothing for `none`, `true` and `false` in small letters, and in
+/// HTML only what is needed escaped, so that addresses stay legible.
 pub(crate) fn write_value(out: &mut Output, state: &State, value: &Value) -> std::result::Result<(), minijinja::Error> {
-    match (state.auto_escape(), value.as_str()) {
-        (AutoEscape::Json, _) => escape_formatter(out, state, value),
-        _ if value.is_none() => Ok(()),
-        (AutoEscape::Html, Some(text)) if !value.is_safe() => out.write_str(&escape_html(text)).map_err(minijinja::Error::from),
-        _ => escape_formatter(out, state, value),
-    }
+    let is_html = matches!(state.auto_escape(), AutoEscape::Html) && !value.is_safe();
+    let written = match value.kind() {
+        _ if matches!(state.auto_escape(), AutoEscape::Json) => return escape_formatter(out, state, value),
+        ValueKind::None => Ok(()),
+        ValueKind::Bool => out.write_str(if value.is_true() { "true" } else { "false" }),
+        ValueKind::String if is_html => out.write_str(&escape_html(value.as_str().unwrap_or_default())),
+        ValueKind::Undefined | ValueKind::Number => return escape_formatter(out, state, value),
+        _ if is_html => out.write_str(&escape_html(&value.to_string())),
+        _ => return escape_formatter(out, state, value),
+    };
+    written.map_err(minijinja::Error::from)
 }
 
 /// A rendered template and its format.
@@ -72,21 +131,101 @@ pub struct Page {
     pub format: Format,
 }
 
-/// What helpers are made from.
+/// What helpers work with.
 pub(crate) struct Services {
     pub routes: Arc<RouteTable>,
     pub i18n: Arc<I18n>,
     pub assets: Arc<Assets>,
+    pub import_map: ImportMap,
+    pub cache: Cache,
     /// Signs the names of streams for `turbo_stream_from`.
-    pub stream_signer: OnceLock<MessageVerifier>,
+    pub stream_signer: MessageVerifier,
+    /// Whether fields with errors are put into `<div class="field_with_errors">`.
+    pub mark_errors: bool,
+    pub extensions: Vec<Extension>,
+}
+
+/// The templates as they are now.
+pub(crate) struct Templates {
+    pub environment: Environment<'static>,
+    dir: PathBuf,
+    reload: bool,
+    /// All files: `posts/show.html`.
+    files: BTreeSet<String>,
+    version: OnceLock<String>,
+}
+
+impl Templates {
+    fn new(dir: &Path, reload: bool, services: &Arc<Services>) -> Self {
+        let mut environment = Environment::new();
+        environment.set_loader(minijinja::path_loader(dir));
+        environment.set_undefined_behavior(UndefinedBehavior::Chainable);
+        environment.set_auto_escape_callback(|name| match name.rsplit('.').next().unwrap_or_default() {
+            "html" | "turbo_stream" | "xml" | "svg" | "atom" | "rss" => AutoEscape::Html,
+            "json" => AutoEscape::Json,
+            _ => AutoEscape::None,
+        });
+        environment.set_keep_trailing_newline(true);
+        environment.set_formatter(write_value);
+        helpers::register(&mut environment, services);
+        for extension in &services.extensions {
+            extension(&mut environment);
+        }
+        let mut files = BTreeSet::new();
+        list_files(dir, "", &mut files);
+        Templates { environment, dir: dir.to_path_buf(), reload, files, version: OnceLock::new() }
+    }
+
+    /// The file of a template. `about` is `about.tr+phone.html`, `about.tr.html`,
+    /// `about+phone.html` or `about.html`.
+    pub fn file(&self, name: &str, extension: &str, locale: &str, variant: Option<&str>) -> Option<String> {
+        let variants = variant.map(|variant| format!("+{variant}")).into_iter().chain([String::new()]).collect::<Vec<_>>();
+        let files = [format!(".{locale}"), String::new()]
+            .into_iter()
+            .flat_map(|locale| variants.iter().map(move |variant| format!("{name}{locale}{variant}.{extension}")).collect::<Vec<_>>());
+        files.into_iter().find(|file| self.files.contains(file))
+    }
+
+    /// Whether a template says itself what goes around it: `{% extends "layouts/plain.html" %}`.
+    fn extends(&self, file: &str) -> bool {
+        static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)\{#.*?#\}|\{%[-+]?\s*extends\s").expect("valid pattern"));
+        let template = self.environment.get_template(file);
+        let is_extending = |source: &str| source.contains("extends") && TAG.find_iter(source).any(|tag| tag.as_str().starts_with("{%"));
+        template.is_ok_and(|template| is_extending(template.source()))
+    }
+
+    /// The extensions of all templates of this name, `html` first.
+    fn formats_of(&self, name: &str, locale: &str, variant: Option<&str>) -> Vec<String> {
+        let files = self.files.range(name.to_string()..).take_while(|file| file.starts_with(name));
+        let extensions: BTreeSet<&str> =
+            files.filter_map(|file| file[name.len()..].rsplit_once('.').map(|(_, extension)| extension)).collect();
+        let exists = |extension: &&str| self.file(name, extension, locale, variant).is_some();
+        let mut extensions: Vec<String> = extensions.into_iter().filter(exists).map(String::from).collect();
+        extensions.sort_by_key(|extension| extension != "html");
+        extensions
+    }
+
+    /// Changes whenever a template does.
+    pub fn version(&self) -> &str {
+        self.version.get_or_init(|| {
+            let mut all = String::new();
+            for file in &self.files {
+                let path = self.dir.join(file);
+                let version = if self.reload { modified(&path) } else { std::fs::read(&path).map(sha256_hex).unwrap_or_default() };
+                let _ = writeln!(all, "{file} {version}");
+            }
+            // Pages also depend on the program itself.
+            all.push_str(&std::env::current_exe().map(|program| modified(&program)).unwrap_or_default());
+            sha256_hex(all)[..16].to_string()
+        })
+    }
 }
 
 /// Loads and renders templates.
 pub struct ViewEngine {
-    views_dir: PathBuf,
+    dir: PathBuf,
     reload: bool,
-    environment: OnceLock<Arc<Environment<'static>>>,
-    version: OnceLock<String>,
+    templates: OnceLock<Arc<Templates>>,
     services: Arc<Services>,
     /// The layout that doesn't have to exist.
     default_layout: String,
@@ -95,94 +234,60 @@ pub struct ViewEngine {
 }
 
 impl ViewEngine {
-    pub(crate) fn new(config: &Config, assets: Arc<Assets>, routes: Arc<RouteTable>, i18n: Arc<I18n>) -> Self {
+    pub(crate) fn new(config: &Config, services: Services) -> Self {
         let host = config.mailer.default_url_host.trim_end_matches('/');
         ViewEngine {
-            views_dir: config.path(&config.views.path),
+            dir: config.path(&config.views.path),
             reload: config.views.reload,
-            environment: OnceLock::new(),
-            version: OnceLock::new(),
-            services: Arc::new(Services { routes, i18n, assets, stream_signer: OnceLock::new() }),
+            templates: OnceLock::new(),
+            services: Arc::new(services),
             default_layout: config.views.default_layout.clone(),
             default_base_url: if host.contains("://") { host.to_string() } else { format!("https://{host}") },
         }
     }
 
-    pub(crate) fn set_stream_signer(&self, verifier: MessageVerifier) {
-        let _ = self.services.stream_signer.set(verifier);
-    }
-
     pub fn views_dir(&self) -> &Path {
-        &self.views_dir
+        &self.dir
     }
 
-    /// The template environment. It's a new one on each call when `views.reload` is on, so that
-    /// changes show immediately.
-    pub fn environment(&self) -> Arc<Environment<'static>> {
-        if self.reload {
-            Arc::new(self.new_environment())
-        } else {
-            self.environment.get_or_init(|| Arc::new(self.new_environment())).clone()
-        }
-    }
-
-    fn new_environment(&self) -> Environment<'static> {
-        let mut env = Environment::new();
-        env.set_loader(minijinja::path_loader(self.views_dir.clone()));
-        env.set_undefined_behavior(UndefinedBehavior::Chainable);
-        env.set_auto_escape_callback(|name| match name.rsplit('.').next().unwrap_or_default() {
-            "html" | "turbo_stream" | "xml" | "svg" | "atom" | "rss" => AutoEscape::Html,
-            "json" => AutoEscape::Json,
-            _ => AutoEscape::None,
-        });
-        env.set_keep_trailing_newline(true);
-        env.set_formatter(write_value);
-        helpers::register(&mut env, &self.services);
-        env
+    /// The templates. They are read again on each call when `views.reload` is on, so that changes
+    /// show immediately.
+    fn templates(&self) -> Arc<Templates> {
+        let new = || Arc::new(Templates::new(&self.dir, self.reload, &self.services));
+        if self.reload { new() } else { self.templates.get_or_init(new).clone() }
     }
 
     /// Changes whenever a template does, so that pages which browsers have kept can be told apart
     /// from those that look different now.
     pub fn version(&self) -> String {
-        if self.reload { self.version_by(modified) } else { self.version.get_or_init(|| self.version_by(content)).clone() }
-    }
-
-    fn version_by(&self, of_file: fn(&Path) -> String) -> String {
-        let mut files = Vec::new();
-        list_files(&self.views_dir, &mut files);
-        files.sort();
-        let mut all = String::new();
-        // Pages also depend on the program itself.
-        for file in files.iter().map(PathBuf::as_path).chain(std::env::current_exe().as_deref().ok()) {
-            let version = if file.starts_with(&self.views_dir) { of_file(file) } else { modified(file) };
-            let _ = writeln!(all, "{} {version}", file.display());
-        }
-        sha256_hex(all)[..16].to_string()
+        self.templates().version().to_string()
     }
 
     /// Whether there is such a file in `app/views`: `template_exists("posts/show.html")`.
     pub fn template_exists(&self, name: &str) -> bool {
-        self.views_dir.join(name).is_file()
+        self.dir.join(name).is_file()
     }
 
     /// The template file for the first of the formats that there is one for.
-    fn find(&self, env: &Environment, name: &str, formats: &[Format]) -> Result<(String, Format)> {
-        if let Some(extension) = extension_of(name)
-            && exists(env, name)?
+    fn find(&self, page: &RenderState, name: &str, formats: &[Format]) -> Result<(String, Format)> {
+        let templates = &page.templates;
+        let (locale, variant) = (page.locale.as_str(), page.variant.as_deref());
+        if let Some((_, extension)) = name.rsplit('/').next().and_then(|file| file.rsplit_once('.'))
+            && templates.files.contains(name)
         {
             return Ok((name.to_string(), Format::from_extension(extension)));
         }
         for format in formats.iter().filter(|format| **format != Format::Any) {
-            let file = format!("{name}.{}", format.extension());
-            if exists(env, &file)? {
+            if let Some(file) = templates.file(name, format.extension(), locale, variant) {
                 return Ok((file, format.clone()));
             }
         }
-        let others = self.formats_of(name);
+        let others = templates.formats_of(name, locale, variant);
         if formats.contains(&Format::Any)
             && let Some(extension) = others.first()
+            && let Some(file) = templates.file(name, extension, locale, variant)
         {
-            return Ok((format!("{name}.{extension}"), Format::from_extension(extension)));
+            return Ok((file, Format::from_extension(extension)));
         }
         if !others.is_empty() && formats.first() != Some(&Format::Html) {
             let wanted = formats.first().map_or("html", |format| format.extension());
@@ -190,18 +295,22 @@ impl ViewEngine {
         }
         let mut looked_for: Vec<String> = formats.iter().map(|format| format!("{name}.{}", format.extension())).collect();
         looked_for.dedup();
-        Err(Error::MissingTemplate(format!("{} in {}", looked_for.join(" or "), self.views_dir.display())))
+        Err(Error::MissingTemplate(format!("{} in {}", looked_for.join(" or "), self.dir.display())))
     }
 
-    /// The extensions of all templates of this name, `html` first.
-    fn formats_of(&self, name: &str) -> Vec<String> {
-        let path = self.views_dir.join(name);
-        let (Some(dir), Some(stem)) = (path.parent(), path.file_name().and_then(|stem| stem.to_str())) else { return Vec::new() };
-        let files = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|entry| entry.file_name().into_string().ok());
-        let extensions = files.filter_map(|file| file.strip_prefix(stem)?.strip_prefix('.').map(String::from));
-        let mut extensions: Vec<String> = extensions.collect();
-        extensions.sort_by_key(|extension| (extension != "html", extension.clone()));
-        extensions
+    fn page(&self, request: Option<&Context>, locale: String) -> RenderState {
+        RenderState {
+            services: self.services.clone(),
+            templates: self.templates(),
+            locale,
+            variant: request.and_then(|c| c.variant()),
+            base_url: request.map_or_else(|| self.default_base_url.clone(), |c| c.request().base_url()),
+            request: request.cloned(),
+            base: OnceLock::new(),
+            content_for: Mutex::default(),
+            cycles: Mutex::default(),
+            depth: Mutex::default(),
+        }
     }
 
     /// Render a template of one of these formats for a request. The layout is only for HTML.
@@ -214,9 +323,8 @@ impl ViewEngine {
         layout: Option<&str>,
     ) -> Result<Page> {
         let started = Instant::now();
-        let state = RenderState { request: Some(c.clone()), locale: c.locale(), base_url: c.request().base_url(), ..Default::default() };
         let globals = Value::from_object(Globals::new(c.clone()));
-        let page = self.render_in(state, formats, template, data, globals, layout, &Format::Html);
+        let page = self.render_in(self.page(Some(c), c.locale()), formats, template, data, globals, layout, &Format::Html);
         current::count_view(started.elapsed());
         page
     }
@@ -231,15 +339,16 @@ impl ViewEngine {
         layout: Option<&str>,
         locale: &str,
     ) -> Result<String> {
-        let state = RenderState { locale: locale.to_string(), base_url: self.default_base_url.clone(), ..Default::default() };
         let format = Format::Other(format.to_string());
-        let globals = context! { locale => locale };
-        self.render_in(state, std::slice::from_ref(&format), template, data, globals, layout, &format).map(|page| page.body)
+        let globals = crate::context! { locale => locale };
+        let page = self.page(None, locale.to_string());
+        self.render_in(page, std::slice::from_ref(&format), template, data, globals, layout, &format).map(|page| page.body)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_in<S: Serialize>(
         &self,
-        state: RenderState,
+        page: RenderState,
         formats: &[Format],
         template: &str,
         data: &S,
@@ -247,60 +356,52 @@ impl ViewEngine {
         layout: Option<&str>,
         layout_format: &Format,
     ) -> Result<Page> {
-        let env = self.environment();
-        let (file, format) = self.find(&env, template, formats)?;
-        let state = Arc::new(state);
-        let variables = merge_maps([context! { __noolara => Value::from_dyn_object(state.clone()) }, Value::from_serialize(data), globals]);
-        *state.base.lock().unwrap_or_else(|e| e.into_inner()) = variables.clone();
-        let body = env.get_template(&file)?.render(&variables)?;
+        let (file, format) = self.find(&page, template, formats)?;
+        let page = Arc::new(page);
+        // Messages of validations are made when a template asks for them.
+        current::in_locale(&page.locale.clone(), || {
+            let this = Value::from_dyn_object(page.clone());
+            let _ = page.base.set(merge([crate::context! { __noolara => this }, to_value(data), globals]));
+            let body = page.render_template(&file, Value::UNDEFINED)?;
 
-        let Some(layout) = layout.filter(|_| format == *layout_format) else { return Ok(Page { body, format }) };
-        let layout_file = format!("layouts/{layout}.{}", layout_format.extension());
-        let is_optional = layout == self.default_layout || state.request.is_none();
-        if is_optional && !exists(&env, &layout_file)? {
-            return Ok(Page { body, format });
-        }
-        let content = Value::from_safe_string(body);
-        let variables = merge_maps([context! { content => content.clone(), r#yield => content }, variables]);
-        Ok(Page { body: env.get_template(&layout_file)?.render(variables)?, format })
+            let has_layout = format == *layout_format && !page.templates.extends(&file);
+            let Some(layout) = layout.filter(|_| has_layout) else { return Ok(Page { body, format }) };
+            let name = format!("layouts/{layout}");
+            let Some(file) = page.templates.file(&name, layout_format.extension(), &page.locale, page.variant.as_deref()) else {
+                let is_optional = layout == self.default_layout || page.request.is_none();
+                if is_optional {
+                    return Ok(Page { body, format });
+                }
+                return Err(Error::MissingTemplate(format!("{name}.{} in {}", layout_format.extension(), self.dir.display())));
+            };
+            let content = Value::from_safe_string(body);
+            let body = page.render_template(&file, crate::context! { content => content, r#yield => content })?;
+            Ok(Page { body, format })
+        })
     }
 
     /// Render an inline template (useful in tests and for small snippets). It's HTML.
     pub fn render_str<S: Serialize>(&self, source: &str, data: &S) -> Result<String> {
-        let env = self.environment();
-        let state = RenderState { locale: current::locale(), base_url: self.default_base_url.clone(), ..Default::default() };
-        let variables = merge_maps([context! { __noolara => Value::from_object(state) }, Value::from_serialize(data)]);
-        Ok(env.render_named_str("inline.html", source, variables)?)
+        let page = Arc::new(self.page(None, current::locale()));
+        let variables = merge([crate::context! { __noolara => Value::from_dyn_object(page.clone()) }, to_value(data)]);
+        let _ = page.base.set(variables.clone());
+        Ok(page.templates.environment.render_named_str("inline.html", source, variables)?)
     }
 }
 
-/// The extension of a template whose name has one: `posts/show.pdf`.
-fn extension_of(name: &str) -> Option<&str> {
-    name.rsplit('/').next()?.split_once('.').map(|(_, extension)| extension)
-}
-
-/// Whether there is a template. One with mistakes in it is an error, or it would seem to be
-/// missing.
-pub(super) fn exists(env: &Environment, name: &str) -> Result<bool, minijinja::Error> {
-    match env.get_template(name) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == ErrorKind::TemplateNotFound => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
-fn list_files(dir: &Path, files: &mut Vec<PathBuf>) {
+fn list_files(dir: &Path, prefix: &str, files: &mut BTreeSet<String>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
         let path = entry.path();
-        if path.is_dir() { list_files(&path, files) } else { files.push(path) }
+        if path.is_dir() {
+            list_files(&path, &format!("{prefix}{name}/"), files);
+        } else {
+            files.insert(format!("{prefix}{name}"));
+        }
     }
 }
 
 fn modified(file: &Path) -> String {
     let time = file.metadata().and_then(|metadata| metadata.modified()).ok();
     time.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|time| time.as_nanos().to_string()).unwrap_or_default()
-}
-
-fn content(file: &Path) -> String {
-    std::fs::read(file).map(sha256_hex).unwrap_or_default()
 }

@@ -160,21 +160,15 @@ pub trait Record: Model {
         !self.is_new_record()
     }
 
-    /// Set attributes from request parameters. Unknown and protected ones are ignored; values
-    /// that don't fit an attribute's type are reported as validation errors.
+    /// Set attributes from request parameters. Unknown and protected ones are ignored.
+    ///
+    /// Something that doesn't fit, such as `"many"` for a number, leaves the attribute as it is.
+    /// The validations report it together with everything else that is wrong ("Seats is not a
+    /// number"), and a form shows the visitor what they wrote.
+    ///
+    /// Fails if nested attributes are about a record that doesn't belong to this one.
     fn assign(&mut self, params: &Params) -> Result<()> {
-        let mut errors = errors_of::<Self>("");
-        for (name, param) in params.iter() {
-            match self.assign_attribute(name, param) {
-                Ok(_) => {}
-                Err(missing @ Error::RecordNotFound(_)) => return Err(missing),
-                Err(e) => {
-                    log::debug!("{} can't take {name}: {e}", Self::model_name());
-                    errors.add_kind(name, "invalid");
-                }
-            }
-        }
-        if errors.is_empty() { Ok(()) } else { Err(Error::RecordInvalid(errors)) }
+        params.iter().try_for_each(|(name, param)| dirty::assign_param(self, name, param))
     }
 
     /// Run all validations and return what they find.
@@ -402,6 +396,9 @@ pub trait Record: Model {
         if dirty::stored(self).is_none() {
             return Ok(());
         }
+        if let Some(history) = self.history_mut() {
+            history.forget_refused();
+        }
         self.changes().into_iter().try_for_each(|change| self.set_attribute(change.attribute, change.from).map(|_| ()))
     }
 
@@ -539,6 +536,8 @@ pub(crate) async fn validate<M: Model>(record: &mut M, db: &Db, validation: Vali
     record.before_validation();
     let context = validation.context.unwrap_or(if dirty::is_new(record) { "create" } else { "update" });
     let mut errors = errors_of::<M>(context);
+    let refused = dirty::refused_params(record);
+    refused.iter().for_each(|(attribute, kind)| errors.add_kind(attribute, kind));
     record.run_declared_validations(&mut errors);
     for rule in record.uniqueness_rules(context) {
         if !errors.includes(rule.attribute) && is_taken(record, db, &rule).await? {
@@ -548,6 +547,8 @@ pub(crate) async fn validate<M: Model>(record: &mut M, db: &Db, validation: Vali
     record.validate_associations(db, &mut errors, validation.skip_parent).await?;
     record.validate(&mut errors);
     boxed(record.validate_with_db(db, &mut errors)).await?;
+    // The attribute isn't what the visitor wants it to be, so nothing else about it matters.
+    refused.iter().for_each(|(attribute, _)| errors.keep_first(attribute));
     record.after_validation(&mut errors);
     Ok(errors)
 }

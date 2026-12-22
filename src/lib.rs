@@ -46,6 +46,8 @@ pub mod view;
 pub use error::{Error, Result};
 pub use noolara_macros::Model;
 
+/// The template engine, for [helpers of your own](Application::helpers).
+pub use minijinja;
 #[doc(hidden)]
 pub use {chrono, log, regex, serde, serde_json, tokio};
 

@@ -138,7 +138,7 @@ pub fn validate_children<'a, O: ModelSchema, T: Model>(
     Box::pin(async move {
         for position in field.changes().map(|c| c.save.clone()).unwrap_or_default() {
             if let Some(child) = field.records_mut().get_mut(position) {
-                validate_child_record::<O, T>(db, errors, name, child).await?;
+                validate_child_record::<O, T>(db, errors, name, Some(position), child).await?;
             }
         }
         Ok(())
@@ -153,18 +153,24 @@ pub fn validate_child<'a, O: ModelSchema, T: Model>(
 ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
         match field.loaded_mut_if(Pending::Save) {
-            Some(child) => validate_child_record::<O, T>(db, errors, name, child).await,
+            Some(child) => validate_child_record::<O, T>(db, errors, name, None, child).await,
             None => Ok(()),
         }
     })
 }
 
 /// Reports what is wrong as `comments.body can't be blank`.
-async fn validate_child_record<O: ModelSchema, T: Model>(db: &Db, errors: &mut Errors, name: &str, child: &mut T) -> Result<()> {
+async fn validate_child_record<O: ModelSchema, T: Model>(
+    db: &Db,
+    errors: &mut Errors,
+    name: &str,
+    position: Option<usize>,
+    child: &mut T,
+) -> Result<()> {
     // The foreign key is only known once the owner is saved.
     let validation = Validation { skip_parent: Some(&association::<O>(name).foreign_key), ..Default::default() };
     for error in validate(child, db, validation).await? {
-        errors.push(ErrorEntry { attribute: format!("{name}.{}", error.attribute), ..error });
+        errors.push(ErrorEntry { attribute: format!("{name}.{}", error.attribute), position, ..error });
     }
     Ok(())
 }

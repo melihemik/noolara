@@ -1,5 +1,6 @@
 //! Database values and conversions between Rust types and columns.
 
+use super::errors::Errors;
 use crate::error::{Error, Result};
 use crate::support::time::{format_db_timestamp, parse_timestamp};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
@@ -172,18 +173,29 @@ pub trait ToValue {
 /// conversion also serves form parameters (`"42"` -> `42`, `"on"` -> `true`).
 pub trait FromValue: Sized {
     fn from_value(value: Value) -> Result<Self>;
+
+    /// What is wrong with a parameter that this type can't be made of, as the kind of a
+    /// validation error.
+    fn refusal(_value: &Value) -> &'static str {
+        "invalid"
+    }
 }
 
-/// Convert a request parameter into a field's type. An empty form field stands for "nothing"
-/// where the type has such a value: `None`, `false` or an empty list.
-pub fn cast_param<T: FromValue>(param: &serde_json::Value) -> Result<T> {
+/// Convert a request parameter into the type of the field with this name. An empty form field
+/// stands for "nothing" where the type has such a value: `None`, `false` or an empty list. It is
+/// a validation error if the value doesn't fit.
+pub fn cast_param<T: FromValue>(name: &str, param: &serde_json::Value) -> Result<T> {
     let value = Value::from_json(param);
-    if value.as_str().is_some_and(|text| text.trim().is_empty())
-        && let Ok(nothing) = T::from_value(Value::Null)
-    {
+    let is_blank = value.is_null() || value.as_str().is_some_and(|text| text.trim().is_empty());
+    if is_blank && let Ok(nothing) = T::from_value(Value::Null) {
         return Ok(nothing);
     }
-    T::from_value(value)
+    T::from_value(value).map_err(|error| {
+        log::debug!("{name}: {error}");
+        let mut errors = Errors::new();
+        errors.add_kind(name, if is_blank { "blank" } else { T::refusal(&Value::from_json(param)) });
+        Error::RecordInvalid(errors)
+    })
 }
 
 fn type_error(expected: &str, got: &Value) -> Error {
@@ -268,6 +280,13 @@ macro_rules! int_value {
                 };
                 <$t>::try_from(n).map_err(|_| type_error(stringify!($t), &value))
             }
+            fn refusal(value: &Value) -> &'static str {
+                match value.as_f64() {
+                    None => "not_a_number",
+                    Some(n) if n.fract() != 0.0 => "not_an_integer",
+                    Some(_) => "invalid",
+                }
+            }
         }
     )*};
 }
@@ -281,6 +300,9 @@ macro_rules! float_value {
         impl FromValue for $t {
             fn from_value(value: Value) -> Result<Self> {
                 value.as_f64().map(|f| f as $t).ok_or_else(|| type_error(stringify!($t), &value))
+            }
+            fn refusal(_value: &Value) -> &'static str {
+                "not_a_number"
             }
         }
     )*};
@@ -303,6 +325,9 @@ impl FromValue for Decimal {
             _ => None,
         };
         parsed.ok_or_else(|| type_error("Decimal", &value))
+    }
+    fn refusal(_value: &Value) -> &'static str {
+        "not_a_number"
     }
 }
 
@@ -353,6 +378,9 @@ impl<T: FromValue> FromValue for Option<T> {
             Value::Text(ref s) if s.trim().is_empty() => Ok(T::from_value(value).ok()),
             other => T::from_value(other).map(Some),
         }
+    }
+    fn refusal(value: &Value) -> &'static str {
+        T::refusal(value)
     }
 }
 
@@ -596,6 +624,7 @@ macro_rules! db_enum {
                     other => Err($crate::Error::msg(format!("invalid {} value: {:?}", stringify!($name), other))),
                 }
             }
+            fn refusal(_value: &$crate::record::Value) -> &'static str { "inclusion" }
         }
 
         impl $crate::support::Blank for $name {
@@ -624,6 +653,8 @@ macro_rules! db_enum {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::fmt::Debug;
 
     #[test]
     fn conversions() {
@@ -642,14 +673,25 @@ mod tests {
 
     #[test]
     fn params_of_empty_form_fields() {
-        let empty = serde_json::json!("");
-        assert_eq!(cast_param::<Option<String>>(&empty).unwrap(), None);
-        assert_eq!(cast_param::<String>(&empty).unwrap(), "");
-        assert_eq!(cast_param::<Option<i64>>(&empty).unwrap(), None);
-        assert!(!cast_param::<bool>(&empty).unwrap());
-        assert!(cast_param::<i64>(&empty).is_err());
-        assert_eq!(cast_param::<Vec<String>>(&empty).unwrap(), Vec::<String>::new());
-        assert_eq!(cast_param::<Option<String>>(&serde_json::json!("a")).unwrap().as_deref(), Some("a"));
+        let empty = json!("");
+        assert_eq!(cast_param::<Option<String>>("a", &empty).unwrap(), None);
+        assert_eq!(cast_param::<String>("a", &empty).unwrap(), "");
+        assert_eq!(cast_param::<Option<i64>>("a", &empty).unwrap(), None);
+        assert!(!cast_param::<bool>("a", &empty).unwrap());
+        assert_eq!(cast_param::<Vec<String>>("a", &empty).unwrap(), Vec::<String>::new());
+        assert_eq!(cast_param::<Option<String>>("a", &json!("a")).unwrap().as_deref(), Some("a"));
+
+        fn refusal<T: FromValue + Debug>(param: serde_json::Value) -> String {
+            let error = cast_param::<T>("size", &param).unwrap_err();
+            error.validation_errors().unwrap().full_messages().join(", ")
+        }
+        assert_eq!(refusal::<i64>(empty), "Size can't be blank");
+        assert_eq!(refusal::<String>(json!(null)), "Size can't be blank");
+        assert_eq!(refusal::<Option<i64>>(json!("many")), "Size is not a number");
+        assert_eq!(refusal::<i32>(json!("1.5")), "Size must be an integer");
+        assert_eq!(refusal::<i32>(json!(5_000_000_000u64)), "Size is invalid");
+        assert_eq!(refusal::<Option<Decimal>>(json!("12,5")), "Size is not a number");
+        assert_eq!(refusal::<NaiveDate>(json!("31.12.2026")), "Size is invalid");
     }
 
     #[test]
@@ -670,7 +712,7 @@ mod tests {
         assert_eq!(DateTime::<Utc>::from_value(d.to_value()).unwrap().to_rfc3339(), "2024-05-06T00:00:00+00:00");
         let tags = vec!["a".to_string(), "b".into()];
         assert_eq!(Vec::<String>::from_value(tags.to_value()).unwrap(), tags);
-        assert_eq!(Vec::<i64>::from_value(Value::Json(serde_json::json!(["", "1", 2]))).unwrap(), vec![1, 2]);
+        assert_eq!(Vec::<i64>::from_value(Value::Json(json!(["", "1", 2]))).unwrap(), vec![1, 2]);
         assert_eq!(serde_json::Value::from_value(Value::Text("{\"a\":1}".into())).unwrap()["a"], 1);
         let id = Uuid::new_v4();
         assert_eq!(Uuid::from_value(Value::Text(id.to_string())).unwrap(), id);

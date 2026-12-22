@@ -1,7 +1,8 @@
 //! The variables of every template that is rendered for a request.
 
+use super::to_value;
+use crate::context;
 use crate::controller::Context;
-use minijinja::context;
 use minijinja::value::{Enumerator, Object, Value};
 use std::sync::Arc;
 
@@ -61,10 +62,10 @@ impl Object for Globals {
         let c = &self.c;
         let key = key.as_str()?;
         Some(match key {
-            "flash" => Value::from_serialize(c.flash_messages()),
+            "flash" => to_value(&c.flash_messages()),
             "notice" | "alert" => Value::from(c.flash_get(key)),
-            "params" => Value::from_serialize(c.params()),
-            "session" => Value::from_serialize(c.session()),
+            "params" => to_value(&c.params()),
+            "session" => to_value(&c.session()),
             "request" => self.request(),
             "controller_name" => c.controller_name().into(),
             "action_name" => c.action_name().into(),
@@ -73,7 +74,7 @@ impl Object for Globals {
             "format" => c.format().extension().into(),
             "env" => c.config().env.as_str().into(),
             "app_name" => c.config().app_name.as_str().into(),
-            _ => return c.state().assigns.get(key).map(Value::from_serialize),
+            _ => return c.state().assigns.get(key).cloned(),
         })
     }
 
