@@ -104,6 +104,12 @@ static COMMANDS: &[(&str, &[Command])] = &[
                 "WORDS",
                 "Look for these instead: TODO,HACK",
             )]),
+            Command::new(
+                "time:zones",
+                "[NAME]",
+                "List the time zones there are, or those with this in their name or offset",
+                Run::Settings(application::time_zones),
+            ),
             Command::new("tmp:clear", "", "Delete mails, screenshots and files of tests from tmp", Run::Settings(application::clear_tmp)),
             Command::new(
                 "help",

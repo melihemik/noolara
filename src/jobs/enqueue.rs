@@ -120,10 +120,10 @@ impl Enqueue<'_> {
 
     /// Within a transaction, wait for its end like the other adapters.
     async fn perform_inline<J: Job>(&self, job: J) -> Result<()> {
-        let (app, locale) = (self.jobs.app()?, current::locale());
+        let (app, region) = (self.jobs.app()?, current::region());
         let work = {
             let app = app.clone();
-            async move { app.scope_for(current::id(), Some(&locale), job.perform(app.clone())).await }
+            async move { app.scope_for(current::id(), Some(region), job.perform(app.clone())).await }
         };
         match app.database() {
             Some(db) => db.after_commit(|_| work).await,

@@ -492,7 +492,7 @@ impl JobSystem {
         for _ in 0..count {
             let Some(job) = self.memory.take_first() else { break };
             let work = (self.job_type(&job.name)?.perform)(app.clone(), &job.arguments)?;
-            app.scope_for(None, job.locale.as_deref(), work).await?;
+            app.scope_for(None, job.region, work).await?;
         }
         Ok(count)
     }
@@ -511,7 +511,7 @@ impl NewJob {
             priority: J::priority(),
             arguments: serde_json::to_string(job)?,
             run_at: now(),
-            locale: current::app().map(|_| current::locale()),
+            region: current::app().map(|_| current::region()),
             limit,
             occasion: None,
         })

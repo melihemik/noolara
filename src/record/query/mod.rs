@@ -83,7 +83,7 @@ impl<M: ModelSchema> Query<M> {
     pub(crate) fn of_model() -> Self {
         let mut relation = Relation::new(M::table_name().to_string(), M::primary_key(), M::column_names());
         relation.associations = M::associations;
-        relation.cast = |column, value| M::normalize_value(column, value).and_then(|value| M::cast(column, value));
+        relation.cast = |column, value| M::normalize_value(column, value).and_then(|value| M::cast(column, value, true));
         if let Some((column, name)) = M::inheritance() {
             relation.conditions.push(relation.compare(column, "=", Value::from(name)));
         }

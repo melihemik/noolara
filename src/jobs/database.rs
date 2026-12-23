@@ -6,7 +6,8 @@
 use super::queue::{Claimed, FailedJob, JobStats, NewJob, Outcome, Queues};
 use crate::error::{Error, Result};
 use crate::record::{Db, FromRow, Migration, Query, Row, Schema, ToValue, Value};
-use crate::support::time::now;
+use crate::support::current::Region;
+use crate::support::time::{Tz, now};
 use crate::values;
 use chrono::Duration;
 use std::sync::Arc;
@@ -36,13 +37,14 @@ pub(super) struct Database {
 impl Database {
     /// If there is an open transaction, the jobs are a part of it.
     pub async fn push(&self, new: Vec<NewJob>) -> Result<()> {
-        const COLUMNS: [&str; 11] = [
+        const COLUMNS: [&str; 12] = [
             "job_class",
             "queue",
             "priority",
             "arguments",
             "run_at",
             "locale",
+            "time_zone",
             "concurrency_key",
             "concurrency_limit",
             "occasion",
@@ -53,7 +55,8 @@ impl Database {
         let is_recurring = new.iter().any(|job| job.occasion.is_some());
         let row = |job: NewJob| {
             let (key, limit) = job.limit.unzip();
-            values![job.name, job.queue, job.priority, job.arguments, job.run_at, job.locale, key, limit, job.occasion, 0, created_at]
+            let (locale, zone) = job.region.map(|region| (region.locale, region.zone)).unzip();
+            values![job.name, job.queue, job.priority, job.arguments, job.run_at, locale, zone, key, limit, job.occasion, 0, created_at]
         };
         let rows: Vec<Vec<Value>> = new.into_iter().map(row).collect();
         match jobs().insert_rows(&self.db, &COLUMNS, &rows).await {
@@ -79,7 +82,8 @@ impl Database {
             let cases = sql.iter().enumerate().map(|(rank, sql)| format!("WHEN {sql} THEN {rank}")).collect::<Vec<_>>().join(" ");
             due = due.filter(&sql.join(" OR "), params.clone()).order_sql(&format!("CASE {cases} END"), params);
         }
-        let columns = "id, job_class, arguments, attempts, locale, progress, locked_at, concurrency_key, concurrency_limit, occasion";
+        let columns =
+            "id, job_class, arguments, attempts, locale, time_zone, progress, locked_at, concurrency_key, concurrency_limit, occasion";
         let rows = due.order("priority, run_at, id").limit(limit as i64).select(columns).rows(&self.db).await?;
         let may_be_more = rows.len() == limit;
         let mut claimed = Vec::new();
@@ -116,11 +120,12 @@ impl Database {
         if !taken {
             return Ok(None);
         }
+        let (locale, zone) = (row.take::<Option<String>>("locale")?, row.take::<Option<Tz>>("time_zone")?.unwrap_or_default());
         Ok(Some(Claimed {
             id,
             name: row.take("job_class")?,
             arguments: row.take("arguments")?,
-            locale: row.take("locale")?,
+            region: locale.map(|locale| Region { locale, zone }),
             attempt: attempts + 1,
             progress: row.take("progress")?,
             was_lost: !row.take::<Value>("locked_at")?.is_null(),
@@ -262,6 +267,7 @@ impl Migration for ExtendNoolaraJobs {
         s.change_table(TABLE, |t| {
             t.integer("priority").not_null().default(0);
             t.string("locale");
+            t.string("time_zone");
             t.string("concurrency_key").index();
             t.integer("concurrency_limit");
             t.string("slot").unique();

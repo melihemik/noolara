@@ -75,7 +75,7 @@ impl Memory {
                 id: entry.id,
                 name: entry.job.name.clone(),
                 arguments: entry.job.arguments.clone(),
-                locale: entry.job.locale.clone(),
+                region: entry.job.region.clone(),
                 attempt: entry.attempts,
                 progress: entry.progress.clone(),
                 was_lost: false,

@@ -1,28 +1,50 @@
-//! Time helpers in the spirit of `2.days.ago`, `3.hours.from_now` and
-//! `time_ago_in_words`.
+//! Times, dates and durations: `2.days().ago()`, `today().all_month()`, `time_ago_in_words(time)`.
 //!
 //! ```
 //! use noolara::support::time::*;
-//! let d = 2.days();
-//! assert_eq!(d.num_hours(), 48);
-//! assert!(d.ago() < now());
+//!
+//! assert!(2.days().ago() < now());
 //! assert!(3.hours().from_now() > now());
+//! assert_eq!(90.minutes().num_seconds(), 5400);
 //! ```
+//!
+//! # Time zones
+//!
+//! A `DateTime<Utc>` is a point in time, and so is what the database keeps. What clocks show then
+//! depends on where somebody is. The setting `time_zone = "Europe/Istanbul"` is for the whole app,
+//! and requests can have one of their own:
+//!
+//! ```no_run
+//! use noolara::prelude::*;
+//! # #[derive(Clone)] struct User { time_zone: Tz }
+//! # fn current_user(c: &Context) -> Option<User> { None }
+//!
+//! async fn before_action(c: &mut Context) -> Result<()> {
+//!     if let Some(user) = current_user(c) {
+//!         c.set_time_zone(user.time_zone.name());
+//!     }
+//!     Ok(())
+//! }
+//! ```
+//!
+//! It goes for all that people see and type: `l(post.published_at)` and the fields of forms in
+//! templates, parameters without a zone (`2026-12-24T09:00`) when they become fields of records,
+//! [`today`] and [the calendar](TimeExt). Jobs have the zone of whoever has enqueued them, as they
+//! have the language. [`zone`] tells which one it is, and [`with_zone`] is for another one.
+
+mod calendar;
+mod clock;
+mod zone;
+
+pub use calendar::*;
+pub use chrono_tz::Tz;
+pub use clock::now;
+pub(crate) use clock::{Clock, instant};
+pub use zone::*;
 
 use super::current;
 use crate::i18n::I18n;
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
-
-/// The current UTC time (`Time.current`), in microseconds like the databases store it.
-pub fn now() -> DateTime<Utc> {
-    let now = Utc::now();
-    DateTime::from_timestamp_micros(now.timestamp_micros()).unwrap_or(now)
-}
-
-/// Today's date in UTC (`Date.current`).
-pub fn today() -> NaiveDate {
-    Utc::now().date_naive()
-}
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 
 /// Numeric duration constructors: `5.minutes()`, `2.weeks()`.
 pub trait NumericDuration {
@@ -95,10 +117,10 @@ pub trait DurationExt {
 
 impl DurationExt for Duration {
     fn ago(&self) -> DateTime<Utc> {
-        Utc::now() - *self
+        now() - *self
     }
     fn from_now(&self) -> DateTime<Utc> {
-        Utc::now() + *self
+        now() + *self
     }
     fn since(&self, time: DateTime<Utc>) -> DateTime<Utc> {
         time + *self
@@ -111,50 +133,6 @@ impl DurationExt for Duration {
     }
 }
 
-/// Calendar helpers on timestamps: `beginning_of_day`, `end_of_month`, ...
-pub trait TimeExt {
-    fn beginning_of_day(&self) -> DateTime<Utc>;
-    fn end_of_day(&self) -> DateTime<Utc>;
-    fn beginning_of_month(&self) -> DateTime<Utc>;
-    fn end_of_month(&self) -> DateTime<Utc>;
-    fn beginning_of_year(&self) -> DateTime<Utc>;
-    fn is_past(&self) -> bool;
-    fn is_future(&self) -> bool;
-    fn is_today(&self) -> bool;
-}
-
-fn ymd(y: i32, m: u32, d: u32) -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).single().expect("valid date")
-}
-
-impl TimeExt for DateTime<Utc> {
-    fn beginning_of_day(&self) -> DateTime<Utc> {
-        ymd(self.year(), self.month(), self.day())
-    }
-    fn end_of_day(&self) -> DateTime<Utc> {
-        self.beginning_of_day() + Duration::days(1) - Duration::nanoseconds(1)
-    }
-    fn beginning_of_month(&self) -> DateTime<Utc> {
-        ymd(self.year(), self.month(), 1)
-    }
-    fn end_of_month(&self) -> DateTime<Utc> {
-        let (y, m) = if self.month() == 12 { (self.year() + 1, 1) } else { (self.year(), self.month() + 1) };
-        ymd(y, m, 1) - Duration::nanoseconds(1)
-    }
-    fn beginning_of_year(&self) -> DateTime<Utc> {
-        ymd(self.year(), 1, 1)
-    }
-    fn is_past(&self) -> bool {
-        *self < Utc::now()
-    }
-    fn is_future(&self) -> bool {
-        *self > Utc::now()
-    }
-    fn is_today(&self) -> bool {
-        self.date_naive() == today()
-    }
-}
-
 /// Format used for persisted timestamps: sortable, timezone-explicit ISO-8601.
 pub const DB_TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.6fZ";
 
@@ -163,29 +141,9 @@ pub fn format_db_timestamp(t: &DateTime<Utc>) -> String {
     t.format(DB_TIMESTAMP_FORMAT).to_string()
 }
 
-/// Parse timestamps in the common formats databases and browsers produce.
+/// Read a time as databases write it. Unlike [`parse`], it takes one without a zone for UTC.
 pub fn parse_timestamp(s: &str) -> Option<DateTime<Utc>> {
-    let s = s.trim();
-    if let Ok(t) = DateTime::parse_from_rfc3339(s) {
-        return Some(t.with_timezone(&Utc));
-    }
-    for fmt in [
-        "%Y-%m-%dT%H:%M:%S%.fZ",
-        "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%dT%H:%M",
-        "%Y-%m-%d %H:%M",
-    ] {
-        if let Ok(t) = NaiveDateTime::parse_from_str(s, fmt) {
-            return Some(Utc.from_utc_datetime(&t));
-        }
-    }
-    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        return Some(Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0)?));
-    }
-    None
+    Written::parse(s).map(Written::in_utc)
 }
 
 /// Roughly how far apart two times are, in the language of the current request or job
@@ -197,7 +155,7 @@ pub fn distance_of_time_in_words(from: DateTime<Utc>, to: DateTime<Utc>) -> Stri
 
 /// `time_ago_in_words(3.minutes().ago())` -> `"3 minutes"`.
 pub fn time_ago_in_words(time: DateTime<Utc>) -> String {
-    distance_of_time_in_words(time, Utc::now())
+    distance_of_time_in_words(time, now())
 }
 
 /// The translation for a distance, and the number in it.
@@ -251,6 +209,11 @@ impl I18n {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
+
+    fn ymd(y: i32, m: u32, d: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap()
+    }
 
     #[test]
     fn durations() {
@@ -258,8 +221,6 @@ mod tests {
         assert_eq!(1.week(), 7.days());
         let t = ymd(2024, 2, 10);
         assert_eq!(2.days().since(t), ymd(2024, 2, 12));
-        assert_eq!(t.end_of_month().day(), 29);
-        assert_eq!(t.beginning_of_month(), ymd(2024, 2, 1));
     }
 
     #[test]

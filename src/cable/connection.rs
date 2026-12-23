@@ -198,8 +198,8 @@ pub(crate) fn open(c: Context) -> Link {
     let (app, ending) = (c.app().clone(), Ending::new());
     let (outbox, frames) = Outbox::new(ending.clone());
     let talk = Talk { id: next_id(), commands: commands.downgrade(), outbox, subscriptions: HashMap::new(), c };
-    let (id, locale) = (Arc::from(talk.c.request_id()), talk.c.locale());
-    tokio::spawn(app.scope_for(Some(id), Some(&locale), talk.run(queue)));
+    let (id, region) = (Arc::from(talk.c.request_id()), talk.c.region());
+    tokio::spawn(app.scope_for(Some(id), Some(region), talk.run(queue)));
     Link { commands, frames, ending }
 }
 
@@ -254,8 +254,8 @@ impl Talk {
                 None => break,
             };
             // As for requests, each starts without `current` values.
-            let (id, locale) = (Arc::from(self.c.request_id()), self.c.locale());
-            let work = app.scope_for(Some(id), Some(&locale), async {
+            let (id, region) = (Arc::from(self.c.request_id()), self.c.region());
+            let work = app.scope_for(Some(id), Some(region), async {
                 connection.before_command().await?;
                 self.obey(&app, &connection, command).await
             });

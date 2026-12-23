@@ -33,7 +33,7 @@ pub(crate) fn columns<M: ModelSchema>(record: &M) -> Vec<(&'static str, Value)> 
 /// A stored value as the model's field shows it: SQLite, for one, stores `true` as 1.
 fn value_of<M: ModelSchema>(row: &Row, column: &str) -> Value {
     let stored = row.get(column).cloned().unwrap_or_default();
-    M::cast(column, stored.clone()).unwrap_or(stored)
+    M::cast(column, stored.clone(), false).unwrap_or(stored)
 }
 
 fn difference<M: ModelSchema>(attribute: &'static str, before: Option<&Row>, to: Value) -> Option<Change> {

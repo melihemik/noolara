@@ -385,7 +385,7 @@ mod tests {
 
     #[tokio::test]
     async fn in_turkish() {
-        current::scope_with(current::Surroundings { app: None, i18n: I18n::new("en").into(), locale: "tr".into(), id: None }, async {
+        current::with_locale("tr", async {
             assert_eq!(number_with_delimiter(1234567.891), "1.234.567,891");
             assert_eq!(number_to_currency(1234.5, "₺"), "1.234,50 ₺");
             assert_eq!(number_to_percentage(45.678, 1), "%45,7");

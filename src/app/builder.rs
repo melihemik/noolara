@@ -13,6 +13,7 @@ use crate::mailer::Mail;
 use crate::record::{Db, Migration, Migrator};
 use crate::routing::Router;
 use crate::security::{KeyGenerator, MessageEncryptor, MessageVerifier};
+use crate::support::time::Clock;
 use crate::view::{Extension, Services, ViewEngine};
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -183,8 +184,9 @@ impl Application {
     /// # }
     /// ```
     ///
-    /// Times are in UTC. It's up to the process that does the jobs, and if there are several,
-    /// each time only counts once.
+    /// Times are those of the setting `time_zone`, or of a [zone](crate::support::time) at the
+    /// end: `"every day at 5am in Asia/Tokyo"`. It's up to the process that does the jobs, and if
+    /// there are several, each time only counts once.
     pub fn recurring<J: crate::jobs::Job>(mut self, schedule: &str, job: J) -> Self {
         match crate::jobs::Recurring::new(schedule, &job) {
             Ok(job) => self.recurring.push(job),
@@ -430,6 +432,7 @@ impl Application {
             cable: crate::cable::Cable::new(&config, self.cable, app.clone()),
             storage: storage.of_app(app.clone()),
             ending: watch::channel(false).0,
+            clock: Clock::default(),
             db,
             config: *config,
         }));

@@ -1,6 +1,8 @@
 # What goes for all environments. The files in config/environments have more to say, and an
 # environment variable such as NOOLARA__SERVER__PORT takes precedence over both.
 app_name = "<%= title %>"
+# What clocks show, unless a request has a zone of its own: "Europe/Istanbul", "America/New_York".
+time_zone = "UTC"
 
 [server]
 port = 3000

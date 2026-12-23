@@ -63,9 +63,10 @@ pub trait ModelSchema: Sized + Send + Sync + Unpin + Clone + 'static {
     /// Assign a request parameter. `Ok(false)` for unknown and protected attributes.
     fn assign_attribute(&mut self, name: &str, param: Param<'_>) -> Result<bool>;
 
-    /// Give a value the type of a column's field.
+    /// Give a value the type of a column's field. It comes from the database, or it's one to
+    /// compare the column with, which may be [as people write it](super::FromValue::from_param).
     #[doc(hidden)]
-    fn cast(column: &str, value: Value) -> Result<Value>;
+    fn cast(column: &str, value: Value, is_param: bool) -> Result<Value>;
     #[doc(hidden)]
     fn from_row(row: Row) -> Result<Self>;
     #[doc(hidden)]

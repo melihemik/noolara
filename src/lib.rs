@@ -72,7 +72,7 @@ pub mod prelude {
     };
     pub use crate::routing::{Router, ScopeOptions};
     pub use crate::storage::{Attachable, Attachment, Blob, HasManyAttached, HasOneAttached};
-    pub use crate::support::time::{DurationExt, NumericDuration, TimeExt};
+    pub use crate::support::time::{DurationExt, NumericDuration, TimeExt, Tz, now, today};
     pub use crate::support::{Blank, StringExt};
     pub use crate::view::{TurboStream, context};
     pub use crate::{db_enum, values};

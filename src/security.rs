@@ -3,6 +3,7 @@
 //! (`has_secure_password`), secure token comparison and CSRF tokens.
 
 use crate::error::{Error, Result};
+use crate::support::time::now;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
@@ -131,7 +132,7 @@ fn expiring<T: Serialize>(value: &T, expires_at: Option<DateTime<Utc>>) -> Resul
 fn unexpired<T: DeserializeOwned>(mut envelope: Value) -> Option<T> {
     let expired = match envelope.get("exp")? {
         Value::Null => false,
-        time => Utc::now().timestamp() > time.as_i64()?,
+        time => now().timestamp() > time.as_i64()?,
     };
     if expired { None } else { serde_json::from_value(envelope.get_mut("v")?.take()).ok() }
 }

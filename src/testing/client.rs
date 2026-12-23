@@ -4,20 +4,26 @@ use super::database::{self, Place};
 use super::{Fixtures, TestCable, TestResponse};
 use crate::app::{App, Application};
 use crate::error::Result;
-use crate::http::cookies::{cookie_pair, parse_set_cookie};
+use crate::http::cookies::cookie_pair;
 use crate::http::{Body, Request, UploadedFile, url};
 use crate::record::{Db, Model};
 use crate::support::current;
+use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+struct Cookie {
+    value: String,
+    expires_at: Option<DateTime<Utc>>,
+}
 
 /// A browser for tests: it sends requests to an app in the same process, and keeps the cookies.
 pub struct TestClient {
     app: App,
     fixtures: Arc<Fixtures>,
     _place: Option<Arc<Place>>,
-    cookies: Mutex<BTreeMap<String, String>>,
+    cookies: Mutex<BTreeMap<String, Cookie>>,
     headers: Mutex<Vec<(String, String)>>,
 }
 
@@ -77,11 +83,65 @@ impl TestClient {
     }
 
     pub fn cookie(&self, name: &str) -> Option<String> {
-        self.cookies.lock().unwrap().get(name).cloned()
+        self.valid_cookies().get(name).map(|cookie| cookie.value.clone())
+    }
+
+    /// Give the browser a cookie that a script would set. Encrypted and signed ones need the app.
+    pub fn set_cookie(&self, name: &str, value: &str) {
+        self.cookies.lock().unwrap().insert(name.into(), Cookie { value: value.into(), expires_at: None });
     }
 
     pub fn clear_cookies(&self) {
         self.cookies.lock().unwrap().clear();
+    }
+
+    /// Browsers forget cookies when their time has come.
+    fn valid_cookies(&self) -> MutexGuard<'_, BTreeMap<String, Cookie>> {
+        let now = self.app.clock().now();
+        let mut cookies = self.cookies.lock().unwrap();
+        cookies.retain(|_, cookie| cookie.expires_at.is_none_or(|time| time > now));
+        cookies
+    }
+
+    /// Let time pass without waiting for it:
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # use noolara::testing::TestClient;
+    /// # #[derive(Model, Clone, Default)] struct Post { id: Id, publish_at: DateTime<Utc> }
+    /// # impl Model for Post {}
+    /// # async fn f(client: TestClient) -> Result<()> {
+    /// let post = Post::create(client.db(), Post { publish_at: 3.days().from_now(), ..Post::default() }).await?;
+    /// client.get(&format!("/posts/{}", post.id)).await.assert_status(404);
+    /// client.travel(3.days());
+    /// client.get(&format!("/posts/{}", post.id)).await.assert_ok();
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The clock of the app then stands still, until it's set again. It's the one of [`now`],
+    /// [`today`] and `3.days().ago()`, and what timestamps, jobs, sessions, tokens, rate limits
+    /// and the cache go by. `Utc::now()` knows nothing of it.
+    ///
+    /// [`now`]: crate::support::time::now
+    /// [`today`]: crate::support::time::today
+    pub fn travel(&self, time: Duration) {
+        self.app.clock().advance(time);
+    }
+
+    /// Go to a time, also one in the past.
+    pub fn travel_to(&self, time: DateTime<Utc>) {
+        self.app.clock().set(time);
+    }
+
+    /// Stop the clock, for times that have to be the same.
+    pub fn freeze_time(&self) {
+        self.travel(Duration::zero());
+    }
+
+    /// Return to the present, where time passes.
+    pub fn travel_back(&self) {
+        self.app.clock().reset();
     }
 
     /// Add what the client sends with every request.
@@ -91,7 +151,7 @@ impl TestClient {
                 req = req.with_header(k, v.clone());
             }
         }
-        let jar = self.cookies.lock().unwrap().iter().map(|(k, v)| cookie_pair(k, v)).collect::<Vec<_>>().join("; ");
+        let jar = self.valid_cookies().iter().map(|(name, cookie)| cookie_pair(name, &cookie.value)).collect::<Vec<_>>().join("; ");
         if !jar.is_empty() && req.header("cookie").is_none() {
             req = req.with_header("cookie", jar);
         }
@@ -105,18 +165,12 @@ impl TestClient {
         let mut res = self.app.handle(req).await;
         let body = std::mem::take(&mut res.body).into_bytes().await;
         res.body = Body::from(body.unwrap_or_else(|e| panic!("the response broke off: {e}")));
-        {
-            let mut cookies = self.cookies.lock().unwrap();
-            for c in &res.cookies {
-                if let Some((name, value, max_age)) = parse_set_cookie(&c.to_header()) {
-                    if max_age == Some(0) {
-                        cookies.remove(&name);
-                    } else {
-                        cookies.insert(name, value);
-                    }
-                }
-            }
-        }
+        let now = self.app.clock().now();
+        let new = res.cookies.iter().map(|cookie| {
+            let expires_at = cookie.options.max_age.map(|age| now + Duration::seconds(age));
+            (cookie.name.clone(), Cookie { value: cookie.value.clone(), expires_at })
+        });
+        self.cookies.lock().unwrap().extend(new);
         TestResponse { base_url, ..TestResponse::from(res) }
     }
 

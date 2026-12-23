@@ -38,13 +38,16 @@
 //! | Security | `csrf_meta_tags`, `csp_meta_tag`, `csp_nonce`, `authenticity_token` |
 //!
 //! Those for text, numbers and dates are filters as well: `{{ post.title | truncate(20) }}`.
-//! [`Application::helpers`](crate::Application::helpers) adds your own.
+//! [`Application::helpers`](crate::app::Application::helpers) adds your own.
+//!
+//! Times are shown, and expected in forms, as [the clocks of the reader](crate::support::time#time-zones)
+//! have them.
 //!
 //! # Variables
 //!
 //! Besides those given to `render`, there are `notice`, `alert`, `flash`, `params`, `session`,
-//! `request`, `current_path`, `controller_name`, `action_name`, `locale`, `format`, `env`,
-//! `app_name`, and what [`Context::assign`](crate::controller::Context::assign) has set.
+//! `request`, `current_path`, `controller_name`, `action_name`, `locale`, `time_zone`, `format`,
+//! `env`, `app_name`, and what [`Context::assign`](crate::controller::Context::assign) has set.
 
 mod engine;
 mod globals;

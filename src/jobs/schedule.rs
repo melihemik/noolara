@@ -1,9 +1,17 @@
 //! When recurring jobs run: `every day at 5am` or, as in a crontab, `0 5 * * *`.
 
-use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
+use crate::support::time::{Tz, find_zone, local_in};
+use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Schedule {
+pub(crate) struct Schedule {
+    times: Times,
+    /// Where it's 5am, if it isn't where the app is.
+    zone: Option<Tz>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Times {
     /// At all multiples of this many seconds since 1970.
     Every(i64),
     /// Whenever one of them matches.
@@ -15,38 +23,50 @@ const MONTHS: [&str; 12] =
     ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
 
 impl Schedule {
+    /// The time zone may be at the end: `every day at 5am in Asia/Tokyo`, `0 5 * * * Asia/Tokyo`.
     pub fn parse(text: &str) -> Result<Schedule, String> {
         let words = text.to_lowercase().replace(',', " , ");
-        let words: Vec<&str> = words.split_whitespace().collect();
-        let cron = |line: &str| Cron::parse(line).map(|cron| Schedule::At(vec![cron]));
-        let schedule = match words.as_slice() {
+        let mut words: Vec<&str> = words.split_whitespace().collect();
+        // `*/5` isn't one, and nor is `1/2`.
+        let is_zone = |word: &&str| *word == "utc" || word.contains('/') && word.starts_with(|c: char| c.is_ascii_alphabetic());
+        let zone = match words.pop_if(|word| is_zone(word)).and(text.split_whitespace().last()) {
+            Some(name) => Some(find_zone(name).map_err(|e| format!("{text:?} is no schedule: {e}"))?),
+            None => None,
+        };
+        if zone.is_some() {
+            words.pop_if(|word| *word == "in");
+        }
+        let line = words.join(" ");
+        let cron = |line: &str| Cron::parse(line).map(|cron| Times::At(vec![cron]));
+        let times = match words.as_slice() {
             ["@hourly" | "hourly"] => cron("0 * * * *"),
             ["@daily" | "@midnight" | "daily"] => cron("0 0 * * *"),
             ["@weekly" | "weekly"] => cron("0 0 * * 0"),
             ["@monthly" | "monthly"] => cron("0 0 1 * *"),
             ["@yearly" | "@annually" | "yearly"] => cron("0 0 1 1 *"),
-            [first, ..] if first.starts_with(|c: char| c.is_ascii_digit() || c == '*') => cron(&text.to_lowercase()),
+            [first, ..] if first.starts_with(|c: char| c.is_ascii_digit() || c == '*') => cron(&line.replace(" , ", ",")),
             words => english(words),
         };
-        schedule.map_err(|problem| {
+        let times = times.map_err(|problem| {
             format!("{text:?} is no schedule: {problem}. Try \"every 10 minutes\", \"every monday at 9:30\" or \"0 5 * * *\"")
-        })
+        })?;
+        Ok(Schedule { times, zone })
     }
 
-    /// The first time after this one.
-    pub fn after<Z: TimeZone>(&self, time: &DateTime<Z>) -> Option<DateTime<Z>> {
-        match self {
-            Schedule::Every(seconds) => {
-                let next = (time.timestamp().div_euclid(*seconds) + 1) * seconds;
-                time.timezone().timestamp_opt(next, 0).single()
+    /// The first time after this one, for an app in this zone.
+    pub fn after(&self, time: DateTime<Utc>, zone: Tz) -> Option<DateTime<Utc>> {
+        match &self.times {
+            Times::Every(seconds) => DateTime::from_timestamp((time.timestamp().div_euclid(*seconds) + 1) * seconds, 0),
+            Times::At(crons) => {
+                let time = time.with_timezone(&self.zone.unwrap_or(zone));
+                crons.iter().filter_map(|cron| cron.after(&time)).min().map(|time| time.to_utc())
             }
-            Schedule::At(crons) => crons.iter().filter_map(|cron| cron.after(time)).min(),
         }
     }
 }
 
 /// `every day at 5am`, `at 5am every day`, `every monday and friday at 9:30 and 17:00`.
-fn english(words: &[&str]) -> Result<Schedule, String> {
+fn english(words: &[&str]) -> Result<Times, String> {
     let words: Vec<&str> = words.iter().copied().filter(|word| ![",", "and", "on", "the"].contains(word)).collect();
     let every = words.iter().position(|word| *word == "every").ok_or("it doesn't say \"every\"")?;
     if !["every", "at"].contains(&words[0]) {
@@ -74,10 +94,10 @@ fn english(words: &[&str]) -> Result<Schedule, String> {
         if count < 1 {
             return Err("it has to be at least one".into());
         }
-        return Ok(Schedule::Every(count * seconds));
+        return Ok(Times::Every(count * seconds));
     }
     if let ("hour", 1, ["minute", minute]) = (unit, count, times) {
-        return Ok(Schedule::At(vec![Cron::parse(&format!("{minute} * * * *"))?]));
+        return Ok(Times::At(vec![Cron::parse(&format!("{minute} * * * *"))?]));
     }
 
     let days: Vec<String> = match days {
@@ -99,7 +119,7 @@ fn english(words: &[&str]) -> Result<Schedule, String> {
             crons.push(Cron::parse(&format!("{} {} {day}", time.minute(), time.hour()))?);
         }
     }
-    Ok(Schedule::At(crons))
+    Ok(Times::At(crons))
 }
 
 /// `5am`, `5:30 pm`, `17:00`, `noon`.
@@ -169,8 +189,7 @@ impl Cron {
         if self.either_day { day || weekday } else { day && weekday }
     }
 
-    fn after<Z: TimeZone>(&self, time: &DateTime<Z>) -> Option<DateTime<Z>> {
-        let zone = time.timezone();
+    fn after(&self, time: &DateTime<Tz>) -> Option<DateTime<Tz>> {
         let mut next = minute_after(time.naive_local());
         // Some days are rare, such as February 29, and some don't exist.
         let end = next.checked_add_months(Months::new(12 * 8 + 1))?;
@@ -185,12 +204,10 @@ impl Cron {
             } else if self.minutes & 1 << next.minute() == 0 {
                 minute_after(next)
             } else {
-                // When clocks are set forward some times are left out: then it's an hour later.
-                let found = zone.from_local_datetime(&next).earliest();
-                let found = found.or_else(|| zone.from_local_datetime(&(next + Duration::hours(1))).earliest());
-                match found.filter(|found| found > time) {
-                    Some(found) => return Some(found),
-                    None => minute_after(next),
+                // When clocks are set back, they show some times again.
+                match local_in(time.timezone(), next) {
+                    found if found > *time => return Some(found),
+                    _ => minute_after(next),
                 }
             };
         }
@@ -236,14 +253,13 @@ fn name(text: &str, names: &[&str]) -> Result<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
 
     /// The next times after Tuesday, 2026-12-22 10:20:30.
     fn next(schedule: &str, count: usize) -> String {
         let schedule = Schedule::parse(schedule).unwrap();
-        let mut time = "2026-12-22T10:20:30Z".parse::<DateTime<Utc>>().unwrap();
+        let mut time = "2026-12-22T10:20:30Z".parse().unwrap();
         let next = (0..count).map(|_| {
-            time = schedule.after(&time).unwrap();
+            time = schedule.after(time, Tz::UTC).unwrap();
             time.format("%m-%d %H:%M").to_string()
         });
         next.collect::<Vec<_>>().join(", ")
@@ -260,7 +276,7 @@ mod tests {
         assert_eq!(next("0 0 29 2 *", 2), "02-29 00:00, 02-29 00:00");
         assert_eq!(next("5/25 * * * *", 3), "12-22 10:30, 12-22 10:55, 12-22 11:05");
         assert_eq!(next("@weekly", 1), "12-27 00:00");
-        assert_eq!(Schedule::parse("0 0 31 2 *").unwrap().after(&Utc::now()), None);
+        assert_eq!(Schedule::parse("0 0 31 2 *").unwrap().after(Utc::now(), Tz::UTC), None);
     }
 
     #[test]
@@ -281,7 +297,7 @@ mod tests {
         assert_eq!(next("every month", 1), "01-01 00:00");
         assert_eq!(next("daily", 1), "12-23 00:00");
         let (half, seconds) = (Schedule::parse("every 30 seconds").unwrap(), |t: DateTime<Utc>| t.format("%H:%M:%S").to_string());
-        assert_eq!(seconds(half.after(&"2026-12-22T10:20:30Z".parse().unwrap()).unwrap()), "10:21:00");
+        assert_eq!(seconds(half.after("2026-12-22T10:20:30Z".parse().unwrap(), Tz::UTC).unwrap()), "10:21:00");
     }
 
     #[test]
@@ -306,47 +322,28 @@ mod tests {
         }
     }
 
-    /// Clocks go from 02:00 to 03:00 on the last Sunday of March, and from 03:00 back to 02:00 on
-    /// that of October.
-    #[derive(Clone, Copy, Debug)]
-    struct Berlin;
-    impl TimeZone for Berlin {
-        type Offset = chrono::FixedOffset;
-        fn from_offset(_: &Self::Offset) -> Self {
-            Berlin
-        }
-        fn offset_from_local_date(&self, local: &NaiveDate) -> chrono::LocalResult<Self::Offset> {
-            self.offset_from_local_datetime(&local.and_time(NaiveTime::MIN))
-        }
-        fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> chrono::LocalResult<Self::Offset> {
-            let fits = |hours: i32| {
-                let offset = chrono::FixedOffset::east_opt(hours * 3600).unwrap();
-                (self.offset_from_utc_datetime(&(*local - Duration::hours(hours as i64))) == offset).then_some(offset)
-            };
-            match (fits(2), fits(1)) {
-                (Some(a), Some(b)) => chrono::LocalResult::Ambiguous(a, b),
-                (Some(a), None) | (None, Some(a)) => chrono::LocalResult::Single(a),
-                (None, None) => chrono::LocalResult::None,
-            }
-        }
-        fn offset_from_utc_date(&self, utc: &NaiveDate) -> Self::Offset {
-            self.offset_from_utc_datetime(&utc.and_time(NaiveTime::MIN))
-        }
-        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> Self::Offset {
-            let at = |month, day| NaiveDate::from_ymd_opt(2026, month, day).unwrap().and_hms_opt(1, 0, 0).unwrap();
-            let is_summer = (at(3, 29)..at(10, 25)).contains(utc);
-            chrono::FixedOffset::east_opt(if is_summer { 2 } else { 1 } * 3600).unwrap()
-        }
+    #[test]
+    fn time_zones() {
+        assert_eq!(next("every day at 5am in Asia/Tokyo", 1), "12-22 20:00");
+        assert_eq!(next("0 5 * * mon-fri america/new_york", 1), "12-23 10:00");
+        assert_eq!(next("every monday at 00:00 Europe/Istanbul", 1), "12-27 21:00");
+        assert_eq!(next("*/20 9,10 * * * UTC", 1), "12-22 10:40");
+        let here = Schedule::parse("daily").unwrap().after("2026-12-22T10:20:30Z".parse().unwrap(), Tz::Europe__Istanbul);
+        assert_eq!(here.unwrap().to_rfc3339(), "2026-12-22T21:00:00+00:00", "midnight is that of the app");
+        let error = Schedule::parse("every day at 5am in Europe/Istambul").unwrap_err();
+        assert!(error.ends_with("there is no time zone \"Europe/Istambul\", did you mean \"Europe/Istanbul\"?"), "{error}");
     }
 
+    /// Clocks go from 02:00 to 03:00 on the last Sunday of March, and from 03:00 back to 02:00 on
+    /// that of October.
     #[test]
     fn when_clocks_change() {
         let schedule = Schedule::parse("30 2 * * *").unwrap();
         let run = |start: &str| {
-            let mut time = start.parse::<DateTime<Utc>>().unwrap().with_timezone(&Berlin);
+            let mut time = start.parse().unwrap();
             let mut next = || {
-                time = schedule.after(&time).unwrap();
-                time.format("%d %H:%M %z").to_string()
+                time = schedule.after(time, Tz::Europe__Berlin).unwrap();
+                time.with_timezone(&Tz::Europe__Berlin).format("%d %H:%M %z").to_string()
             };
             [next(), next(), next()]
         };

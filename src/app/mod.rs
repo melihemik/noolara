@@ -52,7 +52,8 @@ use crate::i18n::I18n;
 use crate::record::{Db, Migration, Migrator};
 use crate::routing::{BoxFuture, Handler, RouteTable};
 use crate::security::{KeyGenerator, MessageEncryptor, MessageVerifier};
-use crate::support::current;
+use crate::support::current::{self, Region};
+use crate::support::time::Clock;
 use crate::view::ViewEngine;
 use hosts::AllowedHosts;
 use std::any::{Any, TypeId};
@@ -105,6 +106,7 @@ pub(crate) struct AppInner {
     storage: crate::storage::Storage,
     /// Whether the server has been asked to stop.
     ending: watch::Sender<bool>,
+    clock: Clock,
 }
 
 /// A running application. Cheap to clone.
@@ -289,18 +291,27 @@ impl App {
     pub(crate) fn scope_for<F: Future>(
         &self,
         id: Option<Arc<str>>,
-        locale: Option<&str>,
+        region: Option<Region>,
         future: F,
     ) -> impl Future<Output = F::Output> + use<F> {
         let surroundings = self.surroundings();
-        let locale = locale.map_or(surroundings.locale, String::from);
-        current::scope_with(current::Surroundings { locale, id, ..surroundings }, future)
+        let region = region.unwrap_or(surroundings.region);
+        current::scope_with(current::Surroundings { region, id, ..surroundings }, future)
     }
 
     /// What requests and jobs start with.
     pub(crate) fn surroundings(&self) -> current::Surroundings {
-        let locale = self.i18n().default_locale().to_string();
-        current::Surroundings { app: Some(self.clone()), i18n: self.0.i18n.clone(), locale, id: None }
+        current::Surroundings { app: Some(self.clone()), i18n: self.0.i18n.clone(), region: self.region(), id: None }
+    }
+
+    /// The language and time zone of those who haven't chosen any.
+    pub(crate) fn region(&self) -> Region {
+        Region { locale: self.i18n().default_locale().to_string(), zone: self.config().time_zone }
+    }
+
+    /// What time it is, which tests can change.
+    pub(crate) fn clock(&self) -> &Clock {
+        &self.0.clock
     }
 
     /// A migrator over the app's migrations plus the framework's own tables

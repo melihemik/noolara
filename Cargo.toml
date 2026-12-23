@@ -57,6 +57,7 @@ rust_decimal = "1"
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
 minijinja = { version = "2", features = ["custom_syntax", "loader", "json"] }
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = { version = "0.10", features = ["serde"] }
 regex = "1"
 thiserror = "2"
 log = "0.4"

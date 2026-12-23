@@ -3,6 +3,7 @@
 use super::database::Database;
 use super::memory::Memory;
 use crate::error::{Error, Result};
+use crate::support::current::Region;
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use std::fmt::{self, Display};
@@ -17,8 +18,8 @@ pub(crate) struct NewJob {
     /// The job as JSON.
     pub arguments: String,
     pub run_at: DateTime<Utc>,
-    /// The language of whoever has enqueued it.
-    pub locale: Option<String>,
+    /// The language and time zone of whoever has enqueued it.
+    pub region: Option<Region>,
     /// A key, and how many jobs that have it may run at the same time.
     pub limit: Option<(String, u32)>,
     /// Which time of a recurring job this is, so that several processes don't enqueue it twice.
@@ -31,7 +32,7 @@ pub(super) struct Claimed {
     pub id: i64,
     pub name: String,
     pub arguments: String,
-    pub locale: Option<String>,
+    pub region: Option<Region>,
     /// Counts this one.
     pub attempt: u32,
     pub progress: Option<String>,

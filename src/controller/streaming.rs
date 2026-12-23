@@ -75,7 +75,7 @@ impl Response {
     /// async fn clock(_c: Context) -> noolara::Result<Response> {
     ///     Ok(Response::events(futures_util::stream::unfold((), |()| async {
     ///         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    ///         Some((Event::new(Utc::now().to_rfc3339()).name("time"), ()))
+    ///         Some((Event::new(now().to_rfc3339()).name("time"), ()))
     ///     })))
     /// }
     /// ```

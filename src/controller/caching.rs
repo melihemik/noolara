@@ -5,6 +5,7 @@ use crate::error::{Error, Result};
 use crate::http::Response;
 use crate::http::freshness::{http_date, is_fresh};
 use crate::security::sha256_hex;
+use crate::support::current::Region;
 use chrono::{DateTime, Utc};
 
 /// Something that a page is made of, with a key that changes when it does: a record, a list or
@@ -95,21 +96,23 @@ impl Context {
     /// ```
     /// # use noolara::prelude::*;
     /// # async fn show(c: Context) -> noolara::Result<Response> {
-    /// # let (post_id, changed) = (1i64, Utc::now());
+    /// # let (post_id, changed) = (1i64, now());
     /// c.fresh_when(&(post_id, changed))?; // usually a record, or a list of them
     /// c.render("posts/show", ())
     /// # }
     /// ```
     ///
-    /// Pages also depend on the templates, the language, the format and the session (they may
-    /// show who is logged in). [`Context::etag_with`] adds what else they show.
+    /// Pages also depend on the templates, the language, the time zone, the format and the session
+    /// (they may show who is logged in). [`Context::etag_with`] adds what else they show.
     pub fn fresh_when(&self, key: &(impl CacheKey + ?Sized)) -> Result<()> {
         if self.is_stale(key) { Ok(()) } else { Err(Error::halt(Response::new(304))) }
     }
 
     /// `stale?(@post)` – whether the page must be made anew.
     pub fn is_stale(&self, key: &(impl CacheKey + ?Sized)) -> bool {
-        let mut parts = vec![key.to_cache_key(), self.format().extension().into(), self.locale(), self.app().views().version()];
+        let Region { locale, zone } = self.region();
+        let mut parts = vec![key.to_cache_key(), self.format().extension().into(), locale, self.app().views().version()];
+        parts.push(zone.name().into());
         {
             let state = self.state();
             parts.extend(state.etag_parts.iter().cloned());

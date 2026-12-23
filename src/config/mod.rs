@@ -23,6 +23,7 @@ pub use settings::*;
 use crate::error::{Error, Result};
 use crate::mailer::DeliveryMethod;
 use crate::support::similar;
+use crate::support::time::{Tz, find_zone};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -35,6 +36,7 @@ pub const DEFAULT_CONFIG_PATH: &str = "config/settings.toml";
 #[serde(default)]
 struct FileConfig {
     app_name: Option<String>,
+    time_zone: Option<String>,
     secret_key_base: Option<String>,
     server: ServerConfig,
     database: DatabaseConfig,
@@ -59,6 +61,9 @@ pub struct Config {
     pub env: Environment,
     pub root: PathBuf,
     pub app_name: String,
+    /// `time_zone = "Europe/Istanbul"`, for requests and jobs that don't have
+    /// [another one](crate::support::time). UTC if there is none.
+    pub time_zone: Tz,
     pub secret_key_base: String,
     pub server: ServerConfig,
     pub database: DatabaseConfig,
@@ -281,6 +286,8 @@ impl Config {
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
                 .unwrap_or_else(|| "noolara".into())
         });
+        let time_zone = file.time_zone.as_deref().map_or(Ok(Tz::UTC), find_zone);
+        let time_zone = time_zone.map_err(|e| Error::Config(format!("time_zone: {e}")))?;
         let secret_key_base = file
             .secret_key_base
             .clone()
@@ -303,6 +310,7 @@ impl Config {
             env,
             root: root.to_path_buf(),
             app_name,
+            time_zone,
             secret_key_base,
             server: file.server,
             database: file.database,

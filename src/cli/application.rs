@@ -7,6 +7,7 @@ use crate::error::{Error, Result};
 use crate::record::Db;
 use crate::record::db::{Dialect, redact_url};
 use crate::routing::{describe, describe_expanded};
+use crate::support::time::{now, zones};
 use crate::support::underscore;
 use std::path::Path;
 
@@ -91,6 +92,18 @@ pub(super) fn destroy(config: &Config, args: &Args) -> Result<()> {
 }
 
 /// Only what noolara has put there: others may keep something in `tmp`, too.
+pub(super) fn time_zones(_: &Config, args: &Args) -> Result<()> {
+    let wanted = args.plain.first().map(|name| name.to_lowercase().replace('_', " ")).unwrap_or_default();
+    let found: Vec<_> = zones().into_iter().filter(|(_, text)| text.to_lowercase().contains(&wanted)).collect();
+    if found.is_empty() {
+        println!("There are no such time zones.");
+    }
+    for (zone, text) in found {
+        println!("{:<48}{}", text.replace(' ', "_").replacen(")_", ") ", 1), now().with_timezone(&zone).format("%a %H:%M"));
+    }
+    Ok(())
+}
+
 pub(super) fn clear_tmp(config: &Config, _: &Args) -> Result<()> {
     let dirs = ["cache", "mails", "screenshots", "storage"].map(|name| Path::new("tmp").join(name));
     let dirs: Vec<_> = dirs.iter().filter(|dir| config.path(dir).is_dir()).collect();

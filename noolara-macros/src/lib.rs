@@ -70,7 +70,7 @@ use syn::{DeriveInput, parse_macro_input};
 /// * `length(min = 1, max = 10, is = 5)`
 /// * `numericality(only_integer, greater_than = 0, less_than_or_equal_to = 5, odd, ...)`
 /// * `comparison(greater_than = "starts_at")`: compares with another field, or with the value of
-///   an expression: `comparison(greater_than = Utc::now())`
+///   an expression: `comparison(greater_than = now())`
 /// * `format(with = "regex")`
 /// * `inclusion(in = ["a", "b"])`, `exclusion(in = ["admin"])`
 /// * `confirmation`: compares with the field `<name>_confirmation`

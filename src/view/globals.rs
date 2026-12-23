@@ -12,7 +12,7 @@ pub(super) struct Globals {
     c: Context,
 }
 
-const NAMES: [&str; 13] = [
+const NAMES: [&str; 14] = [
     "flash",
     "notice",
     "alert",
@@ -22,6 +22,7 @@ const NAMES: [&str; 13] = [
     "action_name",
     "current_path",
     "locale",
+    "time_zone",
     "env",
     "app_name",
     "session",
@@ -71,6 +72,7 @@ impl Object for Globals {
             "action_name" => c.action_name().into(),
             "current_path" => c.path().into(),
             "locale" => c.locale().into(),
+            "time_zone" => c.time_zone().name().into(),
             "format" => c.format().extension().into(),
             "env" => c.config().env.as_str().into(),
             "app_name" => c.config().app_name.as_str().into(),

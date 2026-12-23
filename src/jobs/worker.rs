@@ -188,7 +188,8 @@ impl Worker {
 
     /// Enqueue recurring jobs when it's time.
     async fn keep_time(mut self) {
-        let mut next: Vec<Option<DateTime<Utc>>> = self.recurring.iter().map(|recurring| recurring.schedule.after(&now())).collect();
+        let Some(zone) = App::upgrade(&self.app).map(|app| app.config().time_zone) else { return };
+        let mut next: Vec<Option<DateTime<Utc>>> = self.recurring.iter().map(|recurring| recurring.schedule.after(now(), zone)).collect();
         while let Some(soonest) = next.iter().flatten().min() {
             // Not longer, because the clock may be changed.
             let wait = (*soonest - now()).to_std().unwrap_or_default().min(Duration::from_secs(60));
@@ -199,7 +200,7 @@ impl Worker {
             let Some(app) = App::upgrade(&self.app) else { return };
             for (recurring, next) in self.recurring.iter().zip(&mut next) {
                 let Some(time) = next.filter(|time| *time <= now()) else { continue };
-                *next = recurring.schedule.after(&now());
+                *next = recurring.schedule.after(now(), zone);
                 if let Err(e) = app.jobs().push(vec![recurring.at(time)]).await {
                     log::error!("The recurring job {} can't be enqueued: {e}", recurring.job.name);
                 }
@@ -233,7 +234,7 @@ async fn perform(app: App, store: Store, worker: Arc<str>, job: Claimed, stop: w
         }
         outcome
     };
-    let outcome = app.scope_for(Some(label.as_str().into()), job.locale.as_deref(), work).await;
+    let outcome = app.scope_for(Some(label.as_str().into()), job.region.clone(), work).await;
     let kept = progress.to_json().filter(|_| !matches!(outcome, Outcome::Done | Outcome::Discarded(_)));
     // If the database is away for a moment, a job that is done would be done again.
     let mut pause = Duration::from_millis(100);

@@ -15,9 +15,10 @@
 
 use crate::error::{Error, Result};
 use crate::support::{current, humanize};
-use chrono::{DateTime, Datelike, Timelike, Utc};
+use chrono::{DateTime, Datelike, TimeZone, Timelike};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::future::Future;
 use std::path::Path;
 
@@ -220,16 +221,26 @@ impl I18n {
 
     /// `I18n.l(time, format: :short)`: a format from `time.formats`, or a pattern like
     /// `"%d %B %Y"`. Months and days have their names in the language.
-    pub fn localize(&self, locale: &str, time: &DateTime<Utc>, format: &str) -> String {
+    ///
+    /// ```
+    /// use noolara::i18n::I18n;
+    /// use noolara::prelude::*;
+    ///
+    /// let time = "2026-12-24T18:30:00Z".parse::<DateTime<Utc>>().unwrap();
+    /// assert_eq!(I18n::new("tr").localize("tr", &time, "%-d %B %H:%M"), "24 Aralık 18:30");
+    /// let there = time.with_timezone(&Tz::Europe__Istanbul);
+    /// assert_eq!(I18n::new("tr").localize("tr", &there, "%-d %B %H:%M"), "24 Aralık 21:30");
+    /// ```
+    pub fn localize<Z: TimeZone<Offset: Display>>(&self, locale: &str, time: &DateTime<Z>, format: &str) -> String {
         self.write_time(locale, time, "time", format)
     }
 
     /// `I18n.l(date, format:)` using `date.formats`.
-    pub fn localize_date(&self, locale: &str, time: &DateTime<Utc>, format: &str) -> String {
+    pub fn localize_date<Z: TimeZone<Offset: Display>>(&self, locale: &str, time: &DateTime<Z>, format: &str) -> String {
         self.write_time(locale, time, "date", format)
     }
 
-    fn write_time(&self, locale: &str, time: &DateTime<Utc>, kind: &str, format: &str) -> String {
+    fn write_time<Z: TimeZone<Offset: Display>>(&self, locale: &str, time: &DateTime<Z>, kind: &str, format: &str) -> String {
         if format.contains('%') {
             return self.strftime(locale, time, format);
         }
@@ -241,7 +252,7 @@ impl I18n {
 
     /// Like `strftime`, with names from the translations. A pattern that makes no sense is
     /// returned as it is.
-    fn strftime(&self, locale: &str, time: &DateTime<Utc>, pattern: &str) -> String {
+    fn strftime<Z: TimeZone<Offset: Display>>(&self, locale: &str, time: &DateTime<Z>, pattern: &str) -> String {
         let (month, day) = (time.month() as usize, time.weekday().num_days_from_sunday() as usize);
         let named =
             |key: &str, index: usize| self.lookup_value(locale, &format!("date.{key}")).and_then(|names| names.get(index)?.as_str());
@@ -294,7 +305,7 @@ impl I18n {
 }
 
 /// `time.strftime(pattern)`. None if there is a mistake in the pattern.
-pub(crate) fn format_time(time: &DateTime<Utc>, pattern: &str) -> Option<String> {
+pub(crate) fn format_time<Z: TimeZone<Offset: Display>>(time: &DateTime<Z>, pattern: &str) -> Option<String> {
     use std::fmt::Write;
     let mut out = String::new();
     write!(out, "{}", time.format(pattern)).ok().map(|()| out)
@@ -397,7 +408,7 @@ mod tests {
         assert_eq!(i.t("tr", "only_en", &[]), "x");
         assert_eq!(i.t("en", "nope", &[]), "translation missing: en.nope");
         assert_eq!(i.t("tr", "helpers.submit.create", &[("model", "Yazı")]), "Yazı Oluştur");
-        let t = Utc.with_ymd_and_hms(2026, 12, 19, 10, 30, 0).unwrap();
+        let t = chrono::Utc.with_ymd_and_hms(2026, 12, 19, 10, 30, 0).unwrap();
         assert_eq!(i.localize_date("tr", &t, "long"), "19 Aralık 2026");
         assert_eq!(i.localize_date("en", &t, "long"), "December 19, 2026");
         assert_eq!(i.localize("tr", &t, "short"), "19 Ara 10:30");

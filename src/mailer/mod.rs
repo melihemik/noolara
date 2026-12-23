@@ -204,9 +204,10 @@ impl Mailer {
     /// [`Mail::render`] does the same where there is a current app.
     pub fn compose<S: Serialize>(&self, template: &str, data: S) -> Result<Mail> {
         let app = self.app()?;
-        let locale = current::locale_here().unwrap_or_else(|| app.i18n().default_locale().to_string());
+        let region = current::region_here().unwrap_or_else(|| app.region());
         let data = to_value(&data);
-        let [html_body, text_body] = ["html", "text"].map(|format| app.views().render_mail(template, format, &data, &locale));
+        let [html_body, text_body] = ["html", "text"].map(|format| app.views().render_mail(template, format, &data, &region));
+        let locale = &region.locale;
         let (html_body, text_body) = (html_body?, text_body?);
         if html_body.is_none() && text_body.is_none() {
             let dir = app.views().views_dir().display();
@@ -219,7 +220,7 @@ impl Mailer {
             names.filter_map(|name| data.get_item(&name).ok().filter(is_simple).map(|value| (name.to_string(), value.to_string())));
         let variables: Vec<(String, String)> = variables.collect();
         let variables: Vec<(&str, &str)> = variables.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
-        let subject = app.i18n().translate(&locale, &format!("{}.subject", template.replace('/', ".")), &variables);
+        let subject = app.i18n().translate(locale, &format!("{}.subject", template.replace('/', ".")), &variables);
         let subject = subject.unwrap_or_else(|| humanize(template.rsplit('/').next().unwrap_or(template)));
         Ok(Mail { subject, html_body, text_body, ..Mail::new() })
     }

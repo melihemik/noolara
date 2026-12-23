@@ -139,15 +139,16 @@ fn attributes(model: &Model) -> TokenStream {
             ::core::result::Result::Ok(true)
         }
 
-        fn cast(column: &str, value: ::noolara::record::Value) -> ::noolara::Result<::noolara::record::Value> {
+        fn cast(column: &str, value: ::noolara::record::Value, is_param: bool) -> ::noolara::Result<::noolara::record::Value> {
             fn cast<T: ::noolara::record::FromValue + ::noolara::record::ToValue>(
                 value: ::noolara::record::Value,
+                is_param: bool,
             ) -> ::noolara::Result<::noolara::record::Value> {
-                ::core::result::Result::Ok(T::from_value(value)?.to_value())
+                ::core::result::Result::Ok(if is_param { T::from_param(value)? } else { T::from_value(value)? }.to_value())
             }
             match column {
-                #key_column => cast::<::core::option::Option<Self::Key>>(value),
-                #(#columns => cast::<#types>(value),)*
+                #key_column => cast::<::core::option::Option<Self::Key>>(value, is_param),
+                #(#columns => cast::<#types>(value, is_param),)*
                 _ => ::core::result::Result::Ok(value),
             }
         }

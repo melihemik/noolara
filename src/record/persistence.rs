@@ -825,7 +825,7 @@ async fn touch<M: Model>(record: &mut M, db: &Db, columns: &[&str]) -> Result<()
     }
     let own = M::column_names().iter().filter(|column| ["updated_at", "updated_on"].contains(column));
     let now = now().to_value();
-    let changes = own.chain(columns).map(|column| Ok((*column, M::cast(column, now.clone())?)));
+    let changes = own.chain(columns).map(|column| Ok((*column, M::cast(column, now.clone(), false)?)));
     let changes = changes.collect::<Result<Vec<(&str, Value)>>>()?;
     db.join_transaction(|tx| async move {
         row.update_all(&tx, &changes).await?;

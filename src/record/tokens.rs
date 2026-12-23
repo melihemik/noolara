@@ -8,7 +8,8 @@ use super::persistence::Record;
 use crate::app::App;
 use crate::error::Result;
 use crate::security::{MessageVerifier, secure_compare};
-use chrono::{Duration, Utc};
+use crate::support::time::now;
+use chrono::Duration;
 
 /// Tokens of one model for one purpose. Others don't fit.
 fn verifier<M: Model>(app: &App, purpose: &str) -> MessageVerifier {
@@ -23,7 +24,7 @@ fn digest_of(state: &str, verifier: &MessageVerifier) -> String {
 pub(super) fn generate<M: Model>(record: &M, purpose: &str, state: &str, expires_in: Option<Duration>) -> Result<String> {
     saved_key(record.id_value(), M::model_name(), "sign")?;
     let verifier = verifier::<M>(&App::current()?, purpose);
-    verifier.generate_expiring(&(record.id(), digest_of(state, &verifier)), expires_in.map(|time| Utc::now() + time))
+    verifier.generate_expiring(&(record.id(), digest_of(state, &verifier)), expires_in.map(|time| now() + time))
 }
 
 /// The record that a token stands for, if the token is genuine, still valid, and the state of the

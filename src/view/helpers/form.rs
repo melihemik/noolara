@@ -25,6 +25,7 @@ use super::options::{self, Choices, collection, pluck};
 use super::urls::{direct_uploads_url, url_of};
 use crate::record::Errors;
 use crate::storage::FileValue;
+use crate::support::time::Tz;
 use crate::support::{escape_html, humanize, singularize};
 use chrono::Timelike;
 use minijinja::value::{Enumerator, Kwargs, Object, Rest, Value, ValueKind, from_args};
@@ -84,8 +85,8 @@ pub(super) fn register(env: &mut Environment<'static>) {
 
     // Fields without a form: `text_field_tag("q", params.q)`.
     for (name, kind) in INPUTS.into_iter().filter(|(_, kind)| *kind != "file") {
-        env.add_function(format!("{name}_tag"), move |name: String, value: Option<Value>, kwargs: Kwargs| {
-            input(kind, &name, &id_for(&name), &value.unwrap_or_default(), &kwargs).map(safe)
+        env.add_function(format!("{name}_tag"), move |state: &State, name: String, value: Option<Value>, kwargs: Kwargs| {
+            input(&*RenderState::of(state)?, kind, &name, &id_for(&name), &value.unwrap_or_default(), &kwargs).map(safe)
         });
     }
     env.add_function("file_field_tag", |state: &State, name: String, kwargs: Kwargs| {
@@ -423,7 +424,7 @@ impl FormBuilder {
         }
         // Passwords aren't shown again.
         let value = if kind == "password" { Value::UNDEFINED } else { self.value(&attribute)? };
-        let html = input(kind, &self.name(&attribute), &self.id(&attribute), &value, &kwargs)?;
+        let html = input(page, kind, &self.name(&attribute), &self.id(&attribute), &value, &kwargs)?;
         if attribute == "id" {
             self.has_id.store(true, Ordering::Relaxed);
         }
@@ -730,6 +731,10 @@ impl Object for FormBuilder {
                 let (attribute, kwargs): (String, Kwargs) = from_args(args)?;
                 self.select(state, page, &attribute, Choices::of_weekdays(page, &kwargs)?, &kwargs)
             }
+            "time_zone_select" => {
+                let (attribute, kwargs): (String, Kwargs) = from_args(args)?;
+                self.select(state, page, &attribute, Choices::of_time_zones(&kwargs)?, &kwargs)
+            }
             "collection_check_boxes" => self.collection_buttons(state, page, "checkbox", args),
             "collection_radio_buttons" => self.collection_buttons(state, page, "radio", args),
             "submit" => {
@@ -836,8 +841,8 @@ fn hidden_twin(name: &str, value: &Value, kwargs: &Kwargs) -> Result<String, Err
     Ok(void_element("input", &hidden))
 }
 
-/// A value the way that inputs of this kind want it.
-fn written(kind: &str, value: &Value) -> Value {
+/// A value the way that inputs of this kind want it, with times on the clocks of the page.
+fn written(kind: &str, value: &Value, zone: Tz) -> Value {
     let pattern = match kind {
         "date" => "%Y-%m-%d",
         "month" => "%Y-%m",
@@ -847,17 +852,17 @@ fn written(kind: &str, value: &Value) -> Value {
         _ => return value.clone(),
     };
     let Ok(Some(moment)) = Moment::of(value) else { return value.clone() };
-    let time = moment.time();
+    let time = moment.in_zone(zone);
     let has_seconds = ["time", "datetime-local"].contains(&kind) && time.second() != 0;
     time.format(&format!("{pattern}{}", if has_seconds { ":%S" } else { "" })).to_string().into()
 }
 
 /// `<input>`, with the value of the argument `value` or this one.
-fn input(kind: &str, name: &str, id: &str, value: &Value, kwargs: &Kwargs) -> Result<String, Error> {
+fn input(page: &RenderState, kind: &str, name: &str, id: &str, value: &Value, kwargs: &Kwargs) -> Result<String, Error> {
     let mut input = Attributes::new([("type", kind), ("name", name), ("id", id)]);
     let value = kwargs.get::<Option<Value>>("value")?.unwrap_or_else(|| value.clone());
     if !is_nothing(&value) {
-        input.set_text("value", &written(kind, &value));
+        input.set_text("value", &written(kind, &value, page.zone));
     }
     if kind == "hidden" {
         input.set_default("autocomplete", "off");
@@ -867,7 +872,7 @@ fn input(kind: &str, name: &str, id: &str, value: &Value, kwargs: &Kwargs) -> Re
     let range = range.unwrap_or_default();
     for (name, end) in [("min", range.first()), ("max", range.last())] {
         if let Some(limit) = kwargs.get::<Option<Value>>(name)?.as_ref().or(end) {
-            input.set_text(name, &written(kind, limit));
+            input.set_text(name, &written(kind, limit, page.zone));
         }
     }
     Ok(void_element("input", &input.with(kwargs, &["value", "min", "max", "within"])?))
@@ -906,7 +911,7 @@ fn button_of(kind: &str, name: &str, id: &str, value: &Value, is_checked: bool, 
 }
 
 /// What a `<select>` uses itself. `disabled` can be a list of choices.
-const SELECT_OPTIONS: [&str; 7] = ["prompt", "include_blank", "include_hidden", "selected", "disabled", "multiple", "start"];
+const SELECT_OPTIONS: [&str; 8] = ["prompt", "include_blank", "include_hidden", "selected", "disabled", "multiple", "start", "priority"];
 
 fn select(state: &State, name: &str, id: &str, choices: Choices, value: &Value, kwargs: &Kwargs) -> Result<String, Error> {
     let is_multiple = kwargs.get::<Option<bool>>("multiple")?.unwrap_or_default();

@@ -298,6 +298,9 @@ fn commands_of_the_application() {
     assert!(site.ok("notes").contains("src/models/post.rs:\n  1  [TODO] a body"));
     assert!(site.ok("stats").contains("Models                1"));
     assert_eq!(site.ok("secret").len(), 128);
+    let zones = site.ok("time:zones istanbul");
+    assert!(zones.starts_with("(GMT+03:00) Europe/Istanbul") && zones.lines().count() == 1, "{zones}");
+    assert_eq!(site.ok("time:zones Nowhere"), "There are no such time zones.");
 
     site.write("tmp/mails/ada@example.com", "Hi");
     site.write("tmp/mine", "x");

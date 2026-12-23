@@ -195,7 +195,7 @@ fn cached(
 /// The name of a fragment in the cache. It changes with the template, the language and the
 /// records that it is about.
 fn fragment_key(page: &RenderState, template: &str, keys: &[Value]) -> Result<String, Error> {
-    let mut key = format!("views/{template}:{}/{}", page.templates.version(), page.locale);
+    let mut key = format!("views/{template}:{}/{}/{}", page.templates.version(), page.locale, page.zone);
     for part in keys {
         key.push('/');
         key.push_str(&key_of(part)?);

@@ -6,6 +6,8 @@ use crate::error::{Error, Result};
 use crate::http::{CookieOptions, Format, Params, Request, SetCookie, UploadedFile};
 use crate::record::{Db, Model};
 use crate::routing::{PathArgs, Route};
+use crate::support::current::{self, Region};
+use crate::support::time::{self, Tz};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -32,7 +34,7 @@ pub(crate) struct RequestState {
     /// Variables for templates.
     pub assigns: BTreeMap<String, minijinja::Value>,
     locals: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
-    locale: String,
+    region: Region,
     layout: Option<String>,
     variant: Option<String>,
     /// The format that `respond_to` chose.
@@ -99,7 +101,7 @@ impl Context {
             Layout::Named(name) => Some(name.to_string()),
             Layout::None => None,
         };
-        let state = RequestState { locale: app.i18n().default_locale().to_string(), layout, ..Default::default() };
+        let state = RequestState { region: app.region(), layout, ..Default::default() };
         Context {
             app,
             params: Arc::new(params),
@@ -107,7 +109,7 @@ impl Context {
             state: Arc::new(Mutex::new(state)),
             target: Arc::new(target),
             formats: Arc::new(formats),
-            request_id: crate::support::current::id().unwrap_or_else(|| request_id(&request).into()),
+            request_id: current::id().unwrap_or_else(|| request_id(&request).into()),
             request,
         }
     }
@@ -459,15 +461,33 @@ impl Context {
 
     /// The language of the request, or that of [`i18n::with_locale`](crate::i18n::with_locale).
     pub fn locale(&self) -> String {
-        crate::support::current::locale_here().unwrap_or_else(|| self.state().locale.clone())
+        self.region().locale
     }
 
     /// `I18n.locale = ...` for this request (ignored when not available).
     pub fn set_locale(&self, locale: &str) {
         if self.app.i18n().is_available(locale) {
-            self.state().locale = locale.to_string();
-            crate::support::current::set_locale(locale);
+            self.state().region.locale = locale.to_string();
+            current::set_locale(locale);
         }
+    }
+
+    /// The time zone of the request, or that of [`time::with_zone`].
+    pub fn time_zone(&self) -> Tz {
+        self.region().zone
+    }
+
+    /// `Time.zone = ...` for this request (ignored if there is no such [zone](time::find_zone)).
+    /// Times are shown and read on the clocks of this zone, such as `"Europe/Istanbul"`.
+    pub fn set_time_zone(&self, name: &str) {
+        if let Ok(zone) = time::find_zone(name) {
+            self.state().region.zone = zone;
+            current::set_zone(zone);
+        }
+    }
+
+    pub(crate) fn region(&self) -> Region {
+        current::region_here().unwrap_or_else(|| self.state().region.clone())
     }
 
     /// The available language that the browser asks for first.

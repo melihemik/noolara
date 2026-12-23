@@ -1,6 +1,7 @@
 //! Cookie parsing and `Set-Cookie` serialization.
 
 use super::freshness::http_date;
+use crate::support::time::now;
 use chrono::{DateTime, Duration, Utc};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
@@ -59,7 +60,7 @@ impl CookieOptions {
     }
 
     pub(crate) fn expires_at(&self) -> Option<DateTime<Utc>> {
-        Some(Utc::now() + Duration::try_seconds(self.max_age?)?)
+        Some(now() + Duration::try_seconds(self.max_age?)?)
     }
 
     /// Also for the subdomains of this domain.
@@ -174,21 +175,6 @@ pub(crate) fn cookie_pair(name: &str, value: &str) -> String {
     format!("{name}={}", utf8_percent_encode(value, COOKIE_VALUE))
 }
 
-/// Parse a `Set-Cookie` header back into (name, value, max_age) – used by the test client.
-pub fn parse_set_cookie(header: &str) -> Option<(String, String, Option<i64>)> {
-    let mut parts = header.split(';');
-    let (name, value) = parts.next()?.trim().split_once('=')?;
-    let mut max_age = None;
-    for attr in parts {
-        if let Some((k, v)) = attr.trim().split_once('=')
-            && k.eq_ignore_ascii_case("max-age")
-        {
-            max_age = v.trim().parse().ok();
-        }
-    }
-    Some((name.to_string(), percent_decode_str(value).decode_utf8_lossy().into_owned(), max_age))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,8 +185,6 @@ mod tests {
         let header = c.to_header();
         assert!(header.starts_with("theme=dark%20mode%3Bx; Path=/"));
         assert!(header.contains("HttpOnly"));
-        let (n, v, _) = parse_set_cookie(&header).unwrap();
-        assert_eq!((n.as_str(), v.as_str()), ("theme", "dark mode;x"));
         let jar = parse_cookie_header("a=1; theme=dark%20mode%3Bx; şehir=\"İzmir\"");
         assert_eq!(jar[1], ("theme".into(), "dark mode;x".into()));
         assert_eq!(jar[2], ("şehir".into(), "İzmir".into()));

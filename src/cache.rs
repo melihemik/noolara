@@ -2,6 +2,7 @@
 //! the `fetch` read-through pattern, plus the in-memory store behind `rate_limit`.
 
 use crate::error::Result;
+use crate::support::time::instant;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -57,7 +58,7 @@ impl Entries {
     /// Drop what has expired. If that isn't enough, drop an eighth of the entries, those not used
     /// for the longest time: more than one, so that this isn't needed for every new entry.
     fn make_room(&mut self, max: usize) {
-        let now = Instant::now();
+        let now = instant();
         self.map.retain(|_, entry| entry.expires.is_none_or(|time| time > now));
         if self.map.len() < max {
             return;
@@ -89,7 +90,7 @@ impl MemoryStore {
     /// Like [`CacheStore::increment`], and also how long the entry will stay.
     fn count(&self, key: &str, by: i64, ttl: Option<Duration>) -> (i64, Option<Duration>) {
         let mut entries = self.lock();
-        let now = Instant::now();
+        let now = instant();
         if let Some(entry) = entries.get(key, now) {
             let count = entry.value.as_i64().unwrap_or(0).saturating_add(by);
             entry.value = count.into();
@@ -102,11 +103,11 @@ impl MemoryStore {
 
 impl CacheStore for MemoryStore {
     fn read(&self, key: &str) -> Option<Value> {
-        self.lock().get(key, Instant::now()).map(|entry| entry.value.clone())
+        self.lock().get(key, instant()).map(|entry| entry.value.clone())
     }
 
     fn write(&self, key: &str, value: Value, ttl: Option<Duration>) {
-        self.lock().insert(key, value, ttl.map(|ttl| Instant::now() + ttl), self.max_entries);
+        self.lock().insert(key, value, ttl.map(|ttl| instant() + ttl), self.max_entries);
     }
 
     fn delete(&self, key: &str) -> bool {

@@ -284,7 +284,7 @@ impl Subscription {
     ///     }
     ///
     ///     async fn perform(&mut self, sub: &Subscription, _action: &str, _data: Params) -> noolara::Result<()> {
-    ///         sub.transmit(&Utc::now())
+    ///         sub.transmit(&now())
     ///     }
     /// }
     /// ```

@@ -26,6 +26,10 @@
 //! * A file is shared by all tests, so let them run one after the other: `cargo test -- --test-threads=1`.
 //!
 //! The records in `tests/fixtures` are there from the start, see [`Fixtures`].
+//!
+//! # Time
+//!
+//! [`TestClient::travel`] lets days pass in no time.
 
 mod cable;
 mod client;

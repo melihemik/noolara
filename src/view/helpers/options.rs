@@ -3,6 +3,7 @@
 use super::super::engine::RenderState;
 use super::super::tags::{Attributes, block, error, html_of, is_nothing, safe, text_of};
 use super::super::value::Unloaded;
+use crate::support::time::{Tz, find_zone, zones};
 use minijinja::value::{Kwargs, Value, ValueKind};
 use minijinja::{Environment, Error, State};
 
@@ -89,6 +90,21 @@ impl Choices {
         let name = |day: usize| names.and_then(|names| names.get(day)?.as_str()).unwrap_or_default().to_string();
         let days = (0..7).map(|i| (start + i) % 7).map(|day| Choice::One(name(day).into(), day.into(), Attributes::default()));
         Ok(Choices::List(days.collect()))
+    }
+
+    /// All time zones from west to east, after those in `priority`: `["Europe/Istanbul"]`.
+    pub fn of_time_zones(kwargs: &Kwargs) -> Result<Self, Error> {
+        let names: Vec<String> = kwargs.get::<Option<Vec<String>>>("priority")?.unwrap_or_default();
+        let first = names.iter().map(|name| find_zone(name)).collect::<Result<Vec<_>, _>>().map_err(|e| error(e.to_string()))?;
+        let zones = zones();
+        let choice = |(zone, text): &(Tz, String)| Choice::One(text.into(), zone.name().into(), Attributes::default());
+        let mut choices: Vec<Choice> = first.iter().filter_map(|name| zones.iter().find(|(zone, _)| zone == name)).map(choice).collect();
+        if !choices.is_empty() {
+            let line = Attributes::new([("disabled", true)]);
+            choices.push(Choice::One("─────────────".into(), "".into(), line));
+        }
+        choices.extend(zones.iter().filter(|(zone, _)| !first.contains(zone)).map(choice));
+        Ok(Choices::List(choices))
     }
 
     pub fn write(&self, selected: &Value, disabled: &Value) -> Result<String, Error> {

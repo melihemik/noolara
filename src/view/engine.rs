@@ -13,7 +13,9 @@ use crate::http::Format;
 use crate::i18n::I18n;
 use crate::routing::RouteTable;
 use crate::security::{MessageVerifier, sha256_hex};
-use crate::support::{current, escape_html};
+use crate::support::current::{self, Region};
+use crate::support::escape_html;
+use crate::support::time::Tz;
 use minijinja::value::{Object, Value, ValueKind};
 use minijinja::{AutoEscape, Environment, Output, State, UndefinedBehavior, escape_formatter};
 use regex::Regex;
@@ -38,6 +40,8 @@ pub(crate) struct RenderState {
     /// Nothing for mails and other pages that aren't rendered for a request.
     pub request: Option<Context>,
     pub locale: String,
+    /// Where the clocks are that times are shown on.
+    pub zone: Tz,
     /// `phone`, for templates like `show+phone.html`.
     pub variant: Option<String>,
     /// `https://example.com`, for URLs.
@@ -346,11 +350,12 @@ impl ViewEngine {
         Err(Error::MissingTemplate(format!("{} in {}", looked_for.join(" or "), self.dir.display())))
     }
 
-    fn page(&self, request: Option<&Context>, locale: String) -> RenderState {
+    fn page(&self, request: Option<&Context>, region: Region) -> RenderState {
         RenderState {
             services: self.services.clone(),
             templates: self.templates(),
-            locale,
+            locale: region.locale,
+            zone: region.zone,
             variant: request.and_then(|c| c.variant()),
             base_url: request.map_or_else(|| self.default_base_url.clone(), |c| c.request().base_url()),
             is_mail: false,
@@ -373,7 +378,7 @@ impl ViewEngine {
     ) -> Result<Page> {
         let started = Instant::now();
         let globals = Value::from_object(Globals::new(c.clone()));
-        let page = self.page(Some(c), c.locale());
+        let page = self.page(Some(c), c.region());
         let template = page.template_of(c.controller_name(), template);
         let page = self.render_in(page, formats, &template, data, globals, layout, &Format::Html);
         current::count_view(started.elapsed());
@@ -390,13 +395,14 @@ impl ViewEngine {
         layout: Option<&str>,
         locale: &str,
     ) -> Result<String> {
-        self.render_alone(self.page(None, locale.to_string()), template, format, data, layout)
+        let region = Region { locale: locale.to_string(), ..current::region() };
+        self.render_alone(self.page(None, region), template, format, data, layout)
     }
 
     /// Render a part of a mail, or nothing if it has no such template.
-    pub(crate) fn render_mail(&self, template: &str, format: &str, data: &Value, locale: &str) -> Result<Option<String>> {
-        let page = RenderState { is_mail: true, ..self.page(None, locale.to_string()) };
-        if page.templates.file(template, format, locale, None).is_none() {
+    pub(crate) fn render_mail(&self, template: &str, format: &str, data: &Value, region: &Region) -> Result<Option<String>> {
+        let page = RenderState { is_mail: true, ..self.page(None, region.clone()) };
+        if page.templates.file(template, format, &page.locale, None).is_none() {
             return Ok(None);
         }
         self.render_alone(page, template, format, data, Some("mailer")).map(Some)
@@ -417,7 +423,7 @@ impl ViewEngine {
 
     /// The variables of all pages that aren't rendered for a request.
     fn globals(&self, page: &RenderState) -> Value {
-        crate::context! { locale => page.locale, env => self.env, app_name => self.app_name }
+        crate::context! { locale => page.locale, time_zone => page.zone, env => self.env, app_name => self.app_name }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -456,7 +462,7 @@ impl ViewEngine {
 
     /// Render an inline template (useful in tests and for small snippets). It's HTML.
     pub fn render_str<S: Serialize>(&self, source: &str, data: &S) -> Result<String> {
-        let page = Arc::new(self.page(None, current::locale()));
+        let page = Arc::new(self.page(None, current::region()));
         let base = merge([to_value(data), self.globals(&page)]);
         let _ = page.base.set(base.clone());
         let render = || page.templates.environment.render_named_str("inline.html", source, merge([page.variable(), base]));

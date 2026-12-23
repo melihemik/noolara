@@ -175,6 +175,12 @@ pub trait ToValue {
 pub trait FromValue: Sized {
     fn from_value(value: Value) -> Result<Self>;
 
+    /// The same for a parameter, in case that people write it in another way than databases:
+    /// times are those of the current [time zone](crate::support::time::zone).
+    fn from_param(value: Value) -> Result<Self> {
+        Self::from_value(value)
+    }
+
     /// What is wrong with a parameter that this type can't be made of, as the kind of a
     /// validation error.
     fn refusal(_value: &Value) -> &'static str {
@@ -194,7 +200,7 @@ pub fn cast_param<T: FromValue>(name: &str, param: Param<'_>) -> Result<T> {
     if is_blank && let Ok(nothing) = T::from_value(Value::Null) {
         return Ok(nothing);
     }
-    T::from_value(value).map_err(|error| {
+    T::from_param(value).map_err(|error| {
         log::debug!("{name}: {error}");
         let mut errors = Errors::new();
         errors.add_kind(name, if is_blank { "blank" } else { T::refusal(&Value::from_json(&param)) });
@@ -383,6 +389,13 @@ impl<T: FromValue> FromValue for Option<T> {
             other => T::from_value(other).map(Some),
         }
     }
+    fn from_param(value: Value) -> Result<Self> {
+        match value {
+            Value::Null => Ok(None),
+            Value::Text(ref s) if s.trim().is_empty() => Ok(T::from_param(value).ok()),
+            other => T::from_param(other).map(Some),
+        }
+    }
     fn refusal(value: &Value) -> &'static str {
         T::refusal(value)
     }
@@ -403,6 +416,12 @@ impl FromValue for DateTime<Utc> {
             _ => None,
         };
         parsed.ok_or_else(|| type_error("DateTime", &value))
+    }
+    fn from_param(value: Value) -> Result<Self> {
+        match value.as_str().map(crate::support::time::parse) {
+            Some(parsed) => parsed.ok_or_else(|| type_error("DateTime", &value)),
+            None => Self::from_value(value),
+        }
     }
 }
 

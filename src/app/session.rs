@@ -4,6 +4,7 @@ use super::App;
 use crate::controller::{Context, Target};
 use crate::error::{Error, Result};
 use crate::http::{CookieOptions, Params, Request, Response, SetCookie};
+use crate::support::time::now;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -47,7 +48,7 @@ impl App {
         // new cookie for every request.
         if let Some(max_age) = config.max_age {
             let mostly_left = Duration::seconds(max_age / 10 * 9);
-            state.session_changed = expires_at.is_none_or(|time| time - Utc::now() < mostly_left) && !state.session.is_empty();
+            state.session_changed = expires_at.is_none_or(|time| time - now() < mostly_left) && !state.session.is_empty();
         }
     }
 

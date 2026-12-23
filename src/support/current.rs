@@ -1,5 +1,5 @@
 //! What the current request or job is about, for code that isn't handed the request
-//! (`ActiveSupport::CurrentAttributes`): the locale, and values of your own.
+//! (`ActiveSupport::CurrentAttributes`): the language, the time zone, and values of your own.
 //!
 //! ```
 //! use noolara::support::current;
@@ -20,6 +20,7 @@
 
 use crate::app::{App, AppInner};
 use crate::i18n::I18n;
+use chrono_tz::Tz;
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -28,13 +29,28 @@ use std::pin::pin;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+/// The language and the clocks of the people that the work is for.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Region {
+    pub locale: String,
+    pub zone: Tz,
+}
+
 /// What a scope starts with.
 #[derive(Clone)]
 pub(crate) struct Surroundings {
     pub app: Option<App>,
     pub i18n: Arc<I18n>,
-    pub locale: String,
+    pub region: Region,
     pub id: Option<Arc<str>>,
+}
+
+impl Default for Surroundings {
+    /// Without an app, everything is in English and UTC.
+    fn default() -> Self {
+        static I18N: LazyLock<Arc<I18n>> = LazyLock::new(|| Arc::new(I18n::new("en")));
+        Surroundings { app: None, i18n: I18N.clone(), region: Region { locale: "en".into(), zone: Tz::UTC }, id: None }
+    }
 }
 
 struct Current {
@@ -42,6 +58,12 @@ struct Current {
     statistics: Statistics,
     panicked_at: Option<(String, usize)>,
     values: HashMap<TypeId, Box<dyn Any + Send>>,
+}
+
+impl Current {
+    fn new(surroundings: Surroundings) -> Self {
+        Current { surroundings, statistics: Statistics::default(), panicked_at: None, values: HashMap::new() }
+    }
 }
 
 /// What a request or job has done so far.
@@ -58,8 +80,6 @@ tokio::task_local! {
     static CURRENT: Mutex<Current>;
 }
 
-static DEFAULT_I18N: LazyLock<Arc<I18n>> = LazyLock::new(|| Arc::new(I18n::new("en")));
-
 fn with<T>(f: impl FnOnce(&mut Current) -> T) -> Option<T> {
     fn lock(current: &Mutex<Current>) -> MutexGuard<'_, Current> {
         current.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -74,15 +94,11 @@ pub fn scope<F: Future>(future: F) -> impl Future<Output = F::Output> {
 }
 
 pub(crate) fn scope_with<F: Future>(surroundings: Surroundings, future: F) -> impl Future<Output = F::Output> {
-    let current = Current { surroundings, statistics: Statistics::default(), panicked_at: None, values: HashMap::new() };
-    CURRENT.scope(Mutex::new(current), future)
+    CURRENT.scope(Mutex::new(Current::new(surroundings)), future)
 }
 
 fn surroundings() -> Surroundings {
-    with(|c| c.surroundings.clone()).unwrap_or_else(|| match app_of_test() {
-        Some(app) => app.surroundings(),
-        None => Surroundings { app: None, i18n: DEFAULT_I18N.clone(), locale: "en".into(), id: None },
-    })
+    with(|c| c.surroundings.clone()).unwrap_or_else(|| app_of_test().map(|app| app.surroundings()).unwrap_or_default())
 }
 
 thread_local! {
@@ -184,8 +200,8 @@ pub fn take<T: 'static>() -> Option<T> {
 
 /// The application's translations and the current locale; built-in English outside of a request.
 pub(crate) fn translations() -> (Arc<I18n>, String) {
-    let Surroundings { i18n, locale, .. } = surroundings();
-    (i18n, locale)
+    let Surroundings { i18n, region, .. } = surroundings();
+    (i18n, region.locale)
 }
 
 /// The language of the current request or job.
@@ -193,46 +209,90 @@ pub fn locale() -> String {
     translations().1
 }
 
+/// The time zone of the current request or job.
+pub fn zone() -> Tz {
+    with(|c| c.surroundings.region.zone).unwrap_or_else(|| surroundings().region.zone)
+}
+
+/// Both, for work that goes on elsewhere.
+pub(crate) fn region() -> Region {
+    surroundings().region
+}
+
 /// The same, or none outside of requests and jobs.
-pub(crate) fn locale_here() -> Option<String> {
-    with(|c| c.surroundings.locale.clone())
+pub(crate) fn region_here() -> Option<Region> {
+    with(|c| c.surroundings.region.clone())
 }
 
 pub(crate) fn set_locale(locale: &str) {
-    with(|c| c.surroundings.locale = locale.to_string());
+    with(|c| c.surroundings.region.locale = locale.to_string());
+}
+
+pub(crate) fn set_zone(zone: Tz) {
+    with(|c| c.surroundings.region.zone = zone);
 }
 
 /// See [`crate::i18n::with_locale`].
 pub(crate) async fn with_locale<F: Future>(locale: &str, work: F) -> F::Output {
-    let mut locale = locale.to_string();
-    if locale_here().is_none() {
-        return scope_with(Surroundings { locale, ..surroundings() }, work).await;
+    replaced_for(|region| &mut region.locale, locale.to_string(), work).await
+}
+
+/// See [`crate::i18n::in_locale`].
+pub(crate) fn in_locale<T>(locale: &str, work: impl FnOnce() -> T) -> T {
+    replaced(|region| &mut region.locale, locale.to_string(), work)
+}
+
+/// See [`crate::support::time::with_zone`].
+pub(crate) async fn with_zone<F: Future>(zone: Tz, work: F) -> F::Output {
+    replaced_for(|region| &mut region.zone, zone, work).await
+}
+
+/// See [`crate::support::time::in_zone`].
+pub(crate) fn in_zone<T>(zone: Tz, work: impl FnOnce() -> T) -> T {
+    replaced(|region| &mut region.zone, zone, work)
+}
+
+type Part<T> = fn(&mut Region) -> &mut T;
+
+/// Something else in a part of the region while this runs.
+fn replaced<T, R>(part: Part<T>, value: T, work: impl FnOnce() -> R) -> R {
+    /// Goes back to what was there, also after a panic.
+    struct Back<T>(Part<T>, Option<T>);
+    impl<T> Drop for Back<T> {
+        fn drop(&mut self) {
+            if let Some(value) = self.1.take() {
+                with(|c| *(self.0)(&mut c.surroundings.region) = value);
+            }
+        }
+    }
+    if with(|_| ()).is_none() {
+        // Without a scope there is one for this.
+        let mut surroundings = surroundings();
+        *part(&mut surroundings.region) = value;
+        return CURRENT.sync_scope(Mutex::new(Current::new(surroundings)), work);
+    }
+    let _back = Back(part, with(|c| std::mem::replace(part(&mut c.surroundings.region), value)));
+    work()
+}
+
+async fn replaced_for<T: Clone, F: Future>(part: Part<T>, mut value: T, work: F) -> F::Output {
+    if with(|_| ()).is_none() {
+        let mut surroundings = surroundings();
+        *part(&mut surroundings.region) = value;
+        return scope_with(surroundings, work).await;
     }
     // Others may run in between, as with `join!`.
     let mut work = pin!(work);
     poll_fn(|cx| {
-        in_locale(&locale.clone(), || {
+        replaced(part, value.clone(), || {
             let poll = work.as_mut().poll(cx);
-            locale = self::locale();
+            if let Some(mut region) = region_here() {
+                value = part(&mut region).clone();
+            }
             poll
         })
     })
     .await
-}
-
-/// Run something in another language than that of the request.
-pub(crate) fn in_locale<T>(locale: &str, f: impl FnOnce() -> T) -> T {
-    /// Goes back to the language that was there, also after a panic.
-    struct Back(Option<String>);
-    impl Drop for Back {
-        fn drop(&mut self) {
-            if let Some(locale) = self.0.take() {
-                with(|c| c.surroundings.locale = locale);
-            }
-        }
-    }
-    let _back = Back(with(|c| std::mem::replace(&mut c.surroundings.locale, locale.to_string())));
-    f()
 }
 
 #[cfg(test)]
@@ -254,12 +314,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn another_language_for_a_moment() {
-        assert_eq!(in_locale("tr", locale), "en", "there is no request");
+    async fn another_region_for_a_moment() {
+        assert_eq!((in_locale("tr", locale), locale()), ("tr".into(), "en".into()));
         scope(async {
             assert_eq!(in_locale("tr", || (locale(), in_locale("de", locale), locale())), ("tr".into(), "de".into(), "tr".into()));
-            assert_eq!(locale(), "en");
+            assert_eq!(in_locale("tr", || in_zone(Tz::Asia__Tokyo, region)), Region { locale: "tr".into(), zone: Tz::Asia__Tokyo });
+            assert_eq!(region(), Region { locale: "en".into(), zone: Tz::UTC });
         })
         .await;
+    }
+
+    /// Work in different zones that takes turns.
+    #[tokio::test]
+    async fn regions_belong_to_their_work() {
+        let work = |zone: Tz| async move {
+            with_zone(zone, async move {
+                for _ in 0..3 {
+                    assert_eq!(self::zone(), zone);
+                    tokio::task::yield_now().await;
+                }
+                set_zone(Tz::Africa__Cairo);
+                tokio::task::yield_now().await;
+                assert_eq!(self::zone(), Tz::Africa__Cairo, "it changes its mind");
+            })
+            .await
+        };
+        scope(async { tokio::join!(work(Tz::Asia__Tokyo), work(Tz::Europe__Paris)) }).await;
+        tokio::join!(work(Tz::Asia__Tokyo), work(Tz::Europe__Paris));
+        assert_eq!(zone(), Tz::UTC);
     }
 }

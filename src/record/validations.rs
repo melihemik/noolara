@@ -7,7 +7,8 @@ use super::errors::Errors;
 use super::key::Id;
 use super::value::{Json, ToValue, Value};
 use crate::storage::{AttachedField, Blob};
-use crate::support::{Blank, number_to_human_size};
+use crate::support::time::{TimeExt, Tz};
+use crate::support::{Blank, current, number_to_human_size};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -19,7 +20,7 @@ macro_rules! never_blank {
         impl Blank for $t { fn is_blank(&self) -> bool { false } }
     )*};
 }
-never_blank!(DateTime<Utc>, NaiveDateTime, NaiveDate, NaiveTime, Decimal, Uuid);
+never_blank!(DateTime<Utc>, NaiveDateTime, NaiveDate, NaiveTime, Tz, Decimal, Uuid);
 
 impl<K> Blank for Id<K> {
     fn is_blank(&self) -> bool {
@@ -139,7 +140,7 @@ macro_rules! as_text {
         impl AsText for $t { fn as_text(&self) -> Option<String> { Some(self.to_string()) } }
     )*};
 }
-as_text!(i8, i16, i32, i64, u8, u16, u32, u64, isize, usize, f32, f64, bool, char, Decimal, Uuid, NaiveDate);
+as_text!(i8, i16, i32, i64, u8, u16, u32, u64, isize, usize, f32, f64, bool, char, Decimal, Uuid, NaiveDate, Tz);
 
 /// Options for a `length` validation.
 #[derive(Debug, Default, Clone)]
@@ -280,7 +281,18 @@ pub fn comparison<A: ToValue + ?Sized, B: ToValue + ?Sized>(
         _ => order.is_ne(),
     };
     if !holds {
-        errors.report(attr, kind, message, &[("count", &other.to_string())]);
+        errors.report(attr, kind, message, &[("count", &readable(&other))]);
+    }
+}
+
+/// For people, who read times in their language and on their clocks.
+fn readable(value: &Value) -> String {
+    let (i18n, locale) = current::translations();
+    match value {
+        Value::DateTime(time) => i18n.localize(&locale, &time.in_time_zone(), "long"),
+        Value::Date(date) => i18n.localize_date(&locale, &date.in_time_zone(), "default"),
+        Value::Time(time) => time.format("%H:%M").to_string(),
+        value => value.to_string(),
     }
 }
 
@@ -290,8 +302,8 @@ fn compare(a: &Value, b: &Value) -> Option<Ordering> {
         (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
         (Value::Decimal(a), Value::Decimal(b)) => Some(a.cmp(b)),
         (Value::DateTime(a), Value::DateTime(b)) => Some(a.cmp(b)),
-        (Value::DateTime(a), Value::Date(b)) => Some(a.date_naive().cmp(b)),
-        (Value::Date(a), Value::DateTime(b)) => Some(a.cmp(&b.date_naive())),
+        (Value::DateTime(a), Value::Date(b)) => Some(a.to_date().cmp(b)),
+        (Value::Date(a), Value::DateTime(b)) => Some(a.cmp(&b.to_date())),
         (Value::Date(a), Value::Date(b)) => Some(a.cmp(b)),
         (Value::Time(a), Value::Time(b)) => Some(a.cmp(b)),
         (Value::Text(a), Value::Text(b)) => Some(a.cmp(b)),
