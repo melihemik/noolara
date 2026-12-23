@@ -44,7 +44,8 @@ pub(crate) struct RenderState {
     pub base_url: String,
     /// Whether the page is shown elsewhere, as mails are, where paths lead nowhere.
     pub is_mail: bool,
-    /// The variables that partials see as well.
+    /// The variables that partials see as well. The page itself isn't among them: it would keep
+    /// itself alive, with everything that was rendered.
     pub base: OnceLock<Value>,
     content_for: Mutex<HashMap<String, String>>,
     /// The values of each `cycle`, and which one is next.
@@ -120,14 +121,19 @@ impl RenderState {
         self.services.i18n.t(&self.locale, key, vars)
     }
 
+    /// How templates tell their helpers which page they belong to.
+    fn variable(self: &Arc<Self>) -> Value {
+        crate::context! { __noolara => Value::from_dyn_object(self.clone()) }
+    }
+
     /// Render a template with these variables, and those that the page was rendered with.
-    pub fn render_template(&self, file: &str, locals: Value) -> std::result::Result<String, minijinja::Error> {
+    pub fn render_template(self: &Arc<Self>, file: &str, locals: Value) -> std::result::Result<String, minijinja::Error> {
         let template = self.templates.environment.get_template(file)?;
         *lock(&self.depth) += 1;
         let result = if *lock(&self.depth) > MAX_DEPTH {
             Err(error(format!("{file} is rendered inside of {MAX_DEPTH} other partials: does it render itself?")))
         } else {
-            let variables = merge([locals, self.base.get().cloned().unwrap_or_default()]);
+            let variables = merge([self.variable(), locals, self.base.get().cloned().unwrap_or_default()]);
             Unloaded::watch(file, self.services.strict_loading, || template.render(variables))
         };
         *lock(&self.depth) -= 1;
@@ -429,8 +435,7 @@ impl ViewEngine {
         let page = Arc::new(page);
         // Messages of validations are made when a template asks for them.
         current::in_locale(&page.locale.clone(), || {
-            let this = Value::from_dyn_object(page.clone());
-            let _ = page.base.set(merge([crate::context! { __noolara => this }, to_value(data), globals]));
+            let _ = page.base.set(merge([to_value(data), globals]));
             let body = page.render_template(&file, Value::UNDEFINED)?;
 
             let has_layout = format == *layout_format && !page.templates.extends(&file);
@@ -452,10 +457,9 @@ impl ViewEngine {
     /// Render an inline template (useful in tests and for small snippets). It's HTML.
     pub fn render_str<S: Serialize>(&self, source: &str, data: &S) -> Result<String> {
         let page = Arc::new(self.page(None, current::locale()));
-        let this = Value::from_dyn_object(page.clone());
-        let variables = merge([crate::context! { __noolara => this }, to_value(data), self.globals(&page)]);
-        let _ = page.base.set(variables.clone());
-        let render = || page.templates.environment.render_named_str("inline.html", source, variables);
+        let base = merge([to_value(data), self.globals(&page)]);
+        let _ = page.base.set(base.clone());
+        let render = || page.templates.environment.render_named_str("inline.html", source, merge([page.variable(), base]));
         Ok(Unloaded::watch("inline.html", self.services.strict_loading, render)?)
     }
 }

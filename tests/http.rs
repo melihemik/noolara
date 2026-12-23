@@ -7,6 +7,8 @@ use noolara::prelude::*;
 use noolara::testing::TestClient;
 use serde_json::json;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Model)]
 pub struct Article {
@@ -158,6 +160,7 @@ async fn client(root: &Path) -> TestClient {
         .configure(|c| c.security.csrf_protection = true)
         .migrations(vec![Box::new(CreateArticles)])
         .channel::<ChatChannel>()
+        .manage(Arc::new("the app"))
         .routes(|r| {
             r.root(|c: Context| async move { Ok(c.redirect_to("/articles")) });
             r.get("/login", |c: Context| async move {
@@ -176,6 +179,20 @@ async fn client(root: &Path) -> TestClient {
             r.health_check("/up");
         });
     TestClient::build(app).await.unwrap()
+}
+
+/// Servers run for months, so nothing may stay in memory after it's done: pages, jobs and
+/// connections all know the app, and none of them keeps it.
+async fn assert_nothing_stays(client: TestClient) {
+    let marker = client.app().state::<Arc<&str>>().unwrap().clone();
+    drop(client);
+    for _ in 0..100 {
+        if Arc::strong_count(&marker) == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("something still holds {marker}");
 }
 
 #[tokio::test]
@@ -244,6 +261,7 @@ async fn full_request_cycle() {
     client.clear_cookies();
     let res = client.request(Request::new("GET", "/whoami").with_header("cookie", "_test_session=garbage")).await;
     res.assert_contains("nobody");
+    assert_nothing_stays(client).await;
 }
 
 #[tokio::test]
@@ -285,4 +303,6 @@ async fn jobs_mail_storage_and_cable() {
     assert_eq!(app.cable().subscriber_count("chat_1"), 0);
 
     client.get("/robots.txt").await.assert_ok().assert_contains("User-agent");
+    drop(app);
+    assert_nothing_stays(client).await;
 }
