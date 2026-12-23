@@ -84,6 +84,7 @@ fn everything_can_be_taken_back() {
         "authentication",
         "mailer User welcome receipt",
         "job WeeklyReport --queue=low",
+        "job SendInvoice order:references copies:integer note:text at:datetime",
         "channel Chat speak",
         "stimulus clipboard",
         "task reports send clean",
@@ -210,6 +211,9 @@ fn mistakes_are_explained() {
         ("model Post --apii", "model has no option --apii"),
         ("model admin/post title:string", "AdminPost"),
         ("model Self", "Self"),
+        ("stimulus clipboard copy", "stimulus doesn't know what to do with copy"),
+        ("authentication User", "doesn't know what to do with User"),
+        ("job Resize photo:attachment", "photo can't be a field of a job"),
     ] {
         let error = app.try_generate(args).expect_err(args).to_string();
         assert!(error.contains(message), "generate {args}: {error}");
@@ -217,6 +221,21 @@ fn mistakes_are_explained() {
     let nowhere = tempfile::tempdir().unwrap();
     let error = generate(nowhere.path(), &["model".into(), "Post".into()]).unwrap_err().to_string();
     assert!(error.contains("isn't the directory of a noolara application"), "{error}");
+}
+
+#[test]
+fn jobs_know_what_they_need() {
+    let app = App::new("");
+    app.generate("job SendInvoice order:references copies:integer note:text at:datetime");
+    app.contains(
+        "src/jobs/send_invoice_job.rs",
+        &[
+            "/// Have it done with `SendInvoiceJob { .. }.perform_later().await?`.",
+            "pub struct SendInvoiceJob {\n    pub order_id: i64,\n    pub copies: i64,\n    pub note: String,\n    pub at: DateTime<Utc>,\n}\n",
+        ],
+    );
+    app.generate("job Cleanup");
+    app.contains("src/jobs/cleanup_job.rs", &["`CleanupJob {}.perform_later()", "CleanupJob {\n    // What it needs to know"]);
 }
 
 #[test]

@@ -70,7 +70,7 @@ pub mod prelude {
         BelongsTo, ColumnType, Db, Errors, FromValue, HasMany, HasOne, HasSecurePassword, Id, Migration, Model, ModelSchema, Order, Page,
         Query, Record, Schema, ToValue, Value,
     };
-    pub use crate::routing::{ResourceOptions, Router, ScopeOptions};
+    pub use crate::routing::{Router, ScopeOptions};
     pub use crate::storage::{Attachable, Attachment, Blob, HasManyAttached, HasOneAttached};
     pub use crate::support::time::{DurationExt, NumericDuration, TimeExt};
     pub use crate::support::{Blank, StringExt};

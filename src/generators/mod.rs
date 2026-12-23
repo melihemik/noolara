@@ -133,12 +133,16 @@ Example:
     },
     Generator {
         name: "job",
-        arguments: "NAME",
+        arguments: "NAME [field:type ...]",
         about: "Work that is done in the background",
         options: &["queue"],
         details: "
-Example:
+The fields are what the job needs to know. They have the same types as those of a model:
+`generate model --help` lists them.
+
+Examples:
   generate job WeeklyReport --queue=low
+  generate job SendInvoice order:references copies:integer
 ",
         run: job::job,
     },
@@ -253,8 +257,7 @@ const OPTIONS: &[Opt] = &[
     Opt { name: "queue", usage: "--queue=NAME", about: "The queue for the job", default: "default" },
 ];
 
-const GENERAL_OPTIONS: &str = "\
-  -f, --force                  Overwrite files that exist already
+const GENERAL_OPTIONS: &str = "  -f, --force                  Overwrite files that exist already
   -s, --skip                   Leave them as they are, without asking
   -p, --pretend                Only show what would be done
   -h, --help                   Say more about a generator
@@ -448,6 +451,12 @@ fn parse(root: &Path, generator: &Generator, args: &[String], undoes: bool) -> R
             }
             arg => arguments.push(arg.to_string()),
         }
+    }
+    let expected = generator.arguments.split_whitespace().count();
+    if !generator.arguments.contains('[')
+        && let Some(surplus) = arguments.get(expected)
+    {
+        return Err(Error::msg(format!("{} doesn't know what to do with {surplus}\n\n{}", generator.name, generator.help())));
     }
     let files = Files::new(root, on_conflict).undoing(undoes).pretending(pretends);
     Ok(Run { files, arguments, options, hints: RefCell::default() })

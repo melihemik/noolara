@@ -46,6 +46,26 @@ pub trait Broadcastable: Model + Serialize {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// Everyone gets the same HTML: it doesn't know who `current_user` is, and it's in the language
+    /// of the request or job that it comes from. A site with several languages can have a stream for
+    /// each, with `turbo_stream_from("posts", locale)` in the template:
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # use noolara::cable::Broadcastable;
+    /// # #[derive(Model, Clone, Debug, Default, Serialize)]
+    /// # struct Post { id: Id, title: String }
+    /// # impl Model for Post {}
+    /// # async fn f(app: App, post: Post) -> noolara::Result<()> {
+    /// use noolara::i18n::with_locale;
+    ///
+    /// for locale in app.i18n().available_locales() {
+    ///     with_locale(&locale, post.broadcast_to(("posts", &locale)).prepend()).await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     fn broadcast_to(&self, stream: impl Streamable) -> Broadcast {
         let state = match self.history() {
             None => State::Unknown,

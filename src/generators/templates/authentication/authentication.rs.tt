@@ -45,7 +45,7 @@ pub async fn resume_session(c: &Context) -> Result<Option<Session>> {
 /// Sign someone in, for as long as the browser keeps the cookie.
 pub async fn start_session(c: &Context, user: &User) -> Result<()> {
     let session = Session {
-        user_id: user.id.unwrap_or_default(),
+        user_id: user.id.required()?,
         ip_address: c.remote_ip().into(),
         user_agent: c.header("user-agent").unwrap_or_default().into(),
         ..Default::default()

@@ -487,6 +487,16 @@ async fn surroundings() {
     assert_eq!(diary.read(), ["tr Curious", "from a job"]);
     app.jobs().perform_now(Curious).await.unwrap();
     assert_eq!(diary.read(), ["en "]);
+    app.jobs().work_off().await.unwrap();
+
+    let tomorrow = 1.day().from_now();
+    app.scope(async {
+        note("in time").perform_at(tomorrow).await.unwrap();
+        note("over").perform_at(1.day().ago()).await.unwrap();
+        note("in an hour").perform_in(1.hour()).await.unwrap();
+    })
+    .await;
+    assert_eq!(app.jobs().stats().await.unwrap(), JobStats { ready: 1, scheduled: 2, finished: 3, ..Default::default() });
 }
 
 #[tokio::test]

@@ -307,12 +307,15 @@ async fn forms() {
     let title = "<input type=\"text\" name=\"post[title]\" id=\"post_title\" value=\"Tea &amp; &lt;Cake&gt;\">";
     let whole = start(title);
     let search = "<form action=\"/posts\" accept-charset=\"UTF-8\" method=\"get\" class=\"search\"><input type=\"search\" name=\"q\" id=\"q\"></form>";
+    let plain = "<form action=\"/posts\" accept-charset=\"UTF-8\" method=\"get\"><button></button></form>";
     let files = START.replace("method=\"post\">", "method=\"post\" enctype=\"multipart/form-data\">")
         + "<input type=\"file\" name=\"post[images][]\" id=\"post_images\" accept=\"image/*\" multiple></form>";
     let cases = [
         ("{% call(f) form_with(model=post) %}{{ f.text_field('title') }}{% endcall %}", whole.as_str()),
         ("{% set f = form_with(model=post) %}{{ f.start() }}{{ f.text_field('title') }}{{ f.end() }}", whole.as_str()),
         ("{% call(f) form_with(url=posts_path(), method='get', class='search') %}{{ f.search_field('q') }}{% endcall %}", search),
+        // Those who don't need the builder don't have to name it.
+        ("{% call form_with(url=posts_path(), method='get') %}<button></button>{% endcall %}", plain),
         ("{% call(f) form_with(model=post) %}{{ f.file_field('images', multiple=true, accept='image/*') }}{% endcall %}", files.as_str()),
         (
             "{% call(f) form_with(model=new, id='new', data={'turbo': false}, authenticity_token=false) %}{{ f.submit() }}{% endcall %}",

@@ -61,7 +61,7 @@ use crate::error::{Error, Result};
 use crate::routing::BoxFuture;
 use crate::support::current;
 use crate::support::time::now;
-use chrono::Duration;
+use chrono::{DateTime, Duration, Utc};
 use database::Database;
 use memory::Memory;
 use queue::{NewJob, Outcome, Queues, Store};
@@ -139,6 +139,22 @@ pub trait Job: Serialize + DeserializeOwned + Send + Sync + 'static {
         async move {
             let app = App::current()?;
             app.jobs().perform_later(self).await
+        }
+    }
+
+    /// The same after some time: `ReminderJob { id }.perform_in(2.days()).await?`.
+    fn perform_in(self, wait: Duration) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            let app = App::current()?;
+            app.jobs().perform_in(wait, self).await
+        }
+    }
+
+    /// The same at a certain time, or at once if that is over.
+    fn perform_at(self, at: DateTime<Utc>) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            let app = App::current()?;
+            app.jobs().perform_at(at, self).await
         }
     }
 }

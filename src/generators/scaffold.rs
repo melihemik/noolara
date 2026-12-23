@@ -67,17 +67,8 @@ fn write_controller(run: &Run, blueprint: &Blueprint) -> Result<()> {
     run.create(&file, if is_api { "scaffold/api_controller.rs" } else { "scaffold/controller.rs" }, values.clone())?;
     declare(run, &name, &class)?;
     let qualified = name.qualified(&class);
-    let statement = match is_api {
-        true => {
-            format!("r.resources_with::<{qualified}>(\"{many}\", ResourceOptions::default().except(&[\"new\", \"edit\"]), |_| {{}});")
-        }
-        false => format!("r.resources::<{qualified}>(\"{many}\");"),
-    };
-    // Whichever of them it was before.
-    if run.files.is_undoing() {
-        route(run, &name, &[], &format!("r.resources_with::<{qualified}>(\"{many}\");"))?;
-    }
-    route(run, &name, &[], &if run.files.is_undoing() { format!("r.resources::<{qualified}>(\"{many}\");") } else { statement })?;
+    let options = if is_api { ".except(&[\"new\", \"edit\"])" } else { "" };
+    route(run, &name, &[], &format!("r.resources::<{qualified}>(\"{many}\"){options};"))?;
     for view in ["index", "show", "new", "edit", "_form"].iter().filter(|_| !is_api) {
         run.create(&format!("app/views/{}/{view}.html", name.path(&many)), &format!("scaffold/{view}.html"), values.clone())?;
     }

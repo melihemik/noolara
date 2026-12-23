@@ -37,8 +37,11 @@ pub(super) fn html_of(value: &Value) -> String {
 
 /// What is between `{% call helper() %}` and `{% endcall %}`, if it is called that way.
 pub(super) fn block(state: &State, kwargs: &Kwargs, arguments: &[Value]) -> Result<Option<String>, Error> {
-    let caller: Option<Value> = kwargs.get("caller")?;
-    caller.map(|caller| caller.call(state, arguments).map(|content| content.to_string())).transpose()
+    let Some(caller) = kwargs.get::<Option<Value>>("caller")? else { return Ok(None) };
+    // A block doesn't have to take what it's given: `{% call form_with(url=path) %}`.
+    let taken = caller.get_attr("arguments").ok().and_then(|names| names.len()).unwrap_or(arguments.len());
+    let content = caller.call(state, &arguments[..arguments.len().min(taken)])?;
+    Ok(Some(content.to_string()))
 }
 
 /// These say `true` or `false` instead of being there or not.

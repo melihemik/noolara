@@ -136,11 +136,11 @@ db.transaction(|tx| async move { /* ... */ Ok(()) }).await?;
 
 ```rust
 r.root(pages::home);
-r.resources_with::<PostsController>("posts", ResourceOptions::default(), |r| {
-    r.resources::<CommentsController>("comments");
-    r.member(|r| { r.post("publish", posts::publish); });
+r.resources::<PostsController>("posts").nested(|r| {
+    r.resources::<CommentsController>("comments").only(&["create", "destroy"]);
+    r.member(|r| { r.post("/publish", PostsController::publish); });
 });
-r.namespace("admin", |r| r.resources::<admin::UsersController>("users"));
+r.namespace("admin", |r| { r.resources::<admin::UsersController>("users"); });
 r.health_check("/up");
 ```
 

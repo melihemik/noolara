@@ -6,9 +6,9 @@ use super::{Handler, handler};
 use crate::controller::Resource;
 use crate::support::{pluralize, singularize};
 
-/// Options for `resources` / `resource`.
+/// What has been said about a resource.
 #[derive(Debug, Clone, Default)]
-pub struct ResourceOptions {
+struct Options {
     only: Option<Vec<String>>,
     except: Vec<String>,
     path: Option<String>,
@@ -19,58 +19,103 @@ pub struct ResourceOptions {
     shallow: bool,
 }
 
-impl ResourceOptions {
-    /// `only: [:index, :show]`
-    pub fn only(mut self, actions: &[&str]) -> Self {
-        self.only = Some(actions.iter().map(|s| s.to_string()).collect());
+impl Options {
+    fn includes(&self, action: &str) -> bool {
+        self.only.as_ref().is_none_or(|only| only.iter().any(|a| a == action)) && !self.except.iter().any(|a| a == action)
+    }
+}
+
+/// The routes of a resource, from [`Router::resources`] or [`Router::resource`]. They are added at
+/// the end of the statement, and until then you can say more about them:
+///
+/// ```
+/// # use noolara::prelude::*;
+/// # struct PostsController;
+/// # impl Controller for PostsController {}
+/// # impl Resource for PostsController {}
+/// # struct CommentsController;
+/// # impl Controller for CommentsController {}
+/// # impl Resource for CommentsController {}
+/// fn draw(r: &mut Router) {
+///     r.resources::<PostsController>("posts").except(&["destroy"]).param("slug").nested(|r| {
+///         r.resources::<CommentsController>("comments").only(&["create", "destroy"]);
+///     });
+/// }
+/// ```
+pub struct Resources<'r> {
+    router: &'r mut Router,
+    name: String,
+    add: fn(&mut Router, &str, Options, &mut dyn FnMut(&mut Router)),
+    /// Nothing, once the routes are added.
+    options: Option<Options>,
+}
+
+impl Resources<'_> {
+    fn with(mut self, change: impl FnOnce(&mut Options)) -> Self {
+        if let Some(options) = &mut self.options {
+            change(options);
+        }
         self
     }
 
-    /// `except: [:destroy]`
-    pub fn except(mut self, actions: &[&str]) -> Self {
-        self.except = actions.iter().map(|s| s.to_string()).collect();
-        self
+    /// Routes for these actions, and no others: `only: [:index, :show]`.
+    pub fn only(self, actions: &[&str]) -> Self {
+        self.with(|options| options.only = Some(actions.iter().map(|s| s.to_string()).collect()))
+    }
+
+    /// No routes for these actions: `except: [:destroy]`.
+    pub fn except(self, actions: &[&str]) -> Self {
+        self.with(|options| options.except = actions.iter().map(|s| s.to_string()).collect())
     }
 
     /// `path: "articles"` – URL segment differs from the resource name.
-    pub fn path(mut self, path: &str) -> Self {
-        self.path = Some(path.to_string());
-        self
+    pub fn path(self, path: &str) -> Self {
+        self.with(|options| options.path = Some(path.to_string()))
     }
 
     /// `param: :slug` – name of the identifier segment (default `id`).
-    pub fn param(mut self, param: &str) -> Self {
-        self.param = Some(param.to_string());
-        self
+    pub fn param(self, param: &str) -> Self {
+        self.with(|options| options.param = Some(param.to_string()))
     }
 
     /// `as: "articles"` – the helpers have another name than the resource.
-    pub fn name(mut self, name: &str) -> Self {
-        self.name = Some(name.to_string());
-        self
+    pub fn name(self, name: &str) -> Self {
+        self.with(|options| options.name = Some(name.to_string()))
     }
 
     /// The singular of the name, where English rules don't give it: `yazi` for `yazilar`.
-    pub fn singular(mut self, singular: &str) -> Self {
-        self.singular = Some(singular.to_string());
-        self
+    pub fn singular(self, singular: &str) -> Self {
+        self.with(|options| options.singular = Some(singular.to_string()))
     }
 
     /// `constraints: { id: /\d+/ }`
-    pub fn constraint(mut self, param: &str, pattern: &str) -> Self {
-        self.constraints.push((param.to_string(), unanchored(pattern).to_string()));
-        self
+    pub fn constraint(self, param: &str, pattern: &str) -> Self {
+        self.with(|options| options.constraints.push((param.to_string(), unanchored(pattern).to_string())))
     }
 
     /// `shallow: true` – leave the parent out of the paths that a member's own id is enough for:
     /// `/posts/:post_id/comments`, but `/comments/:id`. Also applies to the resources inside.
-    pub fn shallow(mut self) -> Self {
-        self.shallow = true;
-        self
+    pub fn shallow(self) -> Self {
+        self.with(|options| options.shallow = true)
     }
 
-    fn includes(&self, action: &str) -> bool {
-        self.only.as_ref().is_none_or(|only| only.iter().any(|a| a == action)) && !self.except.iter().any(|a| a == action)
+    /// Routes inside of the resource: `/posts/:post_id/comments`. This is also the place for
+    /// [`Router::member`] and [`Router::collection`].
+    pub fn nested(mut self, draw: impl FnOnce(&mut Router)) {
+        let mut draw = Some(draw);
+        self.add(&mut |r| draw.take().into_iter().for_each(|draw| draw(r)));
+    }
+
+    fn add(&mut self, nested: &mut dyn FnMut(&mut Router)) {
+        if let Some(options) = self.options.take() {
+            (self.add)(self.router, &self.name, options, nested);
+        }
+    }
+}
+
+impl Drop for Resources<'_> {
+    fn drop(&mut self) {
+        self.add(&mut |_| {});
     }
 }
 
@@ -86,13 +131,17 @@ pub(super) struct ResourceInfo {
 }
 
 impl Router {
-    /// The seven RESTful routes for a resource.
-    pub fn resources<C: Resource>(&mut self, name: &str) {
-        self.resources_with::<C>(name, ResourceOptions::default(), |_| {});
+    /// The seven RESTful routes for a resource, see [`Resources`] for what can be different.
+    pub fn resources<C: Resource>(&mut self, name: &str) -> Resources<'_> {
+        Resources { router: self, name: name.to_string(), add: Router::add_resources::<C>, options: Some(Options::default()) }
     }
 
-    /// `resources` with options and nested routes.
-    pub fn resources_with<C: Resource>(&mut self, name: &str, options: ResourceOptions, nested: impl FnOnce(&mut Router)) {
+    /// A singular resource (`resource :profile`): no index, no `:id`.
+    pub fn resource<C: Resource>(&mut self, name: &str) -> Resources<'_> {
+        Resources { router: self, name: name.to_string(), add: Router::add_resource::<C>, options: Some(Options::default()) }
+    }
+
+    fn add_resources<C: Resource>(&mut self, name: &str, options: Options, nested: &mut dyn FnMut(&mut Router)) {
         let plural = options.name.clone().unwrap_or_else(|| name.replace('-', "_"));
         let singular = options.singular.clone().unwrap_or_else(|| singularize(&plural));
         let segment = options.path.as_deref().unwrap_or(name);
@@ -159,12 +208,7 @@ impl Router {
         self.within(change, nested);
     }
 
-    /// A singular resource (`resource :profile`): no index, no `:id`.
-    pub fn resource<C: Resource>(&mut self, name: &str) {
-        self.resource_with::<C>(name, ResourceOptions::default(), |_| {});
-    }
-
-    pub fn resource_with<C: Resource>(&mut self, name: &str, options: ResourceOptions, nested: impl FnOnce(&mut Router)) {
+    fn add_resource<C: Resource>(&mut self, name: &str, options: Options, nested: &mut dyn FnMut(&mut Router)) {
         let singular = options.name.clone().unwrap_or_else(|| name.replace('-', "_"));
         let frame = self.frame();
         let prefix = frame.prefix.clone();
@@ -231,7 +275,7 @@ impl Router {
 
     fn within_resource(&mut self, method: &str, place: impl FnOnce(ResourceInfo) -> (String, String), draw: impl FnOnce(&mut Router)) {
         let Some(info) = self.frame().resource.clone() else {
-            self.errors.push(format!("`{method}` is only possible inside of `resources_with` or `resource_with`"));
+            self.errors.push(format!("`{method}` is only possible inside of a resource: `r.resources::<..>(..).nested(..)`"));
             return;
         };
         let controller = info.controller.clone();

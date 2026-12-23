@@ -228,6 +228,11 @@ impl Context {
         self.params.id()
     }
 
+    /// The id in another parameter: `c.id_of("post_id")?` in `/posts/:post_id/comments`.
+    pub fn id_of(&self, key: &str) -> Result<i64> {
+        self.params.id_of(key)
+    }
+
     /// The `:id` path parameter of another type: `c.id_as::<Uuid>()?`.
     pub fn id_as<T: std::str::FromStr>(&self) -> Result<T> {
         self.params.id_as()

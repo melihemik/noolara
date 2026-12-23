@@ -22,18 +22,14 @@ fn draw(f: impl FnOnce(&mut Router)) -> RouteTable {
     r.build().unwrap()
 }
 
-fn only(actions: &[&str]) -> ResourceOptions {
-    ResourceOptions::default().only(actions)
-}
-
 fn table() -> RouteTable {
     draw(|r| {
         r.root(page);
         r.get("/about", page);
         r.get("/files/*path", page).name("file");
         r.get("/users/:id", page).name("user").constraint("id", r"^\d+$");
-        r.resources_with::<Posts>("posts", ResourceOptions::default(), |r| {
-            r.resources_with::<Comments>("comments", only(&["index", "create", "destroy"]), |_| {});
+        r.resources::<Posts>("posts").nested(|r| {
+            r.resources::<Comments>("comments").only(&["index", "create", "destroy"]);
             r.member(|m| {
                 m.post("publish", page);
                 m.get("preview", page).name("look_at");
@@ -45,7 +41,7 @@ fn table() -> RouteTable {
         r.resource::<Profile>("profile");
         r.namespace("admin", |r| {
             r.root(page);
-            r.resources_with::<Posts>("posts", only(&["index"]), |_| {});
+            r.resources::<Posts>("posts").only(&["index"]);
         });
         r.scope("/api/v1", |r| {
             r.get("/status", page).name("api_status");
@@ -146,7 +142,7 @@ fn optional_segments() {
     let t = draw(|r| {
         r.scope_with(ScopeOptions::default().path("(/:locale)").constraint("locale", "en|tr"), |r| {
             r.root(page);
-            r.resources_with::<Posts>("posts", only(&["index", "show"]), |_| {});
+            r.resources::<Posts>("posts").only(&["index", "show"]);
         });
         r.get("/archive(/:year(/:month))", page).name("archive");
         r.match_via(&["get", "post"], "/search", page).default_param("q", "all");
@@ -190,17 +186,17 @@ fn hosts_and_conditions() {
 #[test]
 fn resources_in_other_languages_and_places() {
     let t = draw(|r| {
-        r.resources_with::<Posts>("yazılar", ResourceOptions::default().name("yazilar").singular("yazi").param("slug"), |r| {
-            r.resources_with::<Comments>("yorumlar", only(&["index"]).singular("yorum"), |_| {});
+        r.resources::<Posts>("yazılar").name("yazilar").singular("yazi").param("slug").nested(|r| {
+            r.resources::<Comments>("yorumlar").only(&["index"]).singular("yorum");
         });
-        r.resources_with::<Posts>("news", only(&["index", "show"]), |_| {});
-        r.resources_with::<Posts>("photos", ResourceOptions::default().shallow().constraint("id", r"\d+"), |r| {
-            r.resources_with::<Comments>("comments", ResourceOptions::default(), |r| {
-                r.resources_with::<Profile>("likes", only(&["index", "destroy"]), |_| {});
+        r.resources::<Posts>("news").only(&["index", "show"]);
+        r.resources::<Posts>("photos").shallow().constraint("id", r"\d+").nested(|r| {
+            r.resources::<Comments>("comments").nested(|r| {
+                r.resources::<Profile>("likes").only(&["index", "destroy"]);
             });
         });
-        r.resources_with::<Posts>("albums", only(&["index"]), |r| {
-            r.resources_with::<Comments>("tracks", only(&["index", "show"]).shallow(), |_| {});
+        r.resources::<Posts>("albums").only(&["index"]).nested(|r| {
+            r.resources::<Comments>("tracks").only(&["index", "show"]).shallow();
         });
     });
     assert_eq!(path(&t, "yazi", &["ilk-yazı"]), "/yaz%C4%B1lar/ilk-yaz%C4%B1");
@@ -244,6 +240,11 @@ mod controllers {
 
         pub struct PagesController;
         impl Controller for PagesController {}
+        impl Resource for PagesController {
+            async fn index(_c: Context) -> Result<Response> {
+                Ok(Response::text("index"))
+            }
+        }
         impl PagesController {
             pub async fn home(_c: Context) -> Result<Response> {
                 Ok(Response::text("home"))
@@ -268,6 +269,7 @@ fn actions_belong_to_their_controllers() {
         r.controller::<Posts>(|r| {
             r.controller::<PagesController>(|r| {
                 r.root(PagesController::home);
+                r.get("/index", PagesController::index);
                 r.get("/other", page);
                 r.get("/closure", |_c: Context| async { Ok(Response::text("")) });
             });
@@ -275,15 +277,27 @@ fn actions_belong_to_their_controllers() {
         });
         r.get("/alone", |_c: Context| async { Ok(Response::text("")) });
     });
-    for (url, action) in [("/", "pages#home"), ("/other", "pages#page"), ("/closure", "pages#closure"), ("/stats", "admin/stats#index")] {
+    let actions = [
+        ("/", "pages#home"),
+        ("/index", "pages#index"),
+        ("/other", "pages#page"),
+        ("/closure", "pages#closure"),
+        ("/stats", "admin/stats#index"),
+    ];
+    for (url, action) in actions {
         assert_eq!(recognize(&table, "GET", url).split(' ').next(), Some(action), "{url}");
     }
     assert!(recognize(&table, "GET", "/alone").starts_with("-#alone"));
 
     let mut r = Router::new();
     r.controller::<Posts>(|r| {
-        r.scope("/x", |r| _ = r.get("/home", PagesController::home));
+        r.scope("/x", |r| {
+            r.get("/home", PagesController::home);
+            r.root(PagesController::index);
+        });
     });
     let error = r.build().map(|_| ()).unwrap_err().to_string();
-    assert!(error.contains("/x/home: PagesController::home has to be inside of `r.controller::<PagesController>("), "{error}");
+    for action in ["/x/home: PagesController::home", "/x: PagesController::index"] {
+        assert!(error.contains(&format!("{action} has to be inside of `r.controller::<PagesController>(")), "{error}");
+    }
 }

@@ -55,9 +55,9 @@ pub(super) fn authentication(run: &Run) -> Result<()> {
         file(&format!("app/views/{view}"), template)?;
     }
     for route in [
-        "r.resource_with::<SessionsController>(\"session\", ResourceOptions::default().only(&[\"new\", \"create\", \"destroy\"]), |_| {});",
-        "r.resource_with::<RegistrationsController>(\"registration\", ResourceOptions::default().only(&[\"new\", \"create\"]), |_| {});",
-        "r.resources_with::<PasswordsController>(\"passwords\", ResourceOptions::default().param(\"token\").only(&[\"new\", \"create\", \"edit\", \"update\"]), |_| {});",
+        "r.resource::<SessionsController>(\"session\").only(&[\"new\", \"create\", \"destroy\"]);",
+        "r.resource::<RegistrationsController>(\"registration\").only(&[\"new\", \"create\"]);",
+        "r.resources::<PasswordsController>(\"passwords\").param(\"token\").only(&[\"new\", \"create\", \"edit\", \"update\"]);",
     ] {
         run.files.insert("src/routes.rs", "// noolara:routes", route)?;
     }

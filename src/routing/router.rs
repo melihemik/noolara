@@ -258,6 +258,20 @@ impl Default for Router {
     }
 }
 
+/// Where a function is, a module or a type, and what it's called. Closures have no name, and
+/// neither have functions that are made for a certain type.
+fn split_name(function: &'static str) -> Option<(&'static str, &'static str)> {
+    if function.contains("{{closure}}") {
+        return None;
+    }
+    // The actions of a resource belong to its trait:
+    // `<blog::controllers::PostsController as noolara::controller::Resource>::index`.
+    if let Some((owner, action)) = function.strip_prefix('<').and_then(|function| function.rsplit_once(">::")) {
+        return owner.split_once(" as ").map(|(owner, _)| (owner, action));
+    }
+    (!function.contains('<')).then(|| function.rsplit_once("::").unwrap_or(("-", function)))
+}
+
 pub(super) fn join_path(a: &str, b: &str) -> String {
     let (a, b) = (a.trim_end_matches('/'), b.trim_start_matches('/'));
     match b {
@@ -328,13 +342,11 @@ impl Router {
     /// `(controller, action)` for a function: `PagesController::about`, `pages::about` and
     /// `pages_controller::about` are `pages#about`. Closures have no name.
     fn label_of<H>(&mut self, path: &str, action: &str) -> (String, String) {
-        let function = std::any::type_name::<H>();
         let surrounding = &self.frame().controllers;
         let around = surrounding.last().map(|controller| controller.name.clone());
-        if function.contains("{{closure}}") || function.contains('<') {
+        let Some((owner, action)) = split_name(std::any::type_name::<H>()) else {
             return (around.unwrap_or_else(|| "-".into()), action.to_string());
-        }
-        let (owner, action) = function.rsplit_once("::").unwrap_or(("-", function));
+        };
         let action = action.to_string();
         if let Some(own) = surrounding.iter().find(|controller| controller.path == owner) {
             return (own.name.clone(), action);

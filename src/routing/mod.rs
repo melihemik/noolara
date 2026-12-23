@@ -19,7 +19,7 @@
 //! fn routes(r: &mut Router) {
 //!     r.root(about);
 //!     r.get("/about", about).name("about");
-//!     r.resources_with::<PostsController>("posts", ResourceOptions::default(), |r| {
+//!     r.resources::<PostsController>("posts").nested(|r| {
 //!         r.resources::<CommentsController>("comments");
 //!         r.member(|m| { m.post("publish", publish); });
 //!     });
@@ -37,7 +37,7 @@ mod router;
 mod table;
 
 pub use crate::http::url::with_query;
-pub use resources::ResourceOptions;
+pub use resources::Resources;
 pub use router::{RouteRef, Router, ScopeOptions};
 pub use table::{PathArgs, Route, RouteMatch, RouteTable};
 pub(crate) use table::{describe, describe_expanded};

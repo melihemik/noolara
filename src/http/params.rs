@@ -254,19 +254,24 @@ impl Params {
     /// The `:id` parameter as an integer, or a 404 when missing / malformed. Something readable
     /// may follow the number: `12-my-title` is 12.
     pub fn id(&self) -> Result<i64> {
-        let id = self.get_str("id").unwrap_or_default();
+        self.id_of("id")
+    }
+
+    /// The same for another parameter: `params.id_of("post_id")` in `/posts/12-my-title/comments`.
+    pub fn id_of(&self, key: &str) -> Result<i64> {
+        let id = self.get_str(key).unwrap_or_default();
         let number = id.trim_start_matches('-').split('-').next().unwrap_or_default();
         let sign = &id[..id.len() - id.trim_start_matches('-').len()];
-        format!("{sign}{number}").parse().map_err(|_| self.no_id())
+        format!("{sign}{number}").parse().map_err(|_| self.no_id(key))
     }
 
     /// The `:id` parameter as another type: `params.id_as::<Uuid>()`.
     pub fn id_as<T: std::str::FromStr>(&self) -> Result<T> {
-        self.parse("id").ok_or_else(|| self.no_id())
+        self.parse("id").ok_or_else(|| self.no_id("id"))
     }
 
-    fn no_id(&self) -> Error {
-        Error::RecordNotFound(format!("a record with 'id'={}", self.get_str("id").unwrap_or_default()))
+    fn no_id(&self, key: &str) -> Error {
+        Error::RecordNotFound(format!("a record with '{key}'={}", self.get_str(key).unwrap_or_default()))
     }
 
     /// Nested params under `key`.

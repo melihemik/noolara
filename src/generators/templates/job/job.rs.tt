@@ -1,9 +1,13 @@
 use noolara::prelude::*;
 
-/// Have it done with `<%= class %> {}.perform_later().await?`.
+/// Have it done with `<%= class %> {<% if fields %> .. <% endif %>}.perform_later().await?`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct <%= class %> {
+<% for field in fields %>
+    <%= field %>
+<% else %>
     // What it needs to know, for example the id of a record.
+<% endfor %>
 }
 
 impl Job for <%= class %> {

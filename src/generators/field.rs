@@ -162,7 +162,8 @@ impl Field {
         (self.is_reference() && !self.is_polymorphic).then(|| camelize(&self.name))
     }
 
-    fn rust_type(&self) -> &'static str {
+    /// The type of the attribute: `Option<i64>`.
+    pub fn rust_type(&self) -> &'static str {
         match self.kind {
             Kind::String | Kind::Text | Kind::Email | Kind::Token => "String",
             Kind::Integer | Kind::SmallInt | Kind::BigInt => "Option<i64>",
