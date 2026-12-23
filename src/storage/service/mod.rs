@@ -3,13 +3,18 @@
 mod disk;
 mod memory;
 mod mirror;
+#[cfg(feature = "s3")]
+mod s3;
 
 pub use disk::Disk;
 pub use memory::Memory;
 pub(super) use mirror::Mirror;
+#[cfg(feature = "s3")]
+pub use s3::S3;
 
 use crate::error::{Error, Result};
 use crate::http::Body;
+use crate::http::url::content_disposition;
 use crate::record::BoxFuture;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -34,6 +39,29 @@ pub struct FileInfo {
     pub byte_size: u64,
     /// The MD5 hash of the content in Base64, as in a `Content-MD5` header.
     pub checksum: String,
+}
+
+impl FileInfo {
+    /// What could run scripts in the name of the site.
+    fn is_active(&self) -> bool {
+        ["html", "svg", "javascript", "ecmascript", "xml", "xsl"].iter().any(|kind| self.content_type.contains(kind))
+    }
+
+    /// What browsers may know about the content. Whatever could run scripts in the name of the site
+    /// is only a pile of bytes for them.
+    pub fn safe_content_type(&self) -> &str {
+        if self.content_type.is_empty() || self.is_active() { "application/octet-stream" } else { &self.content_type }
+    }
+
+    /// Whether browsers show or save the file, and its name: `inline; filename="photo.png"`. They
+    /// show images, videos, sounds, PDFs and plain text, unless this is a download.
+    pub fn content_disposition(&self, is_download: bool) -> String {
+        let content_type = self.content_type.as_str();
+        let is_shown = ["image/", "video/", "audio/"].iter().any(|kind| content_type.starts_with(kind))
+            || ["application/pdf", "text/plain"].contains(&content_type);
+        let kind = if is_shown && !self.is_active() && !is_download { "inline" } else { "attachment" };
+        content_disposition(kind, &self.filename)
+    }
 }
 
 /// What a service tells browsers about a file that they get from it.
@@ -101,7 +129,7 @@ pub trait Service: Send + Sync + 'static {
     fn exists(&self, key: &str) -> impl Future<Output = Result<bool>> + Send;
 
     /// Where browsers get the file from. `None` if the app has to send it.
-    fn url(&self, _key: &str, _access: &Access<'_>) -> Result<Option<String>> {
+    fn url(&self, _file: &FileInfo, _access: &Access<'_>) -> Result<Option<String>> {
         Ok(None)
     }
 
@@ -136,8 +164,8 @@ impl<S: Service> Service for Arc<S> {
     fn exists(&self, key: &str) -> impl Future<Output = Result<bool>> + Send {
         S::exists(self, key)
     }
-    fn url(&self, key: &str, access: &Access<'_>) -> Result<Option<String>> {
-        S::url(self, key, access)
+    fn url(&self, file: &FileInfo, access: &Access<'_>) -> Result<Option<String>> {
+        S::url(self, file, access)
     }
     fn destination(&self, file: &FileInfo, expires_in: Duration) -> Result<Option<Destination>> {
         S::destination(self, file, expires_in)
@@ -156,7 +184,7 @@ pub(crate) trait AnyService: Send + Sync {
     fn download<'a>(&'a self, key: &'a str, range: Option<Range<u64>>) -> BoxFuture<'a, Result<Body>>;
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<()>>;
     fn exists<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<bool>>;
-    fn url(&self, key: &str, access: &Access<'_>) -> Result<Option<String>>;
+    fn url(&self, file: &FileInfo, access: &Access<'_>) -> Result<Option<String>>;
     fn destination(&self, file: &FileInfo, expires_in: Duration) -> Result<Option<Destination>>;
     fn has_mirrors(&self) -> bool;
     fn mirror<'a>(&'a self, file: &'a FileInfo) -> BoxFuture<'a, Result<()>>;
@@ -177,8 +205,8 @@ impl<S: Service> AnyService for S {
     fn exists<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<bool>> {
         Box::pin(Service::exists(self, key))
     }
-    fn url(&self, key: &str, access: &Access<'_>) -> Result<Option<String>> {
-        Service::url(self, key, access)
+    fn url(&self, file: &FileInfo, access: &Access<'_>) -> Result<Option<String>> {
+        Service::url(self, file, access)
     }
     fn destination(&self, file: &FileInfo, expires_in: Duration) -> Result<Option<Destination>> {
         Service::destination(self, file, expires_in)
@@ -255,12 +283,12 @@ async fn collect(file: &FileInfo, content: Body) -> Result<Bytes> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use futures_util::stream;
 
     /// What all services have in common.
-    async fn try_out(service: &dyn AnyService) {
+    pub async fn try_out(service: &dyn AnyService) {
         let content: Vec<u8> = (0..300_000u32).map(|i| (i / 7) as u8).collect();
         let checksum = BASE64.encode(Md5::digest(&content));
         let file = FileInfo { key: "abcdefgh".into(), filename: "a.bin".into(), byte_size: 300_000, checksum, ..Default::default() };

@@ -121,6 +121,58 @@
 //! A field can have one of its own: `#[has_one_attached(service = "careful")]`. For other places
 //! implement [`Service`].
 //!
+//! # Amazon S3
+//!
+//! With the feature `s3` of noolara, files can be in a bucket of Amazon S3, or in another place
+//! that works the same way, such as Cloudflare R2, DigitalOcean Spaces, or MinIO:
+//!
+//! ```toml
+//! [storage]
+//! service = "amazon"
+//!
+//! [storage.services.amazon]
+//! type = "s3"
+//! bucket = "my-files"
+//! region = "eu-central-1"
+//!
+//! [storage.services.cloudflare]
+//! type = "s3"
+//! bucket = "my-files"
+//! region = "auto"
+//! endpoint = "https://<account>.r2.cloudflarestorage.com"
+//! ```
+//!
+//! [`S3Config`](crate::config::S3Config) has all settings. The keys belong into the credentials:
+//!
+//! ```toml
+//! [storage.services.amazon]
+//! access_key_id = "..."
+//! secret_access_key = "..."
+//! ```
+//!
+//! If there are none, the app looks where Amazon's own programs do: in `AWS_ACCESS_KEY_ID` and
+//! `AWS_SECRET_ACCESS_KEY`, in `~/.aws/credentials`, and for the role of the machine or container
+//! that it runs on. They need the permissions `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject`,
+//! `s3:ListBucket` and `s3:AbortMultipartUpload`.
+//!
+//! Browsers get the files from the bucket, with URLs that work for `storage.urls_expire_in`
+//! seconds. If there is a content security policy, it has to allow this place for images, and for
+//! connections if browsers also [send files](#files-before-the-form) there. Then the bucket has to
+//! allow it as well (CORS):
+//!
+//! ```json
+//! [{
+//!   "AllowedOrigins": ["https://www.example.com"],
+//!   "AllowedMethods": ["PUT"],
+//!   "AllowedHeaders": ["Content-Type", "Content-MD5", "Content-Disposition"],
+//!   "MaxAgeSeconds": 3600
+//! }]
+//! ```
+//!
+//! Files with more than 16 MB are sent in parts. If the app is killed in the middle, the parts
+//! that have arrived stay there: let the bucket delete them after some days, with a lifecycle rule
+//! for incomplete uploads.
+//!
 //! # Without models
 //!
 //! ```no_run
@@ -154,6 +206,8 @@ pub use attached::{Attachment, HasManyAttached, HasOneAttached};
 pub use blob::{Blob, Metadata};
 pub use jobs::{MirrorJob, PurgeJob, PurgeUnattachedJob, TransformJob};
 pub use migrations::migrations;
+#[cfg(feature = "s3")]
+pub use service::S3;
 pub use service::{Access, Destination, Disk, FileInfo, Memory, Service};
 pub use serving::DirectUpload;
 pub use variants::Variant;
@@ -236,6 +290,12 @@ impl Setup<'_> {
         Ok(match self.config.storage.services.get(name) {
             Some(ServiceConfig::Disk { root }) => disk(root),
             Some(ServiceConfig::Memory) => shared(Memory::default()),
+            #[cfg(feature = "s3")]
+            Some(ServiceConfig::S3(bucket)) => {
+                shared(S3::new(bucket.clone()).map_err(|e| format!("the storage service {name:?} can't work: {e}"))?)
+            }
+            #[cfg(not(feature = "s3"))]
+            Some(ServiceConfig::S3(_)) => return Err(format!("the storage service {name:?} needs the feature `s3` of noolara")),
             Some(ServiceConfig::Mirror { primary, mirrors }) => {
                 let primary = self.service(primary)?;
                 shared(Mirror { primary, mirrors: mirrors.iter().map(|name| self.service(name)).collect::<Result<_, _>>()? })

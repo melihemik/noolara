@@ -217,7 +217,7 @@ pub enum SmtpSecurity {
 }
 
 /// `[mailer.smtp]`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SmtpConfig {
     pub host: String,
@@ -231,6 +231,18 @@ pub struct SmtpConfig {
     pub domain: Option<String>,
     /// For how many seconds to wait for the server.
     pub timeout: u64,
+}
+
+impl std::fmt::Debug for SmtpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let SmtpConfig { host, port, username, security, .. } = self;
+        f.debug_struct("SmtpConfig")
+            .field("host", host)
+            .field("port", port)
+            .field("username", username)
+            .field("security", security)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for SmtpConfig {
@@ -406,15 +418,81 @@ pub enum Serve {
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ServiceConfig {
     /// A directory.
-    Disk { root: String },
+    Disk {
+        root: String,
+    },
     /// The memory of the process, for tests.
     Memory,
+    S3(S3Config),
     /// Uses the service `primary` and keeps copies of all files in others.
     Mirror {
         primary: String,
         #[serde(deserialize_with = "lenient_list")]
         mirrors: Vec<String>,
     },
+}
+
+/// `type = "s3"`: a bucket in Amazon S3, or in another place that works the same way.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct S3Config {
+    pub bucket: String,
+    /// `eu-central-1`. If there is none it's that of `AWS_REGION`.
+    pub region: Option<String>,
+    /// Keys belong into the credentials. If there are none, they are looked for where Amazon's own
+    /// programs do it: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, `~/.aws/credentials`, and the
+    /// role of a machine or a container.
+    pub access_key_id: Option<String>,
+    pub secret_access_key: Option<String>,
+    pub session_token: Option<String>,
+    /// Another place than Amazon: `https://<account>.r2.cloudflarestorage.com`,
+    /// `http://localhost:9000`.
+    pub endpoint: Option<String>,
+    /// Whether the name of the bucket is in the path of URLs, and not in front of the host. Without
+    /// this it's in the path for an `endpoint`.
+    #[serde(deserialize_with = "lenient_option")]
+    pub force_path_style: Option<bool>,
+    /// Everybody may read the bucket, so URLs of files are short and work forever.
+    #[serde(deserialize_with = "lenient_bool")]
+    pub public: bool,
+    /// What such URLs begin with if the bucket has a domain of its own, or a CDN.
+    pub public_url: Option<String>,
+    /// What to send along with each file, such as `x-amz-storage-class` or `cache-control`.
+    pub headers: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let S3Config { bucket, region, access_key_id, endpoint, .. } = self;
+        f.debug_struct("S3Config")
+            .field("bucket", bucket)
+            .field("region", region)
+            .field("access_key_id", access_key_id)
+            .field("endpoint", endpoint)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `true`, or text as in environment variables: `true`, `1`.
+fn lenient_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Flag {
+        Bool(bool),
+        Text(String),
+    }
+    match Flag::deserialize(deserializer)? {
+        Flag::Bool(value) => Ok(value),
+        Flag::Text(text) => match text.as_str() {
+            "true" | "1" => Ok(true),
+            "false" | "0" | "" => Ok(false),
+            _ => Err(serde::de::Error::custom(format!("expected true or false, not {text:?}"))),
+        },
+    }
+}
+
+fn lenient_option<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+    lenient_bool(deserializer).map(Some)
 }
 
 /// A list, or text as in environment variables: `a, b`.

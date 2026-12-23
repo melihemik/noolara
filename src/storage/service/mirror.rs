@@ -33,8 +33,8 @@ impl Service for Mirror {
         self.primary.exists(key).await
     }
 
-    fn url(&self, key: &str, access: &Access<'_>) -> Result<Option<String>> {
-        self.primary.url(key, access)
+    fn url(&self, file: &FileInfo, access: &Access<'_>) -> Result<Option<String>> {
+        self.primary.url(file, access)
     }
 
     fn destination(&self, file: &FileInfo, expires_in: Duration) -> Result<Option<Destination>> {

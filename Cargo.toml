@@ -28,6 +28,7 @@ sqlite = ["sqlx/sqlite"]
 postgres = ["sqlx/postgres", "sqlx/tls-rustls-ring-native-roots"]
 mysql = ["sqlx/mysql", "sqlx/tls-rustls-ring-native-roots"]
 smtp = ["dep:lettre"]
+s3 = ["dep:reqwest", "dep:rustls", "dep:rustls-platform-verifier"]
 images = ["dep:image", "dep:fast_image_resize", "dep:jpeg-encoder", "dep:moxcms", "dep:webp"]
 mongodb = ["dep:mongodb"]
 
@@ -74,6 +75,10 @@ hex = "0.4"
 
 lettre = { version = "0.11", optional = true, default-features = false, features = ["tokio1", "smtp-transport", "pool", "tokio1-rustls-tls"] }
 mongodb = { version = "3", optional = true }
+
+reqwest = { version = "0.13", optional = true, default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = { version = "0.7", optional = true }
 
 image = { version = "0.25.10", optional = true, default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 fast_image_resize = { version = "6", optional = true, features = ["image"] }

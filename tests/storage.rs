@@ -637,9 +637,9 @@ impl Service for Cloud {
     async fn exists(&self, key: &str) -> noolara::Result<bool> {
         self.0.exists(key).await
     }
-    fn url(&self, key: &str, access: &Access<'_>) -> noolara::Result<Option<String>> {
+    fn url(&self, file: &FileInfo, access: &Access<'_>) -> noolara::Result<Option<String>> {
         let Access { content_type, content_disposition, expires_in } = access;
-        Ok(Some(format!("https://cloud.test/{key}?{content_type};{content_disposition};{}", expires_in.num_seconds())))
+        Ok(Some(format!("https://cloud.test/{}?{content_type};{content_disposition};{}", file.key, expires_in.num_seconds())))
     }
     fn destination(&self, file: &FileInfo, _: Duration) -> noolara::Result<Option<Destination>> {
         let headers = BTreeMap::from([("Content-MD5".to_string(), file.checksum.clone())]);

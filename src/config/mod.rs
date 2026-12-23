@@ -54,7 +54,7 @@ struct FileConfig {
 }
 
 /// The fully resolved configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub env: Environment,
     pub root: PathBuf,
@@ -82,6 +82,14 @@ pub struct Config {
     /// What is odd about the settings. Logged when the app starts, because there is no log yet
     /// when they are read.
     pub(crate) warnings: Vec<String>,
+}
+
+/// Most sections contain secrets, and what is printed ends up in a log.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Config { env, root, app_name, .. } = self;
+        f.debug_struct("Config").field("env", env).field("root", root).field("app_name", app_name).finish_non_exhaustive()
+    }
 }
 
 fn env_defaults(env: Environment) -> toml::Value {
@@ -513,6 +521,35 @@ mod tests {
         apply_overrides(&mut doc, &known, [("NOOLARA__SERVER__PORT".to_string(), "x".to_string())].into_iter());
         let error = Config::from_toml(dir.path(), Environment::Test, doc, toml::Value::Table(Default::default())).unwrap_err();
         assert!(error.to_string().contains("port"), "{error}");
+    }
+
+    #[test]
+    fn storage_services() {
+        let read = |settings: &str, variables: &[(&str, &str)]| {
+            let mut doc: toml::Value = toml::from_str(settings).unwrap();
+            let known = serde_json::to_value(FileConfig::default()).unwrap();
+            apply_overrides(&mut doc, &known, variables.iter().map(|(name, value)| (name.to_string(), value.to_string())));
+            Config::from_toml(Path::new("."), Environment::Test, doc, toml::Value::Table(Default::default()))
+        };
+        let amazon = "[storage.services.amazon]\ntype = \"s3\"\nbucket = \"files\"\nheaders = { cache-control = \"public\" }";
+        let variables = [
+            ("NOOLARA__STORAGE__SERVICES__AMAZON__PUBLIC", "true"),
+            ("NOOLARA__STORAGE__SERVICES__AMAZON__SECRET_ACCESS_KEY", "secret"),
+            ("NOOLARA__STORAGE__SERVICES__AMAZON__FORCE_PATH_STYLE", "0"),
+            ("NOOLARA__STORAGE__SERVICES__BOTH__TYPE", "mirror"),
+            ("NOOLARA__STORAGE__SERVICES__BOTH__PRIMARY", "local"),
+            ("NOOLARA__STORAGE__SERVICES__BOTH__MIRRORS", "amazon, disk"),
+        ];
+        let config = read(amazon, &variables).unwrap();
+        let ServiceConfig::S3(bucket) = &config.storage.services["amazon"] else { panic!("{:?}", config.storage) };
+        assert_eq!((bucket.bucket.as_str(), bucket.public, bucket.force_path_style), ("files", true, Some(false)));
+        assert_eq!((bucket.secret_access_key.as_deref(), bucket.headers["cache-control"].as_str()), (Some("secret"), "public"));
+        assert!(!format!("{config:?} {:?}", config.storage).contains("secret"));
+        assert!(matches!(&config.storage.services["both"], ServiceConfig::Mirror { mirrors, .. } if mirrors == &["amazon", "disk"]));
+
+        let problem = |line: &str| read(&format!("{amazon}\n{line}"), &[]).unwrap_err().to_string();
+        assert!(problem("buckte = \"files\"").contains("unknown field `buckte`"));
+        assert!(problem("public = \"maybe\"").contains("expected true or false, not \"maybe\""));
     }
 
     #[test]

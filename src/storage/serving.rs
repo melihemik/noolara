@@ -10,7 +10,7 @@ use crate::config::Serve;
 use crate::controller::{Context, Target, settle};
 use crate::error::{Error, Result};
 use crate::http::file::{Wanted, wanted};
-use crate::http::url::{content_disposition, encode_segment};
+use crate::http::url::encode_segment;
 use crate::http::{Body, Request, Response};
 use crate::record::{Db, Record};
 use crate::routing::{Handler, handler};
@@ -122,8 +122,7 @@ impl Storage {
 
     pub(super) fn temporary_url_with(&self, blob: &Blob, expires_in: Duration, is_download: bool) -> Result<String> {
         let served = Served::of(blob, is_download);
-        let access = Access { content_type: served.content_type(), content_disposition: &served.disposition(), expires_in };
-        if let Some(url) = self.service(&blob.service_name)?.url(&blob.key, &access)? {
+        if let Some(url) = served.own_url(self, expires_in)? {
             return Ok(url);
         }
         self.signed_id(blob)?;
@@ -155,25 +154,22 @@ impl Storage {
     }
 
     async fn serve(&self, request: &Request, file: &Served<'_>) -> Result<Response> {
-        let service = self.service(file.service_name)?;
-        if self.config.serve == Serve::Redirect {
-            let expires_in = Duration::seconds(self.config.urls_expire_in.into());
-            let access = Access { content_type: file.content_type(), content_disposition: &file.disposition(), expires_in };
-            if let Some(url) = service.url(&file.info.key, &access)? {
-                // Browsers may use it for some time, but not until the very end.
-                let expires = format!("private, max-age={}", self.config.urls_expire_in / 2);
-                return Ok(Response::redirect(url).with_header("cache-control", expires));
-            }
+        if self.config.serve == Serve::Redirect
+            && let Some(url) = file.own_url(self, Duration::seconds(self.config.urls_expire_in.into()))?
+        {
+            // Browsers may use it for some time, but not until the very end.
+            let expires = format!("private, max-age={}", self.config.urls_expire_in / 2);
+            return Ok(Response::redirect(url).with_header("cache-control", expires));
         }
         let etag = format!("\"{}\"", file.info.checksum);
         let (mut response, wanted) = wanted(request, file.info.byte_size, &etag, Some(file.created_at));
         let Wanted::Bytes(range) = wanted else { return Ok(response) };
-        response.set_header("content-type", file.content_type());
-        response.set_header("content-disposition", file.disposition());
+        response.set_header("content-type", file.info.safe_content_type());
+        response.set_header("content-disposition", file.info.content_disposition(file.is_download));
         response.body = if request.method == "HEAD" {
             Body::sized_stream(range.end - range.start, futures_util::stream::empty())
         } else {
-            service.download(&file.info.key, Some(range)).await?
+            self.service(file.service_name)?.download(&file.info.key, Some(range)).await?
         };
         Ok(response)
     }
@@ -238,25 +234,11 @@ impl<'a> Served<'a> {
         Served { info: blob.info(), service_name: &blob.service_name, created_at: blob.created_at, is_download }
     }
 
-    /// What could run scripts in the name of this site is only a pile of bytes for browsers.
-    fn is_active(&self) -> bool {
-        ["html", "svg", "javascript", "ecmascript", "xml", "xsl"].iter().any(|kind| self.info.content_type.contains(kind))
-    }
-
-    fn content_type(&self) -> &str {
-        match self.info.content_type.as_str() {
-            "" => "application/octet-stream",
-            _ if self.is_active() => "application/octet-stream",
-            content_type => content_type,
-        }
-    }
-
-    fn disposition(&self) -> String {
-        let content_type = self.info.content_type.as_str();
-        let is_shown = ["image/", "video/", "audio/"].iter().any(|kind| content_type.starts_with(kind))
-            || ["application/pdf", "text/plain"].contains(&content_type);
-        let kind = if is_shown && !self.is_active() && !self.is_download { "inline" } else { "attachment" };
-        content_disposition(kind, &self.info.filename)
+    /// Where the service itself has it for browsers.
+    fn own_url(&self, storage: &Storage, expires_in: Duration) -> Result<Option<String>> {
+        let content_disposition = &self.info.content_disposition(self.is_download);
+        let access = Access { content_type: self.info.safe_content_type(), content_disposition, expires_in };
+        storage.service(self.service_name)?.url(&self.info, &access)
     }
 }
 
