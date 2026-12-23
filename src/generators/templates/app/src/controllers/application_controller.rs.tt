@@ -1,6 +1,21 @@
+<% if is_api %>
 use noolara::prelude::*;
 
 /// What goes for all actions, because `routes.rs` puts them into this one.
 pub struct ApplicationController;
 
 impl Controller for ApplicationController {}
+<% else %>
+use noolara::http::Browsers;
+use noolara::prelude::*;
+
+/// What goes for all actions, because `routes.rs` puts them into this one.
+pub struct ApplicationController;
+
+impl Controller for ApplicationController {
+    async fn before_action(c: &mut Context) -> Result<()> {
+        // Those that know WebP images, web push, badges, import maps, nested CSS and `:has`.
+        c.allow_browser(Browsers::modern())
+    }
+}
+<% endif %>

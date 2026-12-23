@@ -82,6 +82,11 @@ pub enum Error {
     #[error("panicked: {0}")]
     Panicked(String),
 
+    /// The browser is too old for the app, see
+    /// [`Context::allow_browser`](crate::controller::Context::allow_browser) -> 406
+    #[error("This browser is not supported: {0}")]
+    UnsupportedBrowser(String),
+
     /// Stop the filter chain and send this response (like rendering inside a `before_action`).
     #[error("halted with status {}", .0.status)]
     Halt(Box<Response>),
@@ -172,6 +177,7 @@ impl Error {
             Error::Unauthorized => 401,
             Error::Forbidden => 403,
             Error::MethodNotAllowed(..) => 405,
+            Error::UnsupportedBrowser(_) => 406,
             Error::RecordNotUnique(_) | Error::InvalidForeignKey(_) | Error::StaleObject(..) => 409,
             Error::TooManyRequests => 429,
             Error::Halt(r) => r.status,
@@ -190,6 +196,7 @@ impl Error {
             | Error::BadRequest(_)
             | Error::InvalidAuthenticityToken
             | Error::MethodNotAllowed(..)
+            | Error::UnsupportedBrowser(_)
             | Error::TooManyRequests => Some(self.to_string()),
             Error::StaleObject(..) => Some("Someone else has changed it in the meantime".into()),
             Error::Status(status, message) if *status != 500 => Some(message.clone()),
@@ -217,6 +224,7 @@ impl Error {
             Error::InvalidAuthenticityToken => "invalid_authenticity_token",
             Error::RoutingError(..) => "routing_error",
             Error::MethodNotAllowed(..) => "method_not_allowed",
+            Error::UnsupportedBrowser(_) => "unsupported_browser",
             Error::UnsafeRedirect(_) => "unsafe_redirect",
             Error::CookieOverflow(_) => "cookie_overflow",
             Error::PendingMigrations(_) => "pending_migrations",

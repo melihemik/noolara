@@ -47,13 +47,16 @@ pub use memory::MemoryStore;
 
 use crate::config::Config;
 use crate::error::{Error, Result};
+use crate::monitoring::{self, ErrorReport};
 use crate::record::{BoxFuture, Db};
 use crate::security::sha256_hex;
 use crate::support::time::now;
 use chrono::Duration;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::json;
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -228,6 +231,12 @@ fn read_entry(entry: &str) -> (&str, bool) {
     marked.unwrap_or((entry, false))
 }
 
+/// The app does without the cache if it doesn't work.
+pub(crate) fn go_on(error: &Error, problem: impl Display) {
+    log::warn!("[Cache] {problem}: {error}");
+    ErrorReport::new(error).source("cache").tell();
+}
+
 /// `c.cache()`, `app.cache()`: see [the module](self).
 #[derive(Clone)]
 pub struct Cache {
@@ -326,8 +335,14 @@ impl Cache {
     }
 
     async fn entries(&self, keys: &[String]) -> Vec<Option<String>> {
-        let entries = self.store.read(keys).await.unwrap_or_else(|error| {
-            log::warn!("[Cache] {} can't be read: {error}", keys.join(", "));
+        let started = Instant::now();
+        let entries = self.store.read(keys).await;
+        monitoring::publish("read.cache", started, entries.as_ref().err(), || {
+            let hits = entries.iter().flatten().filter(|entry| entry.is_some()).count();
+            json!({ "keys": keys, "hits": hits })
+        });
+        let entries = entries.unwrap_or_else(|error| {
+            go_on(&error, format!("{} can't be read", keys.join(", ")));
             Vec::new()
         });
         let missing = keys.len().saturating_sub(entries.len());
@@ -335,13 +350,14 @@ impl Cache {
     }
 
     async fn put(&self, entries: Vec<(String, String)>, expires_in: Option<Duration>) {
-        let keys = || entries.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>().join(", ");
         if entries.is_empty() {
             return;
         }
-        let names = if log::log_enabled!(log::Level::Warn) { keys() } else { String::new() };
-        if let Err(error) = self.store.write(entries, expires_in).await {
-            log::warn!("[Cache] {names} can't be written: {error}");
+        let (started, keys) = (Instant::now(), entries.iter().map(|(key, _)| key.clone()).collect::<Vec<String>>());
+        let written = self.store.write(entries, expires_in).await;
+        monitoring::publish("write.cache", started, written.as_ref().err(), || json!({ "keys": keys }));
+        if let Err(error) = written {
+            go_on(&error, format!("{} can't be written", keys.join(", ")));
         }
     }
 
@@ -375,7 +391,7 @@ impl Cache {
         let entry = |(key, value): (K, &T)| match serde_json::to_string(value) {
             Ok(json) => Some((self.key(key.as_ref()), write_entry(json, expiry))),
             Err(error) => {
-                log::warn!("[Cache] {} can't be written: {error}", key.as_ref());
+                go_on(&error.into(), format!("{} can't be written", key.as_ref()));
                 None
             }
         };
@@ -390,9 +406,11 @@ impl Cache {
 
     /// Returns how many there were.
     pub async fn delete_multi(&self, keys: &[impl AsRef<str>]) -> u64 {
-        let keys: Vec<String> = keys.iter().map(|key| self.key(key.as_ref())).collect();
-        self.store.delete(&keys).await.unwrap_or_else(|error| {
-            log::warn!("[Cache] {} can't be deleted: {error}", keys.join(", "));
+        let (started, keys) = (Instant::now(), keys.iter().map(|key| self.key(key.as_ref())).collect::<Vec<String>>());
+        let deleted = self.store.delete(&keys).await;
+        monitoring::publish("delete.cache", started, deleted.as_ref().err(), || json!({ "keys": keys }));
+        deleted.unwrap_or_else(|error| {
+            go_on(&error, format!("{} can't be deleted", keys.join(", ")));
             0
         })
     }
@@ -409,7 +427,10 @@ impl Cache {
     /// Add to a number and get the result. If there is none, it begins with 0, and stays for the
     /// time given: `cache.increment("visits", 1, 1.days())`.
     pub async fn increment(&self, key: &str, by: i64, expires_in: impl Into<Option<Duration>>) -> Result<i64> {
-        Ok(self.count(key, by, expires_in.into()).await?.value)
+        let started = Instant::now();
+        let count = self.count(key, by, expires_in.into()).await;
+        monitoring::publish("increment.cache", started, count.as_ref().err(), || json!({ "key": self.key(key), "by": by }));
+        Ok(count?.value)
     }
 
     pub async fn decrement(&self, key: &str, by: i64, expires_in: impl Into<Option<Duration>>) -> Result<i64> {
@@ -481,10 +502,13 @@ impl Cache {
             made.push(match value {
                 Some(value) => value,
                 None => {
-                    let value = make(item).await?;
+                    let started = Instant::now();
+                    let value = make(item).await;
+                    monitoring::publish("generate.cache", started, value.as_ref().err(), || json!({ "key": key }));
+                    let value = value?;
                     match serde_json::to_string(&value) {
                         Ok(json) => new.push((key, write_entry(json, expiry))),
-                        Err(error) => log::warn!("[Cache] {key} can't be written: {error}"),
+                        Err(error) => go_on(&error.into(), format!("{key} can't be written")),
                     }
                     value
                 }

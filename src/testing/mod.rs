@@ -30,11 +30,17 @@
 //! # Time
 //!
 //! [`TestClient::travel`] lets days pass in no time.
+//!
+//! # What nobody sees
+//!
+//! [`TestClient::capture_events`] tells what the app does meanwhile, such as asking the database,
+//! and [`TestClient::capture_errors`] which errors were reported.
 
 mod cable;
 mod client;
 mod database;
 mod fixtures;
+mod monitoring;
 mod response;
 
 pub use cable::{TestCable, TestSubscription};

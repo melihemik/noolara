@@ -3,6 +3,7 @@
 
 use super::upload::UploadedFile;
 use crate::error::{Error, Result};
+use crate::monitoring;
 use crate::support::Blank;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -304,11 +305,13 @@ impl Params {
     /// ```
     pub fn permit<P: Into<Permit> + Clone>(&self, keys: &[P]) -> Params {
         let rules = merge_rules(keys.iter().cloned().map(Into::into).collect());
-        if log::log_enabled!(log::Level::Debug) {
+        if log::log_enabled!(log::Level::Debug) || monitoring::is_used() {
             let is_permitted = |key: &&String| rules.iter().any(|rule| rule.key() == *key);
             let unpermitted: Vec<&str> = self.values.keys().filter(|key| !is_permitted(key)).map(String::as_str).collect();
             if !unpermitted.is_empty() {
                 log::debug!("Unpermitted parameters: {}", unpermitted.join(", "));
+                let started = std::time::Instant::now();
+                monitoring::publish("unpermitted_parameters.controller", started, None, || serde_json::json!({ "keys": unpermitted }));
             }
         }
         self.inside(permit_map(&self.values, &rules, &self.files))

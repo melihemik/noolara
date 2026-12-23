@@ -1,7 +1,9 @@
 //! Messages between processes, through the table `noolara_cable_messages` (`Solid Cable`).
 
 use super::hub::{Hub, lock};
+use crate::app::App;
 use crate::error::Result;
+use crate::monitoring::fault;
 use crate::record::{Db, Migration, Query, Schema, ToValue, Value};
 use crate::support::time::now;
 use std::collections::BTreeMap;
@@ -83,8 +85,7 @@ impl Reader {
         if reading.as_ref().is_some_and(|reading| !reading.task.is_finished()) {
             return Ok(());
         }
-        // Otherwise this would be most of the log.
-        let db = db.clone().with_query_logging(false);
+        let db = db.clone().quiet();
         let position = Position::now(&db).await?;
         let (hub, wake, shared, every) = (self.hub.clone(), self.wake.clone(), self.reading.clone(), self.every);
         let runtime = self.runtime.get().cloned().unwrap_or_else(Handle::current);
@@ -106,7 +107,7 @@ impl Reader {
                         drop(reading);
                         let problem = error.to_string();
                         if problem != last_problem {
-                            log::error!("[ActionCable] messages of other processes can't be read: {problem}");
+                            fault(App::of(&db).ok(), "cable", "[ActionCable] messages of other processes can't be read", &error);
                         }
                         last_problem = problem;
                         sleep(Duration::from_secs(1)).await;

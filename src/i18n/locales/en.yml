@@ -76,6 +76,7 @@ en:
       "429": "Too many requests. Please try again later."
       "500": "We're sorry, but something went wrong."
       "503": "We are down for maintenance. Please try again later."
+      unsupported_browser: Your browser is not supported. Please upgrade it to continue.
     messages:
       accepted: must be accepted
       blank: can't be blank

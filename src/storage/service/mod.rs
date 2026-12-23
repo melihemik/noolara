@@ -5,12 +5,14 @@ mod memory;
 mod mirror;
 #[cfg(feature = "s3")]
 mod s3;
+mod watched;
 
 pub use disk::Disk;
 pub use memory::Memory;
 pub(super) use mirror::Mirror;
 #[cfg(feature = "s3")]
 pub use s3::S3;
+pub(super) use watched::Watched;
 
 use crate::error::{Error, Result};
 use crate::http::Body;

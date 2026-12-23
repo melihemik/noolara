@@ -3,6 +3,7 @@
 use super::connection::{Command, End, Link, open};
 use crate::app::App;
 use crate::http::{Request, url};
+use crate::monitoring::fault;
 use actix_web::http::header::{HeaderValue, SEC_WEBSOCKET_PROTOCOL};
 use actix_web::{HttpRequest, HttpResponse, web};
 use actix_ws::{AggregatedMessage, AggregatedMessageStream, Session};
@@ -57,7 +58,7 @@ pub(crate) fn accept(app: &App, http: &HttpRequest, payload: web::Payload, reque
             Ok(c) => carry(open(c), session, messages, ending).await,
             // The client is going to try again.
             Err(error) => {
-                log::error!("[ActionCable] can't read the session of a new connection: {error}");
+                fault(Some(app), "cable", "[ActionCable] can't read the session of a new connection", &error);
                 let _ = session.close(None).await;
             }
         }

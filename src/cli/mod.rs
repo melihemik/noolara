@@ -322,7 +322,14 @@ pub async fn run(application: Application, mut args: Vec<String>) -> Result<()> 
     };
     init_logging(&application.config().log, &name);
     if let Some(task) = application.tasks().iter().find(|task| task.name == name).cloned() {
-        return in_app(application, |app| app.scope((task.run)(app.clone(), args))).await;
+        let run = |app: App| async move {
+            let work = async {
+                current::add_context("task", task.name.as_str().into());
+                (task.run)(app.clone(), args).await.inspect_err(|error| app.report(error, "task"))
+            };
+            app.scope(work).await
+        };
+        return in_app(application, run).await;
     }
     let command = command(&name).ok_or_else(|| unknown(&name, application.tasks()))?;
     if command.options.is_some() && args.iter().any(|arg| arg == "-h" || arg == "--help") {

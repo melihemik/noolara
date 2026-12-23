@@ -6,12 +6,13 @@ use crate::error::{Error, Result, catch_panic};
 use crate::http::freshness::{is_fresh, parse_http_date};
 use crate::http::url::{decode, host_of};
 use crate::http::{Body, Params, Request, Response, status_text};
+use crate::monitoring::{self, fault, milliseconds};
 use crate::routing::{Handler, handler};
 use crate::security::sha256_hex;
 use crate::support::current;
 use crate::view::PageRequest;
 use log::Level;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,12 @@ const USUAL_HEADERS: [(&str, &str); 5] = [
     ("x-permitted-cross-domain-policies", "none"),
     ("referrer-policy", "strict-origin-when-cross-origin"),
 ];
+
+/// What was asked, and what went wrong.
+struct Processed {
+    c: Context,
+    failure: Option<Error>,
+}
 
 /// Where the button on the page about pending migrations leads.
 pub(super) const MIGRATE_PATH: &str = "/noolara/migrate";
@@ -70,25 +77,45 @@ impl App {
         if early.is_none() {
             early = self.static_file(&request).await;
         }
-        let is_early = early.is_some();
-        let response = match early {
-            Some(response) => response,
-            None => self.process(request.clone(), readable).await,
+        let (response, processed) = match early {
+            Some(response) => (response, None),
+            None => {
+                let (response, processed) = self.process(request.clone(), readable).await;
+                (response, Some(processed))
+            }
         };
 
         let mut response = self.finish(&request, response);
         let elapsed = started.elapsed();
         response.set_header("x-runtime", format!("{:.6}", elapsed.as_secs_f64()));
-        if !is_early {
-            log::log!(
-                self.log_level(&request),
-                "Completed {} {} in {}",
-                response.status,
-                status_text(response.status),
-                current::summary(elapsed)
-            );
+        let Some(Processed { c, failure }) = processed else { return response };
+        let status = response.status;
+        log::log!(self.log_level(&request), "Completed {status} {} in {}", status_text(status), current::summary(elapsed));
+        if self.config().server.timing {
+            response.set_header("server-timing", timing(elapsed));
         }
+        if let Some(location) = response.location().filter(|_| response.is_redirect()) {
+            monitoring::publish("redirect_to.controller", Instant::now(), None, || json!({ "location": location, "status": status }));
+        }
+        monitoring::publish("process_action.controller", started, failure.as_ref(), || self.describe(&c, status));
         response
+    }
+
+    /// What those who watch the app are told about a request.
+    fn describe(&self, c: &Context, status: u16) -> Value {
+        let done = current::statistics();
+        json!({
+            "controller": c.controller_name(),
+            "action": c.action_name(),
+            "method": c.method(),
+            "path": c.path(),
+            "format": c.format().extension(),
+            "params": c.params().filtered(&self.config().security.filter_parameters),
+            "status": status,
+            "queries": done.queries,
+            "query_time": milliseconds(done.query_time),
+            "view_time": milliseconds(done.view_time),
+        })
     }
 
     /// Requests of load balancers would fill the log.
@@ -97,7 +124,7 @@ impl App {
     }
 
     /// Read the parameters, find the action and let it answer.
-    async fn process(&self, mut request: Arc<Request>, readable: Result<()>) -> Response {
+    async fn process(&self, mut request: Arc<Request>, readable: Result<()>) -> (Response, Processed) {
         let level = self.log_level(&request);
         let mut problem = readable.err();
         let is_file = self.storage().receives(&request);
@@ -121,7 +148,12 @@ impl App {
             None => self.find_action(&request, &mut params),
         };
         let c = Context::for_target(self.clone(), request, params, target);
+        for (key, value) in [("request_id", c.request_id()), ("method", c.method()), ("path", c.path())] {
+            current::add_context(key, value.into());
+        }
         if !c.action_name().is_empty() {
+            current::add_context("controller", c.controller_name().into());
+            current::add_context("action", c.action_name().into());
             log::log!(level, "Processing by {}#{} as {}", c.controller_name(), c.action_name(), c.format().extension().to_uppercase());
         }
         if !c.params().is_empty() {
@@ -132,7 +164,8 @@ impl App {
             Ok(()) => self.run_action(&c, action).await,
             Err(e) => Err(e),
         };
-        self.conclude(&c, result).await
+        let (response, failure) = self.conclude(&c, result).await;
+        (response, Processed { c, failure })
     }
 
     /// Do what comes before every action.
@@ -202,7 +235,7 @@ impl App {
     }
 
     /// What an action did to the session, cookies and headers only counts if it succeeded.
-    async fn conclude(&self, c: &Context, result: Result<Response>) -> Response {
+    async fn conclude(&self, c: &Context, result: Result<Response>) -> (Response, Option<Error>) {
         let result = match result {
             Err(Error::Halt(response)) => Ok(*response),
             result => result,
@@ -212,18 +245,22 @@ impl App {
             failed => failed,
         };
         let error = match result {
-            Ok(response) => return response,
+            Ok(response) => return (response, None),
             Err(error) => error,
         };
+        if error.status() >= 500 {
+            self.report(&error, "controller");
+        }
         c.discard_changes();
         if let Err(problem) = self.load_session(c).await {
             log::debug!("the page about the error has no session: {problem}");
         }
-        let page = self.error_response(c, error);
-        self.deliver(c, page).await.unwrap_or_else(|error| {
-            log::error!("the error page could not be sent: {error}");
+        let page = self.error_response(c, &error);
+        let page = self.deliver(c, page).await.unwrap_or_else(|error| {
+            fault(Some(self.clone()), "controller", "the error page could not be sent", &error);
             Response::text(status_text(500)).with_status(500)
-        })
+        });
+        (page, Some(error))
     }
 
     /// Add the session, cookies and headers of the context to a response.
@@ -333,6 +370,20 @@ fn revalidate(request: &Request, response: &mut Response) {
     if request.is_get() && response.status == 200 && is_fresh(request, response.header("etag"), modified) {
         response.status = 304;
     }
+}
+
+/// What browsers show in their developer tools: `total;dur=12.3, sql;dur=1.2;desc="4 queries"`.
+fn timing(elapsed: std::time::Duration) -> String {
+    let done = current::statistics();
+    let mut parts = vec![format!("total;dur={}", milliseconds(elapsed))];
+    if done.queries > 0 {
+        let queries = if done.queries == 1 { "query" } else { "queries" };
+        parts.push(format!("sql;dur={};desc=\"{} {queries}\"", milliseconds(done.query_time), done.queries));
+    }
+    if !done.view_time.is_zero() {
+        parts.push(format!("views;dur={}", milliseconds(done.view_time)));
+    }
+    parts.join(", ")
 }
 
 /// The parameters of the query string and of the body, as far as they can be read.

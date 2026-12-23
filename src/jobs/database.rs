@@ -82,8 +82,7 @@ impl Database {
             let cases = sql.iter().enumerate().map(|(rank, sql)| format!("WHEN {sql} THEN {rank}")).collect::<Vec<_>>().join(" ");
             due = due.filter(&sql.join(" OR "), params.clone()).order_sql(&format!("CASE {cases} END"), params);
         }
-        let columns =
-            "id, job_class, arguments, attempts, locale, time_zone, progress, locked_at, concurrency_key, concurrency_limit, occasion";
+        let columns = "id, job_class, queue, arguments, attempts, locale, time_zone, progress, locked_at, concurrency_key, concurrency_limit, occasion";
         let rows = due.order("priority, run_at, id").limit(limit as i64).select(columns).rows(&self.db).await?;
         let may_be_more = rows.len() == limit;
         let mut claimed = Vec::new();
@@ -124,6 +123,7 @@ impl Database {
         Ok(Some(Claimed {
             id,
             name: row.take("job_class")?,
+            queue: row.take("queue")?,
             arguments: row.take("arguments")?,
             region: locale.map(|locale| Region { locale, zone }),
             attempt: attempts + 1,

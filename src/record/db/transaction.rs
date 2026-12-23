@@ -6,7 +6,9 @@
 
 use super::Db;
 use super::driver::{Command, Reply, Tx};
+use crate::app::App;
 use crate::error::{Error, Result};
+use crate::monitoring::fault;
 use crate::record::key::LookupKey;
 use crate::record::{BoxFuture, ModelSchema, Value};
 use std::any::TypeId;
@@ -14,7 +16,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::OwnedMutexGuard;
 
 type Work<T> = Box<dyn FnOnce(Db, T) -> BoxFuture<'static, Result<()>> + Send>;
@@ -270,6 +272,7 @@ impl Db {
         if let Some(open) = self.open_transaction().filter(|transaction| !transaction.is_rehearsal) {
             return self.savepoint(&open, f).await;
         }
+        let started = Instant::now();
         let transaction = Arc::new(Transaction::begin(self, false).await?);
         let result = self.inside(&transaction, async { f(self.belonging_to(&transaction)).await }).await;
         let result = match result {
@@ -279,6 +282,10 @@ impl Db {
                 Err(e)
             }
         };
+        self.publish("transaction.record", started, result.as_ref().err(), |database| {
+            let outcome = if result.is_ok() { "commit" } else { "rollback" };
+            serde_json::json!({ "database": database, "outcome": outcome })
+        });
         let hooks = std::mem::take(&mut *transaction.hooks());
         match result {
             Ok(value) => self.run_hooks(hooks, true).await.map(|_| value),
@@ -389,7 +396,12 @@ impl Db {
                 _ => continue,
             };
             if let Err(e) = done.await {
-                log::error!("a hook failed after the {}: {e}", if is_committed { "commit" } else { "rollback" });
+                if is_committed {
+                    // The one who has opened the transaction gets it.
+                    log::error!("a hook failed after the commit: {e}");
+                } else {
+                    fault(App::of(self).ok(), "record", "a hook failed after the rollback", &e);
+                }
                 outcome = outcome.and(Err(Error::AfterCommit(Box::new(e))));
             }
         }

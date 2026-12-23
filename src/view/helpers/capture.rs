@@ -1,13 +1,17 @@
 //! Pages out of pieces: partials, content for the layout, cached fragments.
 
 use super::super::engine::RenderState;
-use super::super::tags::{block, class_names, error, html_of, is_nothing, json, safe, text_of};
+use super::super::tags::{self, block, class_names, error, html_of, is_nothing, safe, text_of};
 use super::super::value::{Struct, Unloaded, merge};
+use crate::monitoring;
 use crate::security::sha256_hex;
 use crate::support::escape_html;
 use chrono::Duration;
 use minijinja::value::{Kwargs, Rest, Value, ValueKind, from_args};
 use minijinja::{Environment, Error, ErrorKind, State};
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::time::Instant;
 
 pub(super) fn register(env: &mut Environment<'static>) {
     env.add_function("content_for", content_for);
@@ -141,7 +145,11 @@ pub(super) fn render(state: &State, args: Rest<Value>) -> Result<Value, Error> {
         let partial = name.map_or_else(|| find_for(state, &page, &what), |name| find(state, &page, name))?;
         let object = object.or_else(|| name.is_none().then(|| what.clone()));
         let item = object.map(|object| (variable_of(&partial), object)).into_iter().collect();
-        return render_one(&partial, item).map(safe);
+        let started = Instant::now();
+        let html = render_one(&partial, item);
+        let problem = html.as_ref().err().map(|problem| crate::Error::msg(problem.to_string()));
+        monitoring::publish("render_partial.view", started, problem.as_ref(), || json!({ "template": partial.file }));
+        return html.map(safe);
     };
 
     Unloaded::check(&collection)?;
@@ -149,8 +157,8 @@ pub(super) fn render(state: &State, args: Rest<Value>) -> Result<Value, Error> {
     let named = name.map(|name| find(state, &page, name)).transpose()?;
     let spacer = kwargs.get::<Option<String>>("spacer_template")?.map(|name| find(state, &page, &name)).transpose()?;
     let is_cached = kwargs.get::<Option<bool>>("cached")?.unwrap_or_default();
-    let size = items.len();
-    let mut pieces = Vec::with_capacity(size);
+    let (size, started) = (items.len(), Instant::now());
+    let (mut pieces, mut files) = (Vec::with_capacity(size), BTreeSet::new());
     for (index, item) in items.into_iter().enumerate() {
         let own;
         let partial = match &named {
@@ -160,6 +168,9 @@ pub(super) fn render(state: &State, args: Rest<Value>) -> Result<Value, Error> {
                 &own
             }
         };
+        if !files.contains(&partial.file) {
+            files.insert(partial.file.clone());
+        }
         let variable = variable_of(partial);
         let iteration = crate::context! { index, size, first => index == 0, last => index + 1 == size };
         let key = is_cached.then(|| {
@@ -174,6 +185,10 @@ pub(super) fn render(state: &State, args: Rest<Value>) -> Result<Value, Error> {
         Some(spacer) if size > 1 => page.render_template(&spacer.file, locals.iter().cloned().collect())?,
         _ => String::new(),
     };
+    if size > 0 {
+        let template = files.into_iter().collect::<Vec<_>>().join(", ");
+        monitoring::publish("render_collection.view", started, None, || json!({ "template": template, "count": size }));
+    }
     Ok(safe(pieces.join(&between)))
 }
 
@@ -184,7 +199,9 @@ fn cached(
     make: impl FnOnce() -> Result<String, Error>,
 ) -> Result<String, Error> {
     let (Some(key), Some(fragments)) = (key, &page.services.fragments) else { return make() };
-    if let Some(html) = fragments.get(&key) {
+    let (started, kept) = (Instant::now(), fragments.get(&key));
+    monitoring::publish("read_fragment.view", started, None, || json!({ "key": key, "hit": kept.is_some() }));
+    if let Some(html) = kept {
         return Ok(html.to_string());
     }
     let html = make()?;
@@ -214,7 +231,7 @@ fn key_of(value: &Value) -> Result<String, Error> {
             // Two lists must not have the same key: ["a", "b"] and ["a/b"].
             Ok(format!("{}-{}", keys.len(), &sha256_hex(keys.join("\0"))[..32]))
         }
-        ValueKind::Map => json(value).map(|text| sha256_hex(text)[..32].to_string()),
+        ValueKind::Map => tags::json(value).map(|text| sha256_hex(text)[..32].to_string()),
         _ => Ok(text_of(value)),
     }
 }

@@ -2,6 +2,7 @@
 //! it does there is undone.
 
 mod authentication;
+mod browsers;
 mod comments;
 mod posts;
 mod support;

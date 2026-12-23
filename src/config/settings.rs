@@ -25,6 +25,9 @@ pub struct ServerConfig {
     /// Proxies in front of the app, whose `X-Forwarded-*` headers are believed: addresses,
     /// networks such as `203.0.113.0/24`, or `private` for all private networks (the default).
     pub trusted_proxies: Vec<String>,
+    /// Tell browsers how much time the parts of an answer took, for their developer tools
+    /// (`config.server_timing`). On in development.
+    pub timing: bool,
     /// Serve the files in `public/` (`config.public_file_server.enabled`).
     pub static_files: bool,
     /// For how many seconds browsers may keep them without asking for a new version.
@@ -42,6 +45,7 @@ impl Default for ServerConfig {
             port: 3000,
             workers: std::thread::available_parallelism().map_or(1, |n| n.get()),
             trusted_proxies: vec!["private".into()],
+            timing: false,
             static_files: true,
             static_max_age: 0,
             compress: false,
@@ -201,7 +205,10 @@ pub struct SecurityConfig {
     /// Only report what the policy would forbid.
     pub content_security_policy_report_only: bool,
     /// Headers for all responses that don't have them (`config.action_dispatch.default_headers`).
-    /// They add to the usual ones; an empty value takes one of those away.
+    /// They add to the usual ones; an empty value takes one of those away. What pages may use, for
+    /// example, is up to `permissions-policy = "camera=(), geolocation=(self)"`
+    /// (`config.permissions_policy`), and an action that needs more says so with
+    /// `c.add_header("permissions-policy", "camera=(self)")`.
     pub headers: BTreeMap<String, String>,
 }
 

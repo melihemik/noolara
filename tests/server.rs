@@ -7,6 +7,7 @@ use md5::{Digest, Md5};
 use noolara::controller::Event;
 use noolara::prelude::*;
 use noolara::storage::FileInfo;
+use noolara::testing::TestClient;
 use serde_json::json;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -406,8 +407,12 @@ async fn streams_arrive_piece_by_piece() {
     stream.read_to_string(&mut seen).await.unwrap();
     assert!(seen.contains("2\n"));
 
-    let broken = String::from_utf8(server.exchange(b"GET /broken HTTP/1.1\r\nhost: localhost\r\n\r\n").await).unwrap();
+    let request = server.exchange(b"GET /broken HTTP/1.1\r\nhost: localhost\r\nx-request-id: 1234\r\n\r\n");
+    let (broken, errors) = TestClient::new(server.app.clone()).capture_errors(request).await;
+    let broken = String::from_utf8(broken).unwrap();
     assert!(broken.contains("start") && !broken.ends_with("0\r\n\r\n"), "clients can see that something is missing: {broken}");
+    assert_eq!((errors.len(), &errors[0]["message"], &errors[0]["source"]), (1, &json!("the source is gone"), &json!("controller")));
+    assert_eq!(errors[0]["context"], json!({ "request_id": "1234" }));
 }
 
 /// Files that browsers send to a service go there while they arrive.

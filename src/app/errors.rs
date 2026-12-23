@@ -5,6 +5,7 @@ use super::dispatch::{MIGRATE_PATH, filtered_path};
 use crate::controller::Context;
 use crate::error::Error;
 use crate::http::{Format, Response, status_text};
+use crate::monitoring::fault;
 use crate::support::{current, escape_html, humanize};
 use minijinja::context;
 use serde::Serialize;
@@ -16,7 +17,7 @@ const DEBUG_PAGE: &str = include_str!("debug_page.html");
 impl App {
     /// The answer to a request that failed: JSON for those who want that, and for everyone else a
     /// page. Details are only shown if `security.expose_detailed_errors` is on.
-    pub(super) fn error_response(&self, c: &Context, error: Error) -> Response {
+    pub(super) fn error_response(&self, c: &Context, error: &Error) -> Response {
         let status = error.status();
         match status {
             500.. => log::error!("{} ({status}): {error}", error.kind()),
@@ -24,15 +25,16 @@ impl App {
         }
         let is_detailed = self.config().security.expose_detailed_errors;
         let mut response = match wanted_format(c) {
-            Format::Json => error_as_json(&error, is_detailed),
-            Format::Html if is_detailed => self.debug_page(c, &error),
-            Format::Html => self.error_page(c, status),
+            Format::Json => error_as_json(error, is_detailed),
+            // Nothing is wrong with the app if a browser is too old.
+            Format::Html if is_detailed && !matches!(error, Error::UnsupportedBrowser(_)) => self.debug_page(c, error),
+            Format::Html => self.error_page(c, error),
             _ => {
                 let message = if is_detailed { Some(error.to_string()) } else { error.public_message() };
                 Response::text(message.unwrap_or_else(|| status_text(status).to_string()))
             }
         };
-        if let Error::MethodNotAllowed(_, methods) = &error {
+        if let Error::MethodNotAllowed(_, methods) = error {
             response.set_header("allow", methods.join(", "));
         }
         if status == 429
@@ -45,25 +47,19 @@ impl App {
 
     /// The page for visitors: `app/views/errors/404.html`, `public/404.tr.html` (for one
     /// language), `public/404.html` or a plain one.
-    fn error_page(&self, c: &Context, status: u16) -> Response {
-        let template = format!("errors/{status}");
-        if self.views().template_exists(&format!("{template}.html")) {
-            let layout = Some(self.config().views.default_layout.as_str()).filter(|layout| !layout.is_empty());
-            // The layout may need something that is missing now.
-            for layout in [layout, None] {
-                match self.views().render_for(c, &[Format::Html], &template, &context! { status }, layout) {
-                    Ok(page) => return Response::html(page.body),
-                    Err(e) => log::error!("{template} could not be shown: {e}"),
-                }
-            }
-        }
-        for name in [format!("public/{status}.{}.html", c.locale()), format!("public/{status}.html")] {
-            if let Ok(page) = std::fs::read_to_string(self.config().path(name)) {
-                return Response::html(page);
+    fn error_page(&self, c: &Context, error: &Error) -> Response {
+        let status = error.status();
+        // Nothing would help visitors less than to read that a page is "not acceptable".
+        let special =
+            matches!(error, Error::UnsupportedBrowser(_)).then(|| (format!("{status}-unsupported-browser"), "unsupported_browser"));
+        for name in special.iter().map(|(name, _)| name).chain([&status.to_string()]) {
+            if let Some(page) = self.own_error_page(c, name, status) {
+                return page;
             }
         }
         let title = status_text(status);
-        let message = self.i18n().t_or(&c.locale(), &format!("errors.pages.{status}"), title, &[]);
+        let key = special.map_or_else(|| status.to_string(), |(_, key)| key.into());
+        let message = self.i18n().t_or(&c.locale(), &format!("errors.pages.{key}"), title, &[]);
         Response::html(format!(
             "<!DOCTYPE html><html lang=\"{}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">\
              <title>{status} {title}</title><style>:root{{color-scheme:light dark}}body{{font-family:system-ui,sans-serif;text-align:center;\
@@ -71,6 +67,23 @@ impl App {
             escape_html(&c.locale()),
             escape_html(&message)
         ))
+    }
+
+    /// The page with this name, if the app has one.
+    fn own_error_page(&self, c: &Context, name: &str, status: u16) -> Option<Response> {
+        let template = format!("errors/{name}");
+        if self.views().template_exists(&format!("{template}.html")) {
+            let layout = Some(self.config().views.default_layout.as_str()).filter(|layout| !layout.is_empty());
+            // The layout may need something that is missing now.
+            for layout in [layout, None] {
+                match self.views().render_for(c, &[Format::Html], &template, &context! { status }, layout) {
+                    Ok(page) => return Some(Response::html(page.body)),
+                    Err(e) => fault(Some(self.clone()), "controller", format!("{template} could not be shown"), &e),
+                }
+            }
+        }
+        let files = [format!("public/{name}.{}.html", c.locale()), format!("public/{name}.html")];
+        files.iter().find_map(|file| std::fs::read_to_string(self.config().path(file)).ok()).map(Response::html)
     }
 
     /// The page for developers.

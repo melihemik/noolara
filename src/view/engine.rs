@@ -11,6 +11,7 @@ use crate::controller::Context;
 use crate::error::{Error, Result};
 use crate::http::Format;
 use crate::i18n::I18n;
+use crate::monitoring;
 use crate::routing::RouteTable;
 use crate::security::{MessageVerifier, sha256_hex};
 use crate::support::current::{self, Region};
@@ -20,6 +21,7 @@ use minijinja::value::{Object, Value, ValueKind};
 use minijinja::{AutoEscape, Environment, Output, State, UndefinedBehavior, escape_formatter};
 use regex::Regex;
 use serde::Serialize;
+use serde_json::json;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -440,10 +442,16 @@ impl ViewEngine {
     ) -> Result<Page> {
         let (file, format) = self.find(&page, template, formats)?;
         let page = Arc::new(page);
+        let render = |event: &'static str, file: &str, variables: Value| {
+            let started = Instant::now();
+            let body = page.render_template(file, variables).map_err(Error::from);
+            monitoring::publish(event, started, body.as_ref().err(), || json!({ "template": file }));
+            body
+        };
         // Messages of validations are made when a template asks for them.
         current::in_locale(&page.locale.clone(), || {
             let _ = page.base.set(merge([to_value(data), globals]));
-            let body = page.render_template(&file, Value::UNDEFINED)?;
+            let body = render("render_template.view", &file, Value::UNDEFINED)?;
 
             let has_layout = format == *layout_format && !page.templates.extends(&file);
             let Some(layout) = layout.filter(|_| has_layout) else { return Ok(Page { body, format }) };
@@ -456,7 +464,7 @@ impl ViewEngine {
                 return Err(Error::MissingTemplate(format!("{name}.{} in {}", layout_format.extension(), self.dir.display())));
             };
             let content = Value::from_safe_string(body);
-            let body = page.render_template(&file, crate::context! { content => content, r#yield => content })?;
+            let body = render("render_layout.view", &file, crate::context! { content => content, r#yield => content })?;
             Ok(Page { body, format })
         })
     }

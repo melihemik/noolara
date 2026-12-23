@@ -3,17 +3,19 @@
 use super::Layout;
 use crate::app::App;
 use crate::error::{Error, Result};
-use crate::http::{CookieOptions, Format, Params, Request, SetCookie, UploadedFile};
+use crate::http::{Browsers, CookieOptions, Format, Params, Request, SetCookie, UploadedFile};
+use crate::monitoring::{self, fault};
 use crate::record::{Db, Model};
 use crate::routing::{PathArgs, Route};
 use crate::support::current::{self, Region};
 use crate::support::time::{self, Tz};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 /// What changes while a request is answered, shared by all clones of a [`Context`].
 #[derive(Default)]
@@ -292,7 +294,7 @@ impl Context {
                 s.session.insert(key.to_string(), value);
                 s.session_changed = true;
             }
-            Err(e) => log::error!("could not keep {key:?} in the session: {e}"),
+            Err(e) => fault(Some(self.app.clone()), "controller", format!("could not keep {key:?} in the session"), &e.into()),
         }
     }
 
@@ -547,7 +549,7 @@ impl Context {
             Ok(count) => count,
             // The cache must not be able to stop the app.
             Err(error) => {
-                log::error!("[Cache] can't count for a rate limit: {error}");
+                crate::cache::go_on(&error, "a rate limit can't be counted");
                 return Ok(());
             }
         };
@@ -555,7 +557,45 @@ impl Context {
             return Ok(());
         }
         self.state().retry_after = Some(count.expires_in.unwrap_or(within).num_seconds().max(0) as u64 + 1);
+        monitoring::publish(
+            "rate_limit.controller",
+            Instant::now(),
+            None,
+            || json!({ "key": key, "limit": limit, "within": within.num_milliseconds(), "count": count.value }),
+        );
         Err(Error::TooManyRequests)
+    }
+
+    /// Let only browsers in that the app is made for (`allow_browser`), in a `before_action`:
+    ///
+    /// ```
+    /// use noolara::http::{Browser, Browsers};
+    /// # use noolara::prelude::*;
+    ///
+    /// # struct ApplicationController;
+    /// impl Controller for ApplicationController {
+    ///     async fn before_action(c: &mut Context) -> Result<()> {
+    ///         c.allow_browser(Browsers::modern().since(Browser::Safari, (16, 4)))
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// Programs, search engines and browsers that aren't known may do everything. The others get
+    /// `errors/406-unsupported-browser.html` or `public/406-unsupported-browser.html`, if there is
+    /// such a page, with the status 406.
+    pub fn allow_browser(&self, browsers: Browsers) -> Result<()> {
+        let user_agent = self.request.user_agent();
+        if browsers.allow(user_agent) {
+            return Ok(());
+        }
+        let (name, version) = self.request.browser().map(|(name, version)| (name.to_string(), version.to_string())).unwrap_or_default();
+        monitoring::publish(
+            "unsupported_browser.controller",
+            Instant::now(),
+            None,
+            || json!({ "browser": name, "version": version, "user_agent": user_agent }),
+        );
+        Err(Error::UnsupportedBrowser(format!("{name} {version}")))
     }
 
     // ----- URLs -----------------------------------------------------------

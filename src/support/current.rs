@@ -19,8 +19,10 @@
 //! see them.
 
 use crate::app::{App, AppInner};
+use crate::error::Error;
 use crate::i18n::I18n;
 use chrono_tz::Tz;
+use serde_json::{Map, Value};
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -43,13 +45,16 @@ pub(crate) struct Surroundings {
     pub i18n: Arc<I18n>,
     pub region: Region,
     pub id: Option<Arc<str>>,
+    /// What those who watch the app are told with everything that happens.
+    pub context: Map<String, Value>,
 }
 
 impl Default for Surroundings {
     /// Without an app, everything is in English and UTC.
     fn default() -> Self {
         static I18N: LazyLock<Arc<I18n>> = LazyLock::new(|| Arc::new(I18n::new("en")));
-        Surroundings { app: None, i18n: I18N.clone(), region: Region { locale: "en".into(), zone: Tz::UTC }, id: None }
+        let region = Region { locale: "en".into(), zone: Tz::UTC };
+        Surroundings { app: None, i18n: I18N.clone(), region, id: None, context: Map::new() }
     }
 }
 
@@ -61,6 +66,8 @@ struct Current {
     /// Whether it has changed something in a database that has replicas.
     has_written: bool,
     panicked_at: Option<(String, usize)>,
+    /// The last error that they were told about, although it goes on.
+    reported: Option<String>,
     values: HashMap<TypeId, Box<dyn Any + Send>>,
 }
 
@@ -72,6 +79,7 @@ impl Current {
             may_ask_replicas: false,
             has_written: false,
             panicked_at: None,
+            reported: None,
             values: HashMap::new(),
         }
     }
@@ -209,6 +217,24 @@ pub(crate) fn set_panic_location(file: String, line: usize) {
     with(|c| c.panicked_at = Some((file, line)));
 }
 
+/// See [`crate::monitoring::set_context`].
+pub(crate) fn add_context(key: &str, value: Value) {
+    with(|c| c.surroundings.context.insert(key.into(), value));
+}
+
+/// What is known about the request or job.
+pub(crate) fn context() -> Map<String, Value> {
+    with(|c| c.surroundings.context.clone()).unwrap_or_default()
+}
+
+pub(crate) fn set_reported(error: &Error) {
+    with(|c| c.reported = Some(error.to_string()));
+}
+
+pub(crate) fn was_reported(error: &Error) -> bool {
+    with(|c| c.reported.as_ref().is_some_and(|reported| *reported == error.to_string())).unwrap_or_default()
+}
+
 /// Keep a value, one for each type, until the request or job ends.
 pub fn set<T: Send + 'static>(value: T) {
     let kept = with(|c| c.values.insert(TypeId::of::<T>(), Box::new(value)));
@@ -229,8 +255,8 @@ pub fn take<T: 'static>() -> Option<T> {
 
 /// The application's translations and the current locale; built-in English outside of a request.
 pub(crate) fn translations() -> (Arc<I18n>, String) {
-    let Surroundings { i18n, region, .. } = surroundings();
-    (i18n, region.locale)
+    let of = |known: &Surroundings| (known.i18n.clone(), known.region.locale.clone());
+    with(|c| of(&c.surroundings)).unwrap_or_else(|| of(&surroundings()))
 }
 
 /// The language of the current request or job.
@@ -245,7 +271,7 @@ pub fn zone() -> Tz {
 
 /// Both, for work that goes on elsewhere.
 pub(crate) fn region() -> Region {
-    surroundings().region
+    region_here().unwrap_or_else(|| surroundings().region)
 }
 
 /// The same, or none outside of requests and jobs.

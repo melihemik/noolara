@@ -11,13 +11,16 @@ use super::variation::Variation;
 use crate::app::App;
 use crate::config::StorageConfig;
 use crate::error::{Error, Result};
+use crate::monitoring;
 use crate::record::{Db, Id, Model, Record};
 use crate::security::sha256_hex;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use noolara_macros::Model;
+use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 use tokio::sync::Semaphore;
 
 /// The images that there can be variants of.
@@ -249,7 +252,15 @@ impl Storage {
         // It needs memory for all of the image, so the next one has to wait before that.
         let seat = self.workshop.seats.acquire().await.map_err(|_| Error::msg("the app has ended"))?;
         let image = self.download(blob).await?;
-        let made = transform(image, &blob.content_type, variant.variation, u64::from(self.config.max_megapixels) * 1_000_000).await?;
+        let (started, max_pixels) = (Instant::now(), u64::from(self.config.max_megapixels) * 1_000_000);
+        let made = transform(image, &blob.content_type, variant.variation, max_pixels).await;
+        monitoring::publish(
+            "transform.storage",
+            started,
+            made.as_ref().err(),
+            || json!({ "key": blob.key, "variation": variant.variation }),
+        );
+        let made = made?;
         drop(seat);
 
         let mut file = Attachable::new(&variant.filename(), made.content);

@@ -76,6 +76,7 @@ tr:
       "429": "Çok fazla istek gönderdiniz. Lütfen daha sonra yeniden deneyin."
       "500": "Üzgünüz, bir şeyler ters gitti."
       "503": "Şu anda bakım yapıyoruz. Lütfen daha sonra yeniden deneyin."
+      unsupported_browser: Tarayıcınız desteklenmiyor. Devam etmek için lütfen güncelleyin.
     messages:
       accepted: kabul edilmelidir
       blank: boş bırakılamaz

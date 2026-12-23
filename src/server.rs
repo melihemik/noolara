@@ -5,6 +5,7 @@ use crate::app::App;
 use crate::cable;
 use crate::error::{Error, Result};
 use crate::http::{Body, Request, Response};
+use crate::monitoring::ErrorReport;
 use actix_web::body::{BodyStream, SizedStream};
 use actix_web::dev::ServerHandle;
 use actix_web::http::StatusCode;
@@ -187,6 +188,7 @@ fn to_http(app: &App, mut response: Response, method: &str) -> HttpResponse {
     }
     let mut http = HttpResponse::build(StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR));
     let size = response.header("content-length").and_then(|size| size.parse::<u64>().ok());
+    let id = response.header("x-request-id").map(String::from);
     for (name, value) in response.headers.iter().filter(|(name, _)| name != "content-length") {
         append_header(&mut http, name, value);
     }
@@ -209,7 +211,13 @@ fn to_http(app: &App, mut response: Response, method: &str) -> HttpResponse {
         Err((size, chunks)) => {
             let ending = app.ending();
             let chunks = chunks.take_until(async move { if is_endless { ending.await } else { pending().await } });
-            let chunks = chunks.map(|chunk| chunk.inspect_err(|e| log::error!("a response broke off: {e}")));
+            let app = app.clone();
+            let chunks = chunks.map(move |chunk| {
+                chunk.inspect_err(|error| {
+                    log::error!("a response broke off: {error}");
+                    ErrorReport::unhandled(error, "controller").with("request_id", &id).tell_about(&app);
+                })
+            });
             match size {
                 Some(size) => http.body(SizedStream::new(size, chunks)),
                 None => http.body(BodyStream::new(chunks)),

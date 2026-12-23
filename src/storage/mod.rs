@@ -236,7 +236,7 @@ use bytes::Bytes;
 use chrono::Duration;
 use identify::HEAD;
 use records::home;
-use service::{Mirror, SharedService};
+use service::{Mirror, SharedService, Watched};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Weak};
@@ -282,7 +282,7 @@ impl Setup<'_> {
 
     fn set_up(&mut self, name: &str) -> Result<SharedService, String> {
         let disk = |root: &str| shared(Disk::new(self.config.path(root)));
-        Ok(match self.config.storage.services.get(name) {
+        let service = match self.config.storage.services.get(name) {
             Some(ServiceConfig::Disk { root }) => disk(root),
             Some(ServiceConfig::Memory) => shared(Memory::default()),
             #[cfg(feature = "s3")]
@@ -293,12 +293,19 @@ impl Setup<'_> {
             Some(ServiceConfig::S3(_)) => return Err(format!("the storage service {name:?} needs the feature `s3` of noolara")),
             Some(ServiceConfig::Mirror { primary, mirrors }) => {
                 let primary = self.service(primary)?;
-                shared(Mirror { primary, mirrors: mirrors.iter().map(|name| self.service(name)).collect::<Result<_, _>>()? })
+                let mirrors = mirrors.iter().map(|name| self.service(name)).collect::<Result<_, _>>()?;
+                // It does nothing itself, and one hears about the others.
+                return Ok(shared(Mirror { primary, mirrors }));
             }
             None if name == "local" => disk(&self.config.storage.root),
             None => return Err(unknown(name)),
-        })
+        };
+        Ok(watched(name, service))
     }
+}
+
+fn watched(name: &str, service: SharedService) -> SharedService {
+    shared(Watched { name: name.into(), service })
 }
 
 fn unknown(name: &str) -> String {
@@ -307,7 +314,7 @@ fn unknown(name: &str) -> String {
 
 impl Storage {
     pub(crate) fn new(config: &Config, registered: Registered) -> Result<Storage> {
-        let done = registered.into_iter().map(|(name, service)| (name, Ok(service))).collect();
+        let done = registered.into_iter().map(|(name, service)| (name.clone(), Ok(watched(&name, service)))).collect();
         let mut setup = Setup { config, done, open: Vec::new() };
         for name in config.storage.services.keys().map(String::as_str).chain(["local"]) {
             let _ = setup.service(name);

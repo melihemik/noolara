@@ -2,6 +2,7 @@
 //! whole request pipeline can be exercised without a socket (see [`crate::testing`]).
 
 pub mod body;
+mod browser;
 pub mod cookies;
 pub(crate) mod file;
 pub mod format;
@@ -15,6 +16,7 @@ mod upload;
 pub mod url;
 
 pub use body::Body;
+pub use browser::{Browser, Browsers, Version};
 pub use cookies::{CookieOptions, SameSite, SetCookie};
 pub use format::Format;
 pub use params::{Param, Params, Permit};

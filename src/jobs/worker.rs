@@ -1,11 +1,13 @@
 //! Doing jobs, several at the same time, until there is a reason to stop.
 
+use super::performance::Performance;
 use super::progress::Progress;
 use super::queue::{Claimed, NewJob, Outcome, Queues, Store};
 use super::schedule::Schedule;
 use super::{Job, JobSystem, Retry};
 use crate::app::{App, AppInner};
 use crate::error::{Error, Result, catch_panic};
+use crate::monitoring::fault;
 use crate::support::time::now;
 use crate::support::{current, secure_random_hex};
 use chrono::{DateTime, Utc};
@@ -98,7 +100,7 @@ impl Worker {
                     // It wouldn't help to say the same over and over again.
                     let problem = e.to_string();
                     if problem != last_problem {
-                        log::error!("Jobs can't be fetched: {problem}");
+                        fault(App::upgrade(&self.app), "jobs", "Jobs can't be fetched", &e);
                     }
                     last_problem = problem;
                     self.poll.max(Duration::from_secs(5))
@@ -121,17 +123,16 @@ impl Worker {
         let app = App::upgrade(&self.app).ok_or_else(|| Error::msg("the app has ended"))?;
         let mut store = app.jobs().store()?;
         if let Store::Database(database) = &mut store {
-            // Looking for jobs several times per second would fill the log.
-            database.db = database.db.clone().with_query_logging(false);
+            database.db = database.db.clone().quiet();
         }
         Ok((app, store))
     }
 
     async fn clean(&self) {
-        if let Ok((_, Store::Database(database))) = self.store()
+        if let Ok((app, Store::Database(database))) = self.store()
             && let Err(e) = database.clear_finished(false).await
         {
-            log::error!("Finished jobs can't be removed: {e}");
+            fault(Some(app), "jobs", "Finished jobs can't be removed", &e);
         }
     }
 
@@ -179,10 +180,10 @@ impl Worker {
         log::warn!("{} jobs didn't end in time", running.len());
         // It takes until they wait for something, which may be never.
         let _ = timeout(Duration::from_secs(1), running.shutdown()).await;
-        if let Ok((_, Store::Database(database))) = self.store()
+        if let Ok((app, Store::Database(database))) = self.store()
             && let Err(e) = database.release(&self.name).await
         {
-            log::error!("Jobs can't be left to others before a few minutes have passed: {e}");
+            fault(Some(app), "jobs", "Jobs can't be left to others before a few minutes have passed", &e);
         }
     }
 
@@ -202,7 +203,7 @@ impl Worker {
                 let Some(time) = next.filter(|time| *time <= now()) else { continue };
                 *next = recurring.schedule.after(now(), zone);
                 if let Err(e) = app.jobs().push(vec![recurring.at(time)]).await {
-                    log::error!("The recurring job {} can't be enqueued: {e}", recurring.job.name);
+                    fault(Some(app.clone()), "jobs", format!("The recurring job {} can't be enqueued", recurring.job.name), &e);
                 }
             }
         }
@@ -220,9 +221,10 @@ async fn perform(app: App, store: Store, worker: Arc<str>, job: Claimed, stop: w
     let progress = Progress::new(store.clone(), worker.clone(), job.id, job.attempt, job.progress.as_deref(), stop);
     let work = async {
         current::set(progress.clone());
+        let performance = Performance::begin(&job.name, Some(job.id), &job.queue, job.attempt).is_context();
         let started = Instant::now();
         log::info!("Performing {label}{}", if job.attempt > 1 { format!(", attempt {}", job.attempt) } else { String::new() });
-        let outcome = attempt(&app, &job, &progress).await;
+        let (outcome, error) = attempt(&app, &job, &progress).await;
         match &outcome {
             Outcome::Done => log::info!("Performed {label} in {}", current::summary(started.elapsed())),
             Outcome::Discarded(error) => log::warn!("{label} is given up: {error}"),
@@ -232,6 +234,10 @@ async fn perform(app: App, store: Store, worker: Arc<str>, job: Claimed, stop: w
             Outcome::Failed(error) => log::error!("{label} failed for good after {}: {error}", attempts(job.attempt)),
             Outcome::Interrupted => log::info!("{label} is interrupted and will go on later"),
         }
+        if let (Outcome::Failed(_), Some(error)) = (&outcome, &error) {
+            app.report(error, "jobs");
+        }
+        performance.end(&app, outcome.name(), error.as_ref());
         outcome
     };
     let outcome = app.scope_for(Some(label.as_str().into()), job.region.clone(), work).await;
@@ -240,7 +246,7 @@ async fn perform(app: App, store: Store, worker: Arc<str>, job: Claimed, stop: w
     let mut pause = Duration::from_millis(100);
     while let Err(e) = store.finish(&worker, &job, outcome.clone(), kept.clone()).await {
         if pause > Duration::from_secs(5) {
-            return log::error!("The outcome of {label} can't be saved, so it will run again: {e}");
+            return fault(Some(app), "jobs", format!("The outcome of {label} can't be saved, so it will run again"), &e);
         }
         sleep(pause).await;
         pause *= 3;
@@ -251,24 +257,26 @@ fn attempts(count: u32) -> String {
     if count == 1 { "1 attempt".into() } else { format!("{count} attempts") }
 }
 
-async fn attempt(app: &App, job: &Claimed, progress: &Progress) -> Outcome {
+/// How it went, and what went wrong.
+async fn attempt(app: &App, job: &Claimed, progress: &Progress) -> (Outcome, Option<Error>) {
+    let failed = |error: Error| (Outcome::Failed(error.to_string()), Some(error));
     let known = match app.jobs().job_type(&job.name) {
         Ok(known) => known,
-        Err(e) => return Outcome::Failed(e.to_string()),
+        Err(e) => return failed(e),
     };
     if job.was_lost && job.attempt > known.max_attempts {
-        return Outcome::Failed("the process that ran it has vanished every time".into());
+        return failed(Error::msg("the process that ran it has vanished every time"));
     }
     let work = match (known.perform)(app.clone(), &job.arguments) {
         Ok(work) => work,
-        Err(e) => return Outcome::Failed(format!("its arguments can't be read: {e}")),
+        Err(e) => return failed(Error::msg(format!("its arguments can't be read: {e}"))),
     };
     match catch_panic(work).await {
-        Ok(()) => Outcome::Done,
-        Err(_) if progress.is_interrupted() => Outcome::Interrupted,
+        Ok(()) => (Outcome::Done, None),
+        Err(_) if progress.is_interrupted() => (Outcome::Interrupted, None),
         Err(error) => {
             let retry = catch_unwind(AssertUnwindSafe(|| (known.after_failure)(&error, job.attempt)));
-            retry.unwrap_or(Retry::Never).outcome(&error)
+            (retry.unwrap_or(Retry::Never).outcome(&error), Some(error))
         }
     }
 }

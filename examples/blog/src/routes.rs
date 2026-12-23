@@ -6,6 +6,9 @@ pub fn draw(r: &mut Router) {
     // For load balancers and monitoring: 200 if the app works.
     r.health_check("/up");
 
+    // Makes the site an app that can be installed, with the files in app/views/pwa.
+    r.pwa();
+
     r.controller::<ApplicationController>(|r| {
         r.controller::<PostsController>(|r| {
             r.root(PostsController::index);

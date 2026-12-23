@@ -43,7 +43,7 @@ impl DatabaseStore {
     fn with_table(db: &Db, table: &'static str, max_bytes: Option<u64>) -> Self {
         let cleaning = Cleaning::new(std::time::Duration::from_secs(60), max_bytes.map_or(u64::MAX, |max| max / 8));
         // The log would show values that may be private, and replicas don't know the newest ones.
-        DatabaseStore { db: db.unnoticed().with_query_logging(false), table, max_bytes, cleaning: Arc::new(cleaning) }
+        DatabaseStore { db: db.unnoticed().quiet(), table, max_bytes, cleaning: Arc::new(cleaning) }
     }
 
     fn entries(&self) -> Query<()> {

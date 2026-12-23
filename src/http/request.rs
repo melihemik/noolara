@@ -1,6 +1,7 @@
 //! An owned HTTP request.
 
 use super::body::Body;
+use super::browser::{Browser, Version, browser_of};
 use super::cookies::parse_cookie_header;
 use super::format::{Format, accepted};
 use super::params::Params;
@@ -94,6 +95,12 @@ impl Request {
 
     pub fn user_agent(&self) -> &str {
         self.header("user-agent").unwrap_or("")
+    }
+
+    /// The browser and its version, as far as the `User-Agent` header can be trusted. `None` for
+    /// programs, for search engines and for everything that nobody knows.
+    pub fn browser(&self) -> Option<(Browser, Version)> {
+        browser_of(self.user_agent())
     }
 
     /// Where the request came from, if the browser says so.

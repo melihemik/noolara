@@ -50,6 +50,7 @@ use crate::error::{Error, Result};
 use crate::http::Response;
 use crate::http::network::TrustedProxies;
 use crate::i18n::I18n;
+use crate::monitoring::Watchers;
 use crate::record::{Db, Migration, Migrator};
 use crate::routing::{BoxFuture, Handler, RouteTable};
 use crate::security::{KeyGenerator, MessageEncryptor, MessageVerifier};
@@ -109,6 +110,7 @@ pub(crate) struct AppInner {
     mailer: crate::mailer::Mailer,
     cable: crate::cable::Cable,
     storage: crate::storage::Storage,
+    watchers: Watchers,
     /// Whether the server has been asked to stop.
     ending: watch::Sender<bool>,
     clock: Clock,
@@ -198,6 +200,10 @@ impl App {
 
     pub fn migrations(&self) -> &[Box<dyn Migration>] {
         self.0.migrations.get(PRIMARY).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn watchers(&self) -> &Watchers {
+        &self.0.watchers
     }
 
     pub(crate) fn trusted_proxies(&self) -> &TrustedProxies {
@@ -295,7 +301,8 @@ impl App {
     }
 
     /// Run something with the application's translations, [`App::current`] and room for values in
-    /// [`current`], as requests and jobs do.
+    /// [`current`], as requests and jobs do. What is started by a request still belongs to it for
+    /// the log and for those who [watch](crate::monitoring) the app.
     ///
     /// ```no_run
     /// # use noolara::prelude::*;
@@ -305,7 +312,7 @@ impl App {
     /// # }
     /// ```
     pub fn scope<F: Future>(&self, future: F) -> impl Future<Output = F::Output> + use<F> {
-        self.scope_for(current::id(), None, future)
+        current::scope_with(current::Surroundings { id: current::id(), context: current::context(), ..self.surroundings() }, future)
     }
 
     pub(crate) fn scope_for<F: Future>(
@@ -321,7 +328,7 @@ impl App {
 
     /// What requests and jobs start with.
     pub(crate) fn surroundings(&self) -> current::Surroundings {
-        current::Surroundings { app: Some(self.clone()), i18n: self.0.i18n.clone(), region: self.region(), id: None }
+        current::Surroundings { app: Some(self.clone()), i18n: self.0.i18n.clone(), region: self.region(), ..Default::default() }
     }
 
     /// The language and time zone of those who haven't chosen any.

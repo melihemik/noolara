@@ -2,6 +2,7 @@
 //! forged requests, formats and errors.
 
 use noolara::controller::Event;
+use noolara::http::Browsers;
 use noolara::prelude::*;
 use noolara::testing::{TestClient, TestResponse};
 use std::path::Path;
@@ -407,6 +408,91 @@ async fn error_pages() {
     // Requests that can't be read.
     let broken = Request::new("POST", "/broken/form").with_header("content-type", "application/json").with_body("{");
     site.request(broken).await.assert_status(400);
+}
+
+const OLD_FIREFOX: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:115.0) Gecko/20100101 Firefox/115.0";
+const NEW_FIREFOX: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
+
+/// Lets nobody in with an old browser.
+struct ModernController;
+
+impl Controller for ModernController {
+    async fn before_action(c: &mut Context) -> noolara::Result<()> {
+        if let Some(locale) = c.param("locale") {
+            c.set_locale(&locale);
+        }
+        c.allow_browser(Browsers::modern())
+    }
+}
+
+impl ModernController {
+    async fn show(c: Context) -> noolara::Result<Response> {
+        let (browser, version) = c.request().browser().unzip();
+        Ok(Response::text(format!("{browser:?} {}", version.map(|version| version.to_string()).unwrap_or_default())))
+    }
+}
+
+#[tokio::test]
+async fn old_browsers() {
+    let routes = |r: &mut Router| r.controller::<ModernController>(|r| _ = r.get("/show", ModernController::show));
+    let site = site(&[], |_| {}, routes).await;
+    let visit = |path: &'static str, browser: &'static str| {
+        let site = &site;
+        async move { site.send("GET", path, &[("user-agent", browser)]).await }
+    };
+    assert_eq!(visit("/show", NEW_FIREFOX).await.assert_ok().body, "Some(Firefox) 128.0");
+    assert_eq!(visit("/show", "curl/8.5.0").await.assert_ok().body, "None ");
+    site.get("/show").await.assert_ok();
+
+    // Without a page of the app's own.
+    let (page, events) = site.capture_events("unsupported_browser.controller", visit("/show", OLD_FIREFOX)).await;
+    page.assert_status(406).assert_contains("Your browser is not supported.");
+    assert_eq!(events[0].payload, json!({ "browser": "Firefox", "version": "115.0", "user_agent": OLD_FIREFOX }));
+    visit("/show?locale=tr", OLD_FIREFOX).await.assert_status(406).assert_contains("Tarayıcınız desteklenmiyor.");
+    let as_json = [("user-agent", OLD_FIREFOX), ("accept", "application/json")];
+    let answer: serde_json::Value = site.send("GET", "/show", &as_json).await.assert_status(406).json();
+    let message = "This browser is not supported: Firefox 115.0";
+    assert_eq!(answer, json!({ "status": 406, "error": "Not Acceptable", "message": message }));
+
+    site.write("public/406.html", "nothing suitable");
+    assert_eq!(visit("/show", OLD_FIREFOX).await.assert_status(406).body, "nothing suitable");
+    site.write("public/406-unsupported-browser.html", "please upgrade");
+    site.write("public/406-unsupported-browser.tr.html", "lütfen güncelleyin");
+    assert_eq!(visit("/show", OLD_FIREFOX).await.assert_status(406).body, "please upgrade");
+    assert_eq!(visit("/show?locale=tr", OLD_FIREFOX).await.assert_status(406).body, "lütfen güncelleyin");
+    site.write("app/views/errors/406-unsupported-browser.html", "too old for {{ current_path }}");
+    assert_eq!(visit("/show", OLD_FIREFOX).await.assert_status(406).body, "too old for /show");
+
+    // Developers see what others see too, because there is nothing to repair.
+    let site = self::site(&[], |config| config.security.expose_detailed_errors = true, routes).await;
+    let page = site.send("GET", "/show", &[("user-agent", OLD_FIREFOX)]).await.assert_status(406);
+    page.assert_contains("Your browser is not supported.").assert_not_contains("Request ID");
+}
+
+/// With the files that new applications get.
+#[tokio::test]
+async fn a_site_to_install() {
+    let files = [
+        ("app/views/pwa/manifest.json", include_str!("../src/generators/templates/app/app/views/pwa/manifest.json.tt")),
+        ("app/views/pwa/service-worker.js", include_str!("../src/generators/templates/app/app/views/pwa/service-worker.js.tt")),
+        ("app/views/layouts/application.html", "<main>{{ content }}</main>"),
+        ("app/views/page.html", "{{ pwa_manifest_path() }} {{ pwa_service_worker_path() }} {{ shop_pwa_manifest_path() }}"),
+    ];
+    let configure = |config: &mut Config| config.app_name = "Tim's \"Shop\"".into();
+    let site = site(&files, configure, |r| {
+        r.pwa();
+        r.namespace("shop", |r| r.pwa());
+        r.get("/page", |c: Context| async move { c.render("page", ()) });
+    })
+    .await;
+    assert_eq!(site.get("/page").await.body, "<main>/manifest.json /service-worker.js /shop/manifest.json</main>");
+    for path in ["/manifest.json", "/shop/manifest.json"] {
+        let manifest = site.get(path).await.assert_ok().assert_header("content-type", "application/manifest+json");
+        let manifest: serde_json::Value = manifest.json();
+        assert_eq!((&manifest["name"], &manifest["lang"]), (&json!("Tim's \"Shop\""), &json!("en")));
+    }
+    let script = site.get("/service-worker.js").await.assert_ok().assert_header("content-type", "text/javascript; charset=utf-8");
+    script.assert_contains("addEventListener(\"push\"").assert_not_contains("<main>");
 }
 
 #[tokio::test]

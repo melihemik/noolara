@@ -7,7 +7,7 @@ use super::{Condition, Handler, Route, RouteTable, handler};
 use crate::controller::{Context, Controller, Layout, modules_of_controllers, settle, wrap_action};
 use crate::error::{Error, Result};
 use crate::http::url::encode_segment;
-use crate::http::{Request, Response};
+use crate::http::{Format, Request, Response};
 use crate::support::{parameterize_with, transliterate};
 use std::any::TypeId;
 use std::collections::{HashMap, HashSet};
@@ -489,6 +489,27 @@ impl Router {
             Ok(Response::html("<!DOCTYPE html><html><body style=\"background-color: green\"></body></html>"))
         });
         self.add("GET", path, check, ("noolara/health", "show"), Some("health_check".into()))
+    }
+
+    /// The files that make a site an app that can be installed and can show notifications
+    /// (`rails/pwa#manifest`, `rails/pwa#service_worker`): `app/views/pwa/manifest.json` at
+    /// `/manifest.json`, and `app/views/pwa/service-worker.js` at `/service-worker.js`.
+    ///
+    /// The layout has to mention the first with
+    /// `<link rel="manifest" href="{{ pwa_manifest_path() }}">`, and a script of a page the second
+    /// with `navigator.serviceWorker.register("/service-worker.js")`. Browsers ask for the manifest
+    /// without cookies, so this doesn't belong into a controller that wants people to sign in.
+    pub fn pwa(&mut self) {
+        let mut add = |path: &str, action: &'static str, template: &'static str, format: Format, mime: &'static str| {
+            let show = handler(move |c: Context| {
+                let page = c.app().views().render_for(&c, std::slice::from_ref(&format), template, &(), None);
+                async move { Ok(Response::html(page?.body).with_content_type(mime)) }
+            });
+            let name = format!("{}pwa_{action}", self.frame().prefix);
+            self.add("GET", path, show, ("noolara/pwa", action), Some(name));
+        };
+        add("/manifest.json", "manifest", "pwa/manifest", Format::Json, "application/manifest+json");
+        add("/service-worker.js", "service_worker", "pwa/service-worker", Format::Other("js".into()), "text/javascript; charset=utf-8");
     }
 
     /// A helper for a URL that has no route here (`direct :docs do ... end`).

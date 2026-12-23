@@ -31,6 +31,7 @@ pub(crate) struct NewJob {
 pub(super) struct Claimed {
     pub id: i64,
     pub name: String,
+    pub queue: String,
     pub arguments: String,
     pub region: Option<Region>,
     /// Counts this one.
@@ -54,6 +55,18 @@ pub(super) enum Outcome {
     Failed(String),
     /// The worker has to stop. Another one takes the job as if nothing had happened.
     Interrupted,
+}
+
+impl Outcome {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Outcome::Done => "done",
+            Outcome::Discarded(_) => "discarded",
+            Outcome::Retry { .. } => "retry",
+            Outcome::Failed(_) => "failed",
+            Outcome::Interrupted => "interrupted",
+        }
+    }
 }
 
 /// How many jobs there are.

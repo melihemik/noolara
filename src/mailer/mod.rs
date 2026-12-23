@@ -85,6 +85,7 @@ use crate::app::{App, AppInner};
 use crate::config::{Config, MailerConfig};
 use crate::error::{Error, Result};
 use crate::jobs::{Job, Retry};
+use crate::monitoring;
 use crate::routing::BoxFuture;
 use crate::support::time::now;
 use crate::support::{current, humanize};
@@ -94,6 +95,7 @@ use message::{Message, new_message_id};
 use minijinja::value::ValueKind;
 use preview::Preview;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use smtp::Smtp;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -250,16 +252,29 @@ impl Mailer {
             return Ok(());
         };
         let message = Message::new(&mail, now())?;
-        match self.delivery_method() {
-            DeliveryMethod::Test => lock(&self.deliveries).push(mail.clone()),
-            DeliveryMethod::Log => log::info!("{mail}"),
-            DeliveryMethod::File => self.append_to_files(&message).await?,
-            DeliveryMethod::Smtp => self.smtp()?.send(&message).await?,
-            DeliveryMethod::Custom => self.hooks.delivery.as_ref().ok_or_else(no_delivery)?(mail.clone()).await?,
+        let delivered = self.hand_over(&mail, &message).await;
+        if let Ok(app) = self.app() {
+            let Mail { subject, from, to, cc, bcc, message_id, .. } = &mail;
+            monitoring::publish_in(&app, "deliver.mailer", started, delivered.as_ref().err(), || {
+                json!({ "subject": subject, "from": from, "to": to, "cc": cc, "bcc": bcc, "message_id": message_id,
+                        "delivery_method": self.delivery_method() })
+            });
         }
+        delivered?;
         let recipients: Vec<String> = message.recipients.iter().map(Address::mailbox).collect();
         log::info!("Delivered mail {subject:?} to {} ({:.1}ms)", recipients.join(", "), started.elapsed().as_secs_f64() * 1000.0);
         self.hooks.observers.iter().for_each(|observe| observe(&mail));
+        Ok(())
+    }
+
+    async fn hand_over(&self, mail: &Mail, message: &Message) -> Result<()> {
+        match self.delivery_method() {
+            DeliveryMethod::Test => lock(&self.deliveries).push(mail.clone()),
+            DeliveryMethod::Log => log::info!("{mail}"),
+            DeliveryMethod::File => self.append_to_files(message).await?,
+            DeliveryMethod::Smtp => self.smtp()?.send(message).await?,
+            DeliveryMethod::Custom => self.hooks.delivery.as_ref().ok_or_else(no_delivery)?(mail.clone()).await?,
+        }
         Ok(())
     }
 

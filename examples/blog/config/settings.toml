@@ -13,3 +13,9 @@ available_locales = ["en", "tr"]
 
 [mailer]
 default_from = "Blog <hello@example.com>"
+
+# What pages may load, and what they may use. Scripts and styles inside of a page need the attribute
+# nonce="{{ csp_nonce() }}" then.
+[security]
+content_security_policy = "default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'nonce-{nonce}'; object-src 'none'"
+headers = { permissions-policy = "camera=(), geolocation=(), microphone=()" }

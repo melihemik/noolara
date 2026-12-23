@@ -112,6 +112,8 @@ fn env_defaults(env: Environment) -> toml::Value {
         // through its visitor's browser by pointing their own name to it.
         Environment::Development => {
             r#"
+            [server]
+            timing = true
             [database]
             url = "sqlite://db/development.sqlite3"
             log_queries = true

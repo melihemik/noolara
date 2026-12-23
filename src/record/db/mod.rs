@@ -100,6 +100,7 @@ use super::encryption::Encryption;
 use super::value::{FromValue, Value};
 use crate::app::{App, AppInner};
 use crate::error::{Error, Result};
+use crate::monitoring;
 use crate::support::current;
 use driver::{Command, Pool, Reply};
 use replicas::{Replicas, Role, is_question};
@@ -120,6 +121,8 @@ pub struct Db {
     dialect: Dialect,
     url: Arc<str>,
     log_queries: bool,
+    /// Whether nobody hears about its statements.
+    is_quiet: bool,
     owner: Arc<Mutex<Owner>>,
 }
 
@@ -127,6 +130,8 @@ pub struct Db {
 #[derive(Default)]
 struct Owner {
     app: Weak<AppInner>,
+    /// What the app calls it: `primary` for the main one.
+    name: String,
     encryption: Option<Arc<Encryption>>,
 }
 
@@ -193,6 +198,7 @@ impl Db {
             dialect,
             url: url.into(),
             log_queries: false,
+            is_quiet: false,
             owner: Arc::default(),
         })
     }
@@ -230,6 +236,12 @@ impl Db {
         Self::connect("sqlite::memory:").await
     }
 
+    /// For the framework itself, which looks for news several times per second: those who read the
+    /// log or watch the app would hear about little else.
+    pub(crate) fn quiet(self) -> Self {
+        Db { log_queries: false, is_quiet: true, ..self }
+    }
+
     /// Log every statement at `debug` level (`log_queries = true` in config).
     pub fn with_query_logging(mut self, enabled: bool) -> Self {
         self.log_queries = enabled;
@@ -255,8 +267,9 @@ impl Db {
         App::upgrade(&self.owner().app)
     }
 
-    pub(crate) fn set_app(&self, app: Weak<AppInner>) {
-        self.owner().app = app;
+    pub(crate) fn set_app(&self, app: Weak<AppInner>, name: &str) {
+        let mut owner = self.owner();
+        (owner.app, owner.name) = (app, name.into());
     }
 
     fn owner(&self) -> MutexGuard<'_, Owner> {
@@ -301,6 +314,17 @@ impl Db {
         match error {
             None => log::debug!("  SQL ({ms:.1}ms{replica})  {sql}  [{params}]"),
             Some(e) => log::debug!("  SQL ({ms:.1}ms{replica})  {sql}  [{params}]\n  {e}"),
+        }
+    }
+
+    /// Tell those who watch the app.
+    fn publish(&self, name: &'static str, started: Instant, error: Option<&Error>, payload: impl FnOnce(String) -> serde_json::Value) {
+        if monitoring::is_used()
+            && !self.is_quiet
+            && let Ok(app) = App::of(self)
+        {
+            let database = self.owner().name.clone();
+            monitoring::publish_in(&app, name, started, error, || payload(database));
         }
     }
 
@@ -352,6 +376,11 @@ impl Db {
         let result = result.map_err(|e| e.in_statement(sql));
         current::count_query(started.elapsed());
         self.log(sql, params, started, was_replica, result.as_ref().err());
+        self.publish("sql.record", started, result.as_ref().err(), |database| {
+            let rows = result.as_ref().map_or(0, |reply| reply.result.rows_affected.max(reply.rows.len() as u64));
+            let params: Vec<String> = params.iter().map(loggable).collect();
+            serde_json::json!({ "sql": sql, "params": params, "database": database, "replica": was_replica, "rows": rows })
+        });
         result
     }
 

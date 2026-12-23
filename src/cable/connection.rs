@@ -6,12 +6,15 @@ use crate::app::App;
 use crate::controller::Context;
 use crate::error::{Error, Result, catch_panic};
 use crate::http::Params;
+use crate::monitoring::{self, fault};
 use crate::record::BoxFuture;
+use crate::support::current;
 use serde_json::{Value, json};
 use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 
 /// How many messages of a client may wait. After that nothing more is read from it for a while.
@@ -217,6 +220,8 @@ impl Talk {
     async fn run(mut self, mut queue: mpsc::Receiver<Command>) {
         let app = self.c.app().clone();
         let cable = app.cable();
+        let fault = |what: &str, error: &Error| fault(Some(app.clone()), "cable", format!("[ActionCable] {what}"), error);
+        current::add_context("request_id", self.c.request_id().into());
         let connection = match catch_panic((cable.connect)(&self.c)).await {
             Ok(connection) => connection,
             Err(error) if error.status() < 500 => {
@@ -224,7 +229,7 @@ impl Talk {
                 return self.outbox.ending.set(End::Unauthorized);
             }
             Err(error) => {
-                log::error!("[ActionCable] a connection could not be opened: {error}");
+                fault("a connection could not be opened", &error);
                 return self.outbox.ending.set(End::Failed);
             }
         };
@@ -233,7 +238,7 @@ impl Talk {
         if let Some(stream) = &remote {
             cable.hub.listen(stream, self.id, Listener::Connection(self.outbox.ending.clone()));
             if let Err(error) = cable.listen_to_others().await {
-                log::error!("[ActionCable] this connection can't be ended by other processes: {error}");
+                fault("this connection can't be ended by other processes", &error);
             }
         }
         self.outbox.send(json!({ "type": "welcome" }).to_string());
@@ -255,14 +260,19 @@ impl Talk {
             };
             // As for requests, each starts without `current` values.
             let (id, region) = (Arc::from(self.c.request_id()), self.c.region());
-            let work = app.scope_for(Some(id), Some(region), async {
-                connection.before_command().await?;
-                self.obey(&app, &connection, command).await
-            });
-            if let Err(error) = catch_panic(work).await {
-                let level = if error.status() < 500 { log::Level::Warn } else { log::Level::Error };
-                log::log!(level, "[ActionCable] {error}");
-            }
+            let work = async {
+                current::add_context("request_id", self.c.request_id().into());
+                let work = async {
+                    connection.before_command().await?;
+                    self.obey(&app, &connection, command).await
+                };
+                match catch_panic(work).await {
+                    Ok(()) => {}
+                    Err(error) if error.status() < 500 => log::warn!("[ActionCable] {error}"),
+                    Err(error) => fault("a message could not be handled", &error),
+                }
+            };
+            app.scope_for(Some(id), Some(region), work).await;
         }
 
         if let Some(stream) = &remote {
@@ -276,7 +286,7 @@ impl Talk {
             Ok(())
         };
         if let Err(error) = catch_panic(farewell).await {
-            log::error!("[ActionCable] {error}");
+            fault("after the end of a connection", &error);
         }
         log::info!("Finished \"{}\" [WebSocket] for {}", self.c.path(), self.c.remote_ip());
     }
@@ -315,9 +325,18 @@ impl Talk {
                 };
                 let action = data.remove("action").and_then(|action| action.as_str().map(String::from));
                 let (action, data) = (action.unwrap_or_else(|| "receive".into()), Params::from_map(data));
-                let filters = &app.config().security.filter_parameters;
-                log::info!("[ActionCable] {}#{action} {}", subscription.channel, data.filtered(filters));
-                channel.perform(subscription, &action, data).await
+                let (params, started) = (data.filtered(&app.config().security.filter_parameters), Instant::now());
+                log::info!("[ActionCable] {}#{action} {params}", subscription.channel);
+                current::add_context("channel", subscription.channel.as_str().into());
+                current::add_context("action", action.as_str().into());
+                let done = channel.perform(subscription, &action, data).await;
+                monitoring::publish(
+                    "perform_action.cable",
+                    started,
+                    done.as_ref().err(),
+                    || json!({ "channel": subscription.channel, "action": action, "params": params }),
+                );
+                done
             }
             other => Err(Error::BadRequest(format!("there is no command {other:?}"))),
         }
@@ -345,16 +364,24 @@ impl Talk {
         let mut channel = new_channel();
         let about = (name, Params::from_map(params));
         let subscription = Subscription::new(self.c.clone(), connection.clone(), about, cable.hub.clone(), line, self.commands.clone());
+        current::add_context("channel", subscription.channel.as_str().into());
+        let (params, started) = (subscription.params.filtered(&app.config().security.filter_parameters), Instant::now());
         let work = async {
             channel.subscribed(&subscription).await?;
             cable.listen_to_others().await
         };
-        if let Err(error) = catch_panic(work).await {
+        let done = catch_panic(work).await;
+        monitoring::publish(
+            "subscribe.cable",
+            started,
+            done.as_ref().err(),
+            || json!({ "channel": subscription.channel, "params": params }),
+        );
+        if let Err(error) = done {
             subscription.end();
             return refused(&subscription.line, error);
         }
-        let filters = &app.config().security.filter_parameters;
-        log::info!("[ActionCable] {} is subscribed {}", subscription.channel, subscription.params.filtered(filters));
+        log::info!("[ActionCable] {} is subscribed {params}", subscription.channel);
         subscription.line.confirm();
         self.subscriptions.insert(identifier.to_string(), (channel, subscription));
         Ok(())
@@ -368,6 +395,6 @@ async fn leave(channel: &mut dyn AnyChannel, subscription: &Subscription) {
         Ok(())
     };
     if let Err(error) = catch_panic(farewell).await {
-        log::error!("[ActionCable] {}: {error}", subscription.channel);
+        fault(Some(subscription.app().clone()), "cable", format!("[ActionCable] {}", subscription.channel), &error);
     }
 }

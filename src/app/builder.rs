@@ -11,6 +11,7 @@ use crate::http::Response;
 use crate::http::network::TrustedProxies;
 use crate::i18n::I18n;
 use crate::mailer::Mail;
+use crate::monitoring::{self, ErrorReport, Event, Watchers};
 use crate::record::{Db, Migration, Migrator};
 use crate::routing::Router;
 use crate::security::{KeyGenerator, MessageEncryptor, MessageVerifier};
@@ -44,6 +45,7 @@ pub struct Application {
     caches: HashMap<String, Cache>,
     tasks: Vec<Task>,
     databases: Databases,
+    watchers: Watchers,
 }
 
 /// A command of the application's own, see [`Application::task`].
@@ -80,6 +82,7 @@ impl Application {
             caches: HashMap::new(),
             tasks: Vec::new(),
             databases: Databases::default(),
+            watchers: Watchers::default(),
         }
     }
 
@@ -298,6 +301,31 @@ impl Application {
         self
     }
 
+    /// Hear about what happens in the app (`ActiveSupport::Notifications.subscribe`): requests,
+    /// statements for the database, jobs, mails and more. See [events](crate::monitoring#events).
+    ///
+    /// ```
+    /// # use noolara::prelude::*;
+    /// # fn f(app: Application) -> Application {
+    /// app.subscribe("process_action.controller", |event| {
+    ///     let (path, status) = (&event.payload["path"], &event.payload["status"]);
+    ///     println!("{path} {status} {:?}", event.duration);
+    /// })
+    /// # }
+    /// ```
+    pub fn subscribe(mut self, names: &str, f: impl Fn(&Event) + Send + Sync + 'static) -> Self {
+        self.problems.extend(monitoring::check(names).err());
+        self.watchers.subscribe(names, Box::new(f));
+        self
+    }
+
+    /// Hear about [errors](crate::monitoring#errors) (`Rails.error.subscribe`), for example to tell
+    /// a service about them.
+    pub fn on_error(self, f: impl Fn(&ErrorReport) + Send + Sync + 'static) -> Self {
+        self.watchers.on_error(Box::new(f));
+        self
+    }
+
     /// Let a function add to the application, so that every part of it can say what it needs.
     ///
     /// ```
@@ -456,14 +484,15 @@ impl Application {
             mailer: mailer.of_app(app.clone()),
             cable: crate::cable::Cable::new(&config, self.cable, app.clone()),
             storage: storage.of_app(app.clone()),
+            watchers: self.watchers,
             ending: watch::channel(false).0,
             clock: Clock::default(),
             databases,
             config: *config,
         }));
         let encryption = app.config().encryption.keys()?;
-        for (_, db) in app.databases().all() {
-            db.set_app(app.downgrade());
+        for (name, db) in app.databases().all() {
+            db.set_app(app.downgrade(), name);
             if let Some(encryption) = encryption.clone() {
                 db.encrypt_with(encryption);
             }

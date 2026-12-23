@@ -27,16 +27,13 @@ pub(super) fn authentication(run: &Run) -> Result<()> {
     let file = |path: &str, template: &str| run.create(path, &format!("authentication/{template}"), values.clone());
     file("src/controllers/authentication.rs", "authentication.rs")?;
     run.files.declare("src/controllers/mod.rs", &["pub mod authentication;"])?;
-    run.files.replace(
-        "src/controllers/application_controller.rs",
-        "impl Controller for ApplicationController {}",
-        "impl Controller for ApplicationController {
-    async fn before_action(c: &mut Context) -> Result<()> {
-        super::authentication::authenticate(c).await
-    }
-}
-",
-    )?;
+    let controller = "src/controllers/application_controller.rs";
+    let (from, to) = if run.files.read(controller).contains("allow_browser") {
+        BEHIND_THE_BROWSER
+    } else {
+        ("impl Controller for ApplicationController {}", ALONE)
+    };
+    run.files.replace(controller, from, to)?;
     for (name, class) in
         [("passwords", "PasswordsController"), ("registrations", "RegistrationsController"), ("sessions", "SessionsController")]
     {
@@ -91,6 +88,23 @@ fn visitor(library: &str, name: &str) -> String {
 "
     )
 }
+
+/// How the filter for all actions changes if there is one that looks at the browser.
+const BEHIND_THE_BROWSER: (&str, &str) = (
+    "        c.allow_browser(Browsers::modern())
+    }",
+    "        c.allow_browser(Browsers::modern())?;
+        super::authentication::authenticate(c).await
+    }",
+);
+
+const ALONE: &str = "\
+impl Controller for ApplicationController {
+    async fn before_action(c: &mut Context) -> Result<()> {
+        super::authentication::authenticate(c).await
+    }
+}
+";
 
 const CLIENT: &str = "
 /// The same for someone who is signed in: the user `one`.

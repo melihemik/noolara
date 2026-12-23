@@ -44,6 +44,7 @@
 mod database;
 mod enqueue;
 mod memory;
+mod performance;
 mod progress;
 mod queue;
 mod schedule;
@@ -58,19 +59,23 @@ pub(crate) use worker::Recurring;
 use crate::app::{App, AppInner};
 use crate::config::{Config, JobsConfig};
 use crate::error::{Error, Result};
+use crate::monitoring;
 use crate::routing::BoxFuture;
 use crate::support::current;
 use crate::support::time::now;
 use chrono::{DateTime, Duration, Utc};
 use database::Database;
 use memory::Memory;
+use performance::Performance;
 use queue::{NewJob, Outcome, Queues, Store};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Instant;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use worker::Worker;
@@ -310,10 +315,11 @@ impl JobSystem {
 
     /// Do a job now, and wait for it.
     pub async fn perform_now<J: Job>(&self, job: J) -> Result<()> {
-        let app = self.app()?;
+        let (app, name) = (&self.app()?, J::job_name());
+        let work = async { Performance::begin(&name, None, J::queue(), 1).of(app, job.perform(app.clone())).await };
         match current::app() {
-            Some(_) => job.perform(app).await,
-            None => app.scope(job.perform(app.clone())).await,
+            Some(_) => work.await,
+            None => app.scope(work).await,
         }
     }
 
@@ -322,6 +328,13 @@ impl JobSystem {
         for job in &jobs {
             let later = if job.run_at > now() { format!(" for {}", job.run_at.format("%Y-%m-%d %H:%M:%S UTC")) } else { String::new() };
             log::info!("Enqueued {} in the queue {}{later}", job.name, job.queue);
+            monitoring::publish_in(
+                &app,
+                "enqueue.jobs",
+                Instant::now(),
+                None,
+                || json!({ "job": job.name, "queue": job.queue, "priority": job.priority, "run_at": job.run_at }),
+            );
         }
         let (store, mut jobs) = (self.store()?, Some(jobs));
         if let Store::Database(database) = &store
@@ -494,7 +507,8 @@ impl JobSystem {
         for _ in 0..count {
             let Some(job) = self.memory.take_first() else { break };
             let work = (self.job_type(&job.name)?.perform)(app.clone(), &job.arguments)?;
-            app.scope_for(None, job.region, work).await?;
+            let work = async { Performance::begin(&job.name, None, &job.queue, 1).is_context().of(app, work).await };
+            app.scope_for(None, job.region.clone(), work).await?;
         }
         Ok(count)
     }

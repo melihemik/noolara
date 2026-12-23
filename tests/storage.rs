@@ -826,7 +826,9 @@ mod variants {
         let job = TransformJob { blob_id: cover.blob().id.unwrap(), variation: Variation::new().resize_to_fill(20, 20) };
         assert_eq!(site.app.jobs().enqueued_of::<TransformJob>(), [job]);
         assert_eq!((site.files.keys().len(), site.count("active_storage_variant_records").await), (1, 0));
-        site.app.jobs().perform_enqueued().await.unwrap();
+        let (_, events) = client.capture_events("transform.storage", async { site.app.jobs().perform_enqueued().await.unwrap() }).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].payload, json!({ "key": cover.blob().key, "variation": Variation::new().resize_to_fill(20, 20) }));
         assert_eq!((site.files.keys().len(), site.count("active_storage_variant_records").await), (2, 1));
         assert_eq!(size_of(&thumb.download(db).await.unwrap()), (20, 20));
         assert_eq!(site.files.keys().len(), 2);

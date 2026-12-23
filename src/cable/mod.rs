@@ -79,17 +79,18 @@ pub use stream::Streamable;
 use crate::app::{App, AppInner};
 use crate::config::Config;
 use crate::error::{Error, Result};
+use crate::monitoring;
 use crate::record::Db;
 use channel::{NewChannel, StreamsChannel, new_channel};
 use connection::{Anybody, Connect, connect};
 use database::Reader;
 use hub::{Hub, lock};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How messages get to other processes (`config/cable.yml`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +214,10 @@ impl Cable {
     async fn publish(&self, stream: &str, message: &str) -> Result<()> {
         let start: String = message.chars().take(300).collect();
         log::debug!("[ActionCable] Broadcasting to {stream}: {start}{}", if start.len() < message.len() { "..." } else { "" });
+        if let Ok(app) = self.app() {
+            let about = || json!({ "stream": stream, "bytes": message.len() });
+            monitoring::publish_in(&app, "broadcast.cable", Instant::now(), None, about);
+        }
         match self.adapter {
             Adapter::Database => return self.reader.publish(&self.database()?, stream, message).await,
             Adapter::Test => lock(&self.broadcasts).push((stream.to_string(), serde_json::from_str(message)?)),

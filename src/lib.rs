@@ -34,6 +34,7 @@ pub mod jobs;
 pub mod mailer;
 #[cfg(feature = "mongodb")]
 pub mod mongo;
+pub mod monitoring;
 pub mod record;
 pub mod routing;
 pub mod security;
@@ -66,6 +67,7 @@ pub mod prelude {
     pub use crate::http::{CookieOptions, Format, Params, Permit, Request, Response, SetCookie, UploadedFile};
     pub use crate::jobs::Job;
     pub use crate::mailer::Mail;
+    pub use crate::monitoring::ReportError;
     pub use crate::record::{
         BelongsTo, ColumnType, Db, Errors, FromValue, HasMany, HasOne, HasSecurePassword, Id, Migration, Model, ModelSchema, Order, Page,
         Query, Record, Schema, ToValue, Value,

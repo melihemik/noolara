@@ -1,0 +1,13 @@
+{
+  "name": {{ app_name }},
+  "lang": {{ locale }},
+  "icons": [
+    { "src": "/icon.svg", "type": "image/svg+xml", "sizes": "any" },
+    { "src": "/icon.svg", "type": "image/svg+xml", "sizes": "any", "purpose": "maskable" }
+  ],
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#b3261e",
+  "background_color": "#ffffff"
+}

@@ -24,6 +24,8 @@ pub(super) const FILES: &[(&str, &str)] = templates![
     "app/app/views/layouts/mailer.html",
     "app/app/views/layouts/mailer.text",
     "app/app/views/pages/home.html",
+    "app/app/views/pwa/manifest.json",
+    "app/app/views/pwa/service-worker.js",
     "app/config/environments/development.toml",
     "app/config/environments/production.toml",
     "app/config/environments/test.toml",
@@ -60,11 +62,12 @@ pub(super) const FILES: &[(&str, &str)] = templates![
 ];
 
 /// The pages for errors: a status, what is wrong, and what can be done about it.
-const ERROR_PAGES: &[(u16, &str, &str)] = &[
-    (404, "There is no such page.", "The address may have a typo, or the page may have moved."),
-    (406, "This isn't available in the form you asked for.", "Your browser may be too old, or the address may have the wrong ending."),
-    (422, "This change was refused.", "Maybe the form was open for too long, or it changes something that isn't yours."),
-    (500, "Something went wrong.", "It isn't your fault. Please try again later."),
+const ERROR_PAGES: &[(&str, &str, &str)] = &[
+    ("404", "There is no such page.", "The address may have a typo, or the page may have moved."),
+    ("406", "This isn't available in the form you asked for.", "The address may have the wrong ending."),
+    ("406-unsupported-browser", "Your browser is not supported.", "Please upgrade it to continue."),
+    ("422", "This change was refused.", "Maybe the form was open for too long, or it changes something that isn't yours."),
+    ("500", "Something went wrong.", "It isn't your fault. Please try again later."),
 ];
 
 const HELP: &str = "\
@@ -246,9 +249,10 @@ fn write(files: &Files, app: &str, options: &Options) -> Result<()> {
         let path = if is_hidden { format!(".{path}") } else { path.to_string() };
         files.create(&path, &fill(template, source, values.clone())?)?;
     }
-    for (status, title, text) in ERROR_PAGES {
-        let source = FILES.iter().find(|(name, _)| *name == "app/public/error.html").map_or("", |(_, source)| source);
-        files.create(&format!("public/{status}.html"), &fill("error.html", source, context! { status, title, text })?)?;
+    let source = FILES.iter().find(|(name, _)| *name == "app/public/error.html").map_or("", |(_, source)| source);
+    for (name, title, text) in ERROR_PAGES.iter().filter(|(name, ..)| !(options.is_api && name.contains("browser"))) {
+        let status = &name[..3];
+        files.create(&format!("public/{name}.html"), &fill("error.html", source, context! { status, title, text })?)?;
     }
     for path in ["storage/.keep", "tests/fixtures/.keep"].iter().chain((!options.is_api).then_some(&"app/assets/images/.keep")) {
         files.create(path, "")?;
@@ -258,7 +262,7 @@ fn write(files: &Files, app: &str, options: &Options) -> Result<()> {
 
 fn is_wanted(path: &str, options: &Options) -> bool {
     // What there are pages for.
-    let is_visible = ["app/assets", "app/javascript", "app/views/layouts/application", "app/views/pages", "config/importmap"];
+    let is_visible = ["app/assets", "app/javascript", "app/views/layouts/application", "app/views/p", "config/importmap"];
     let is_visible = is_visible.iter().any(|start| path.starts_with(start)) || path.contains("pages") || path.ends_with("icon.svg");
     match path {
         "tests/app/health.rs" => options.is_api,

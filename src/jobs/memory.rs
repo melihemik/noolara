@@ -74,6 +74,7 @@ impl Memory {
             claimed.push(Claimed {
                 id: entry.id,
                 name: entry.job.name.clone(),
+                queue: entry.job.queue.clone(),
                 arguments: entry.job.arguments.clone(),
                 region: entry.job.region.clone(),
                 attempt: entry.attempts,

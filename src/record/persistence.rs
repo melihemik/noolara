@@ -13,8 +13,10 @@ use super::query::Query;
 use super::tokens;
 use super::validations::UniquenessRule;
 use super::value::{FromValue, ToValue, Value};
+use crate::app::App;
 use crate::error::{Error, Result};
 use crate::http::Params;
+use crate::monitoring::fault;
 use crate::security::password;
 use crate::storage;
 use crate::support::time::now;
@@ -935,6 +937,6 @@ async fn undone<M: Model>(record: M, db: &Db) {
     if db.in_transaction() {
         db.after_rollback(async move |db| boxed(record.after_rollback(&db)).await);
     } else if let Err(e) = boxed(record.after_rollback(db)).await {
-        log::error!("after_rollback of a {} failed: {e}", M::model_name());
+        fault(App::of(db).ok(), "record", format!("after_rollback of a {} failed", M::model_name()), &e);
     }
 }

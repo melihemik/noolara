@@ -10,6 +10,7 @@
 
     {{ content_for("head") }}
 
+    <link rel="manifest" href="{{ pwa_manifest_path() }}">
     <link rel="icon" href="/icon.svg" type="image/svg+xml">
     {{ auto_discovery_link_tag("atom", posts_url(format="atom"), title=app_name) }}
     {{ stylesheet_link_tag("application", data_turbo_track="reload") }}

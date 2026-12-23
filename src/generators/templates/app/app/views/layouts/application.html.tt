@@ -9,6 +9,9 @@
 
     {{ content_for("head") }}
 
+    {# Makes the site an app that can be installed, together with `r.pwa()` in routes.rs. #}
+    {# <link rel="manifest" href="{{ pwa_manifest_path() }}"> #}
+
     <link rel="icon" href="/icon.svg" type="image/svg+xml">
     {{ stylesheet_link_tag("application", data_turbo_track="reload") }}
     {{ javascript_importmap_tags() }}

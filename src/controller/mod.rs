@@ -41,10 +41,13 @@ pub use streaming::Event;
 
 use crate::error::{Error, Result};
 use crate::http::Response;
+use crate::monitoring;
 use crate::routing::Handler;
 use crate::support::underscore;
+use serde_json::json;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// The layout around the pages of a controller, in `app/views/layouts/`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -175,7 +178,13 @@ pub(crate) fn wrap_action<C: Controller>(action: Handler) -> Handler {
 
 async fn filter<C: Controller>(c: &mut Context, action: Handler) -> Result<Response> {
     c.protect_from_forgery()?;
-    C::before_action(c).await?;
+    let started = Instant::now();
+    if let Err(error) = C::before_action(c).await {
+        if matches!(error, Error::Halt(_)) {
+            monitoring::publish("halted_callback.controller", started, None, || json!({ "controller": C::controller_name() }));
+        }
+        return Err(error);
+    }
     let response = C::around_action(c.clone(), action).await?;
     C::after_action(c, response).await
 }
