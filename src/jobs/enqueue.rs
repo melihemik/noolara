@@ -125,7 +125,7 @@ impl Enqueue<'_> {
             let app = app.clone();
             async move { app.scope_for(current::id(), Some(&locale), job.perform(app.clone())).await }
         };
-        match app.db() {
+        match app.database() {
             Some(db) => db.after_commit(|_| work).await,
             None => work.await,
         }

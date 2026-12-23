@@ -1,0 +1,61 @@
+use crate::support::client;
+use <%= library %>::models::<%= class %>;
+use noolara::prelude::*;
+
+<% macro values() %>
+<% for field in fields %>
+<% for input in field.form %>
+        ("<%= one %>[<%= input.name %>]", <%= input.code %>),
+<% endfor %>
+<% endfor %>
+<% endmacro %>
+#[tokio::test]
+async fn index() {
+    client().await.get("<%= url %>").await.assert_ok();
+}
+
+#[tokio::test]
+async fn new_and_create() {
+    let client = client().await;
+    client.get("<%= url %>/new").await.assert_ok();
+
+<% if has_parents %>
+    let <%= one %>: <%= class %> = client.fixture("one").await;
+<% endif %>
+<% if is_exclusive %>
+    <%= one %>.destroy(client.db()).await.unwrap();
+<% endif %>
+    let count = <%= class %>::count(client.db()).await.unwrap();
+    let form: &[(&str, &str)] = &[
+<%= values() %>
+    ];
+    client.post_form("<%= url %>", form).await.assert_redirect();
+    assert_eq!(<%= class %>::count(client.db()).await.unwrap(), count + 1);
+}
+
+#[tokio::test]
+async fn show_and_edit() {
+    let client = client().await;
+    let <%= one %>: <%= class %> = client.fixture("one").await;
+    client.get(&format!("<%= url %>/{}", <%= one %>.to_param())).await.assert_ok();
+    client.get(&format!("<%= url %>/{}/edit", <%= one %>.to_param())).await.assert_ok();
+}
+
+#[tokio::test]
+async fn update() {
+    let client = client().await;
+    let <%= one %>: <%= class %> = client.fixture("one").await;
+    let path = format!("<%= url %>/{}", <%= one %>.to_param());
+    let form: &[(&str, &str)] = &[
+<%= values() %>
+    ];
+    client.patch_form(&path, form).await.assert_redirected_to(&path);
+}
+
+#[tokio::test]
+async fn destroy() {
+    let client = client().await;
+    let <%= one %>: <%= class %> = client.fixture("one").await;
+    client.delete(&format!("<%= url %>/{}", <%= one %>.to_param())).await.assert_redirected_to("<%= url %>");
+    assert!(<%= class %>::find(client.db(), <%= one %>.id.unwrap()).await.is_err());
+}

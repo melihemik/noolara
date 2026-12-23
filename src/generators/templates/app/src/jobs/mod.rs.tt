@@ -1,0 +1,9 @@
+//! Work that is done in the background. `cargo run -- generate job` adds more.
+
+use noolara::prelude::*;
+
+/// All jobs, so that those that wait in the database are recognized.
+pub fn register(app: Application) -> Application {
+    app
+    // noolara:jobs
+}

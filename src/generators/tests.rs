@@ -1,0 +1,256 @@
+//! What generators write, for all of them together.
+
+use super::*;
+
+/// A new application in a directory of its own.
+struct App {
+    dir: tempfile::TempDir,
+}
+
+impl App {
+    fn new(options: &str) -> App {
+        let app = App { dir: tempfile::tempdir().unwrap() };
+        let args = format!("blog --skip-git --skip-ci --skip-docker {options}");
+        new_app(app.dir.path(), &args.split_whitespace().map(String::from).collect::<Vec<_>>()).unwrap();
+        app
+    }
+
+    fn root(&self) -> std::path::PathBuf {
+        self.dir.path().join("blog")
+    }
+
+    fn generate(&self, args: &str) {
+        self.try_generate(args).unwrap_or_else(|e| panic!("generate {args}: {e}"));
+    }
+
+    fn try_generate(&self, args: &str) -> Result<()> {
+        generate(&self.root(), &args.split_whitespace().map(String::from).collect::<Vec<_>>())
+    }
+
+    fn destroy(&self, args: &str) {
+        let args: Vec<String> = args.split_whitespace().map(String::from).collect();
+        destroy(&self.root(), &args).unwrap_or_else(|e| panic!("destroy {args:?}: {e}"));
+    }
+
+    fn read(&self, path: &str) -> String {
+        std::fs::read_to_string(self.root().join(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    fn contains(&self, path: &str, parts: &[&str]) {
+        let text = self.read(path);
+        for part in parts {
+            assert!(text.contains(part), "{part:?} is missing in {path}:\n{text}");
+        }
+    }
+
+    /// All files with what is in them.
+    fn files(&self) -> BTreeMap<String, String> {
+        fn add(files: &mut BTreeMap<String, String>, root: &Path, dir: &Path) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                match entry.path() {
+                    path if path.is_dir() => add(files, root, &path),
+                    path => {
+                        let name = path.strip_prefix(root).unwrap().display().to_string();
+                        files.insert(name, std::fs::read_to_string(&path).unwrap());
+                    }
+                }
+            }
+        }
+        let mut files = BTreeMap::new();
+        add(&mut files, &self.root(), &self.root());
+        files
+    }
+
+    /// The migration whose name ends like this.
+    fn migration(&self, name: &str) -> String {
+        let files = self.files();
+        let found = files.iter().find(|(path, _)| path.starts_with("src/db/migrate/") && path.ends_with(&format!("_{name}.rs")));
+        found.unwrap_or_else(|| panic!("there is no migration {name} in {:?}", files.keys())).1.clone()
+    }
+}
+
+#[test]
+fn everything_can_be_taken_back() {
+    let app = App::new("");
+    let before = app.files();
+    for args in [
+        "scaffold Post title:string! body:text user:references cover:attachment --no-migration",
+        "scaffold admin/product name:string! price:decimal{10,2}",
+        "resource Category name:string!:uniq",
+        "model Tag name:string",
+        "migration AddViewsToPosts views:integer",
+        "controller Pages about contact",
+        "controller admin/dashboard index",
+        "authentication",
+        "mailer User welcome receipt",
+        "job WeeklyReport --queue=low",
+        "channel Chat speak",
+        "stimulus clipboard",
+        "task reports send clean",
+        "integration_test checkout",
+    ] {
+        app.generate(args);
+        assert_ne!(app.files(), before, "generate {args} does nothing");
+        let args = args.trim_end_matches(" --queue=low");
+        app.destroy(args);
+        let after = app.files();
+        let different: Vec<_> = after.iter().filter(|(path, text)| before.get(*path) != Some(text)).collect();
+        assert!(different.is_empty(), "destroy {args} leaves {different:#?}");
+        assert_eq!(after.len(), before.len(), "destroy {args} removes too much");
+    }
+}
+
+#[test]
+fn several_generators_get_along() {
+    let app = App::new("");
+    app.generate("scaffold Post title:string! body:text");
+    let before = app.files();
+    app.generate("scaffold Comment body:text! post:references");
+    app.contains("src/routes.rs", &["r.resources::<PostsController>(\"posts\");", "r.resources::<CommentsController>(\"comments\");"]);
+    app.contains("src/models/mod.rs", &["mod comment;", "mod post;", "pub use comment::Comment;", "pub use post::Post;"]);
+    app.destroy("scaffold Comment");
+    assert_eq!(app.files(), before);
+}
+
+#[test]
+fn controllers_get_more_actions() {
+    let app = App::new("");
+    let before = app.files();
+    app.generate("controller Pages about --no-test");
+    let after = app.files();
+    app.generate("controller Pages contact about");
+    let controller = app.read("src/controllers/pages_controller.rs");
+    assert_eq!(files::functions_in(&controller, Some("impl PagesController {")), ["home", "about", "contact"]);
+    let routes = "        r.controller::<PagesController>(|r| {
+            r.root(PagesController::home);
+            r.get(\"/pages/about\", PagesController::about).name(\"pages_about\");
+            r.get(\"/pages/contact\", PagesController::contact).name(\"pages_contact\");
+        });
+        // noolara:routes
+";
+    app.contains("src/routes.rs", &[routes]);
+    let tests = app.read("tests/app/pages_controller.rs");
+    assert_eq!(files::functions_in(&tests, None), ["home", "contact", "about"]);
+
+    app.destroy("controller Pages contact");
+    app.contains("tests/app/pages_controller.rs", &["fn about()"]);
+    app.generate("controller Pages about");
+    app.destroy("controller Pages about --no-test");
+    assert_eq!(app.files().len(), before.len());
+    assert_eq!(app.read("src/routes.rs"), before["src/routes.rs"]);
+    assert_ne!(after["src/routes.rs"], before["src/routes.rs"]);
+    // Without names, everything goes.
+    app.destroy("controller Pages");
+    assert!(!app.root().join("app/views/pages").exists() && !app.root().join("src/controllers/pages_controller.rs").exists());
+    assert!(!app.read("src/controllers/mod.rs").contains("pages"));
+}
+
+#[test]
+fn models_and_migrations() {
+    let app = App::new("");
+    app.generate(
+        "model Post title:string{40}! slug:string:uniq views:integer price:decimal{10,2} user:references published_at:datetime:index",
+    );
+    app.contains("src/models/post.rs", &["pub struct Post", "pub title: String", "pub user_id: i64", "pub user: BelongsTo<User>"]);
+    let migration = app.migration("create_posts");
+    for part in [
+        "pub struct CreatePosts;",
+        "s.create_table(\"posts\", |t| {",
+        "t.string(\"title\").limit(40).not_null();",
+        "t.decimal(\"price\").precision(10, 2);",
+        "t.references(\"user\").not_null();",
+        "t.timestamps();",
+    ] {
+        assert!(migration.contains(part), "{part:?} is missing in\n{migration}");
+    }
+
+    app.generate("migration AddPhoneToUsers phone:string:index");
+    assert!(app.migration("add_phone_to_users").contains("s.add_column(\"users\", \"phone\""));
+    app.generate("migration RemoveViewsFromPosts views:integer");
+    assert!(app.migration("remove_views_from_posts").contains("s.remove_column"));
+    app.generate("migration CreateJoinTablePostsTags posts tags");
+    assert!(app.migration("create_join_table_posts_tags").contains("s.create_join_table(\"posts\", \"tags\")"));
+    // All of them are listed, the oldest first.
+    let list = app.read("src/db/migrate/mod.rs");
+    let listed: Vec<&str> = list.lines().filter_map(|line| line.trim().strip_prefix("Box::new(")?.split("::").next()).collect();
+    assert_eq!(listed.len(), 4, "{list}");
+    assert!(listed.is_sorted() && listed.windows(2).all(|pair| pair[0] != pair[1]), "{listed:?}");
+}
+
+#[test]
+fn parents_know_their_children() {
+    let app = App::new("");
+    app.generate("model Comment post:references body:text");
+    app.generate("model Post title:string");
+    app.contains(
+        "src/models/post.rs",
+        &["    #[has_many(dependent = \"destroy\")]\n    pub comments: HasMany<Comment>,\n    pub created_at"],
+    );
+    app.generate("model Cover post:references:uniq category:references");
+    app.contains(
+        "src/models/post.rs",
+        &["use super::{Comment, Cover};", "#[has_one(dependent = \"destroy\")]\n    pub cover: HasOne<Cover>,"],
+    );
+    app.generate("model Category name:string category:references");
+    app.contains("src/models/category.rs", &["pub covers: HasMany<Cover>,", "pub category: BelongsTo<Category>,"]);
+    assert!(!app.read("src/models/category.rs").contains("HasMany<Category>"));
+    app.destroy("model Cover");
+    let post = app.read("src/models/post.rs");
+    assert!(post.contains("use super::Comment;") && !post.contains("Cover"), "{post}");
+    assert!(!app.read("src/models/category.rs").contains("Cover"));
+}
+
+#[test]
+fn mistakes_are_explained() {
+    let app = App::new("");
+    for (args, message) in [
+        ("scafold Post", "did you mean scaffold?"),
+        ("model", "a name is missing"),
+        ("model Post title:strin", "string"),
+        ("model Post --apii", "model has no option --apii"),
+        ("model admin/post title:string", "AdminPost"),
+        ("model Self", "Self"),
+    ] {
+        let error = app.try_generate(args).expect_err(args).to_string();
+        assert!(error.contains(message), "generate {args}: {error}");
+    }
+    let nowhere = tempfile::tempdir().unwrap();
+    let error = generate(nowhere.path(), &["model".into(), "Post".into()]).unwrap_err().to_string();
+    assert!(error.contains("isn't the directory of a noolara application"), "{error}");
+}
+
+#[test]
+fn settings_and_templates_of_the_application() {
+    let app = App::new("--api");
+    app.contains("config/settings.toml", &["[generators]", "api = true"]);
+    app.generate("scaffold Post title:string!");
+    assert!(!app.root().join("app/views/posts").exists());
+    app.contains("src/controllers/posts_controller.rs", &["c.json("]);
+
+    let settings = app.read("config/settings.toml").replace("api = true", "primary_key_type = \"uuid\"\nfixture = false");
+    std::fs::write(app.root().join("config/settings.toml"), settings).unwrap();
+    app.generate("model Note text:text");
+    app.contains("src/models/note.rs", &["pub id: Id<Uuid>"]);
+    assert!(!app.root().join("tests/fixtures/notes.yml").exists());
+
+    std::fs::create_dir_all(app.root().join("lib/templates/model")).unwrap();
+    std::fs::write(app.root().join("lib/templates/model/model.rs.tt"), "// A <%= class %> of our own\n").unwrap();
+    app.generate("model Thing");
+    app.contains("src/models/thing.rs", &["// A Thing of our own"]);
+
+    std::fs::write(app.root().join("config/settings.toml"), "[generators]\nfixtures = false\n").unwrap();
+    assert!(app.try_generate("model Other").unwrap_err().to_string().contains("there is no fixtures, only"));
+}
+
+#[test]
+fn helps() {
+    let help = help();
+    for generator in GENERATORS {
+        assert!(help.contains(generator.name));
+        let own = generator.help();
+        assert!(own.starts_with(&format!("Usage: noolara generate {}", generator.name)), "{own}");
+        for option in generator.options {
+            assert!(OPTIONS.iter().any(|known| known.name == *option), "{option}");
+        }
+    }
+}

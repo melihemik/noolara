@@ -1,0 +1,22 @@
+use noolara::prelude::*;
+
+#[derive(Default)]
+pub struct <%= class %>;
+
+impl Channel for <%= class %> {
+    async fn subscribed(&mut self, sub: &Subscription) -> Result<()> {
+        sub.stream_from("<%= name %>");
+        Ok(())
+    }
+<% if actions %>
+
+    async fn perform(&mut self, sub: &Subscription, action: &str, data: Params) -> Result<()> {
+        match action {
+<% for action in actions %>
+            "<%= action %>" => sub.app().cable().broadcast("<%= name %>", &data.to_value()).await,
+<% endfor %>
+            _ => Ok(()),
+        }
+    }
+<% endif %>
+}

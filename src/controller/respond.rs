@@ -10,6 +10,10 @@ use std::path::Path;
 impl Context {
     /// Render `app/views/<template>.<format>` inside the layout. The format is the first that the
     /// client accepts and that there is a template for.
+    ///
+    /// Without a directory, the template is in that of the controller: in actions of
+    /// `PostsController`, `"index"` is `posts/index`, or `application/index` for one that several
+    /// controllers have.
     pub fn render<S: Serialize>(&self, template: &str, data: S) -> Result<Response> {
         self.render_in(template, &data, self.layout().as_deref())
     }

@@ -7,6 +7,7 @@ use crate::error::Result;
 use crate::http::cookies::{cookie_pair, parse_set_cookie};
 use crate::http::{Body, Request, UploadedFile, url};
 use crate::record::{Db, Model};
+use crate::support::current;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -21,7 +22,9 @@ pub struct TestClient {
 }
 
 impl TestClient {
+    /// A browser for this app, which is the [current one](App::current) for the test from now on.
     pub fn new(app: App) -> Self {
+        current::set_app_of_test(&app);
         TestClient { app, fixtures: Arc::default(), _place: None, cookies: Mutex::default(), headers: Mutex::default() }
     }
 

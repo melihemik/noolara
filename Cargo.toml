@@ -55,7 +55,7 @@ idna = "1"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "chrono", "json", "rust_decimal", "uuid"] }
 rust_decimal = "1"
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
-minijinja = { version = "2", features = ["loader", "json"] }
+minijinja = { version = "2", features = ["custom_syntax", "loader", "json"] }
 chrono = { version = "0.4", features = ["serde"] }
 regex = "1"
 thiserror = "2"

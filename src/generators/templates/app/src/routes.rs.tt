@@ -1,0 +1,17 @@
+use crate::controllers::*;
+use noolara::prelude::*;
+
+/// Which address leads to which action. `cargo run -- routes` lists them.
+pub fn draw(r: &mut Router) {
+    // For load balancers and monitoring: 200 if the app works.
+    r.health_check("/up");
+
+    r.controller::<ApplicationController>(|r| {
+<% if not is_api %>
+        r.controller::<PagesController>(|r| {
+            r.root(PagesController::home);
+        });
+<% endif %>
+        // noolara:routes
+    });
+}

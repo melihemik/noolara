@@ -1,0 +1,102 @@
+<%# How often this says the same: the path of a record. %>
+<% set path = "c.path_to(&" ~ one ~ ")?" if not namespace else "c.path_for(\"" ~ route ~ "\", &[&" ~ one ~ ".to_param()])?" %>
+use crate::models::<%= class %>;
+use noolara::prelude::*;
+
+pub struct <%= controller %>;
+
+impl Controller for <%= controller %> {}
+
+impl Resource for <%= controller %> {
+    /// GET <%= url %>
+    async fn index(c: Context) -> Result<Response> {
+        let <%= many %> = <%= class %>::query()<% if files %>.includes("<%= files %>")<% endif %>.order_desc("<%= "created_at" if has_uuids else "id" %>").all(c.db()?).await?;
+        c.respond_to()
+            .html(|| c.render("index", context! { <%= many %> }))
+            .json(|| c.json(&<%= many %>))
+            .finish()
+    }
+
+    /// GET <%= url %>/1
+    async fn show(c: Context) -> Result<Response> {
+        let <%= one %> = find_<%= one %>(&c).await?;
+        c.respond_to()
+            .html(|| c.render("show", context! { <%= one %> }))
+            .json(|| c.json(&<%= one %>))
+            .finish()
+    }
+
+    /// GET <%= url %>/new
+    async fn new(c: Context) -> Result<Response> {
+        c.render("new", context! { <%= one %> => <%= class %>::default() })
+    }
+
+    /// GET <%= url %>/1/edit
+    async fn edit(c: Context) -> Result<Response> {
+        let <%= one %> = find_<%= one %>(&c).await?;
+        c.render("edit", context! { <%= one %> })
+    }
+
+    /// POST <%= url %>
+    async fn create(c: Context) -> Result<Response> {
+        let mut <%= one %> = <%= class %>::new_from(&<%= one %>_params(&c)?)?;
+        match <%= one %>.save(c.db()?).await {
+            Ok(()) => c
+                .respond_to()
+                .html(|| Ok(c.redirect_to(<%= path %>).notice("<%= human %> was successfully created.")))
+                .json(|| Ok(c.json(&<%= one %>)?.with_status(201)))
+                .finish(),
+            Err(Error::RecordInvalid(errors)) => c
+                .respond_to()
+                .html(|| c.render_status(422, "new", context! { <%= one %>, errors }))
+                .json(|| Ok(c.json(&errors)?.with_status(422)))
+                .finish(),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// PATCH <%= url %>/1
+    async fn update(c: Context) -> Result<Response> {
+        let mut <%= one %> = find_<%= one %>(&c).await?;
+        match <%= one %>.update(c.db()?, &<%= one %>_params(&c)?).await {
+            Ok(()) => c
+                .respond_to()
+                .html(|| Ok(c.redirect_to(<%= path %>).notice("<%= human %> was successfully updated.")))
+                .json(|| c.json(&<%= one %>))
+                .finish(),
+            Err(Error::RecordInvalid(errors)) => c
+                .respond_to()
+                .html(|| c.render_status(422, "edit", context! { <%= one %>, errors }))
+                .json(|| Ok(c.json(&errors)?.with_status(422)))
+                .finish(),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// DELETE <%= url %>/1
+    async fn destroy(c: Context) -> Result<Response> {
+        find_<%= one %>(&c).await?.destroy(c.db()?).await?;
+        c.respond_to()
+            .html(|| Ok(c.redirect_to(c.path_for("<%= routes %>", &[])?).notice("<%= human %> was successfully destroyed.")))
+            .json(|| Ok(Response::no_content()))
+            .finish()
+    }
+}
+
+/// The <%= lower %> that the address is about.
+async fn find_<%= one %>(c: &Context) -> Result<<%= class %>> {
+<% if files %>
+    <%= class %>::query().includes("<%= files %>").find(c.db()?, c.id<% if has_uuids %>_as::<Uuid><% endif %>()?).await
+<% else %>
+    <%= class %>::find(c.db()?, c.id<% if has_uuids %>_as::<Uuid><% endif %>()?).await
+<% endif %>
+}
+
+/// What people may fill in.
+fn <%= one %>_params(c: &Context) -> Result<Params> {
+<% if params %>
+    c.params().expect("<%= one %>", &["<%= params | join("\", \"") %>"])
+<% else %>
+    c.params().expect("<%= one %>", &[] as &[&str])
+<% endif %>
+}

@@ -1,0 +1,11 @@
+//! What the actions do. `cargo run -- generate controller` adds more.
+
+mod application_controller;
+<% if not is_api %>
+mod pages_controller;
+<% endif %>
+
+pub use application_controller::ApplicationController;
+<% if not is_api %>
+pub use pages_controller::PagesController;
+<% endif %>

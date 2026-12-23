@@ -1,0 +1,26 @@
+# What goes for all environments. The files in config/environments have more to say, and an
+# environment variable such as NOOLARA__SERVER__PORT takes precedence over both.
+app_name = "<%= title %>"
+
+[server]
+port = 3000
+
+[i18n]
+default_locale = "en"
+available_locales = ["en", "tr"]
+
+[mailer]
+default_from = "<%= title %> <hello@example.com>"
+<% if is_api %>
+
+[security]
+# This protects forms on web pages, and there are none.
+csrf_protection = false
+<% endif %>
+
+# What `generate` should always do, for example:
+[generators]
+<% if is_api %>
+api = true
+<% endif %>
+# primary_key_type = "uuid"

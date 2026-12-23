@@ -39,7 +39,16 @@ pub struct Application {
     cable: crate::cable::Registry,
     mail: crate::mailer::Hooks,
     storage: crate::storage::Registered,
+    tasks: Vec<Task>,
     db: Option<Db>,
+}
+
+/// A command of the application's own, see [`Application::task`].
+#[derive(Clone)]
+pub(crate) struct Task {
+    pub name: String,
+    pub about: String,
+    pub run: Arc<dyn Fn(App, Vec<String>) -> crate::routing::BoxFuture<Result<()>> + Send + Sync>,
 }
 
 impl Application {
@@ -65,6 +74,7 @@ impl Application {
             cable: crate::cable::Registry::new(),
             mail: Default::default(),
             storage: Default::default(),
+            tasks: Vec::new(),
             db: None,
         }
     }
@@ -263,6 +273,57 @@ impl Application {
         self
     }
 
+    /// Let a function add to the application, so that every part of it can say what it needs.
+    ///
+    /// ```
+    /// # use noolara::prelude::*;
+    /// mod jobs {
+    ///     use noolara::prelude::*;
+    ///
+    /// #   #[derive(Serialize, Deserialize)] struct ReportJob;
+    /// #   impl Job for ReportJob { async fn perform(self, _: App) -> Result<()> { Ok(()) } }
+    ///     pub fn register(app: Application) -> Application {
+    ///         app.job::<ReportJob>()
+    ///     }
+    /// }
+    ///
+    /// # fn f(config: Config) -> Application {
+    /// Application::with_config(config).include(jobs::register)
+    /// # }
+    /// ```
+    pub fn include(self, part: impl FnOnce(Self) -> Self) -> Self {
+        part(self)
+    }
+
+    /// Add a command: `cargo run -- reports:send weekly` for the task `reports:send`. What comes
+    /// after its name are the arguments.
+    ///
+    /// ```
+    /// # use noolara::prelude::*;
+    /// # fn f(app: Application) -> Application {
+    /// app.task("users:forget", "Delete those who haven't been here for DAYS", async |app: App, args: Vec<String>| {
+    ///     let days: i64 = args.first().and_then(|days| days.parse().ok()).unwrap_or(365);
+    ///     let forgotten = app.db()?.execute("DELETE FROM users WHERE seen_at < ?", &[days.days().ago().into()]).await?;
+    ///     println!("{} users are forgotten", forgotten.rows_affected);
+    ///     Ok(())
+    /// })
+    /// # }
+    /// ```
+    pub fn task<F, Fut>(mut self, name: &str, about: &str, run: F) -> Self
+    where
+        F: Fn(App, Vec<String>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        let run = Arc::new(move |app, args| Box::pin(run(app, args)) as crate::routing::BoxFuture<Result<()>>);
+        self.tasks.push(Task { name: name.to_string(), about: about.to_string(), run });
+        self
+    }
+
+    /// The tasks of the application, for the list of commands.
+    pub(crate) fn tasks(&self) -> &[Task] {
+        &self.tasks
+    }
+
     /// Use an existing database handle instead of connecting to `database.url`.
     pub fn database(mut self, db: Db) -> Self {
         self.db = Some(db);
@@ -372,7 +433,7 @@ impl Application {
             db,
             config: *config,
         }));
-        if let Some(db) = app.db() {
+        if let Some(db) = app.database() {
             db.set_app(app.downgrade());
         }
         for initializer in self.initializers {

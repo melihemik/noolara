@@ -1,0 +1,8 @@
+//! Commands for `cargo run --`. `generate task` adds more.
+
+use noolara::prelude::*;
+
+pub fn register(app: Application) -> Application {
+    app
+    // noolara:tasks
+}

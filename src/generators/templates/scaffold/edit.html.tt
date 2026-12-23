@@ -1,0 +1,11 @@
+<% set record = one if not namespace else "[\"" ~ namespace | join("\", \"") ~ "\", " ~ one ~ "]" %>
+{{ provide("title", "Editing <%= lower %>") }}
+
+<h1>Editing <%= lower %></h1>
+
+{{ render("form", <%= one %>=<%= one %>) }}
+
+<p>
+  {{ link_to("Show this <%= lower %>", <%= record %>) }} |
+  {{ link_to("Back to <%= lowers %>", <%= routes %>_path()) }}
+</p>

@@ -1,0 +1,5 @@
+<p>
+  You can choose a new password on {{ link_to("this page", edit_password_url(token)) }} within the next 15 minutes.
+</p>
+
+<p>If you didn't ask for it, there is nothing to do: your password stays as it is.</p>

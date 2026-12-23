@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::record::BoxFuture;
 use crate::record::db::{Db, Dialect};
 use crate::record::value::{ToValue, Value};
-use crate::support::{pluralize, singularize};
+use crate::support::{StringExt, pluralize, singularize};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -93,15 +93,25 @@ impl Op {
             }
             Op::RemoveColumn(..) | Op::ChangeColumn(..) | Op::ChangeNull(..) | Op::ChangeDefault(..) => true,
             Op::AddForeignKey(_) | Op::RemoveForeignKey(_) | Op::AddCheck(_) | Op::RemoveCheck(_) => true,
-            Op::UpOnly(ops) | Op::Only(Dialect::Sqlite, ops) => ops.iter().any(Op::rebuilds),
             _ => false,
         }
+    }
+
+    /// Those that a database is about, one after the other.
+    pub fn for_dialect(ops: Vec<Op>, d: Dialect) -> Vec<Op> {
+        let expand = |op| match op {
+            Op::UpOnly(ops) => Op::for_dialect(ops, d),
+            Op::Only(dialect, ops) if dialect == d => Op::for_dialect(ops, d),
+            Op::Only(..) => Vec::new(),
+            op => vec![op],
+        };
+        ops.into_iter().flat_map(expand).collect()
     }
 
     /// The statements, where they don't depend on what is in the database.
     pub fn statements(&self, d: Dialect) -> Result<Vec<String>> {
         let alter = |table: &str, change: String| format!("ALTER TABLE {} {change}", d.quote_ident(table));
-        if d == Dialect::Sqlite && self.rebuilds() && !matches!(self, Op::UpOnly(_) | Op::Only(..)) {
+        if d == Dialect::Sqlite && self.rebuilds() {
             return Err(Error::Migration("SQLite can only do this by building a new table, see `Migrator`".into()));
         }
         Ok(match self {
@@ -166,6 +176,34 @@ impl Op {
             Op::Only(..) => Vec::new(),
             Op::Irreversible(why) => return Err(Error::Migration(format!("can't be reverted: {why}"))),
         })
+    }
+}
+
+/// What migrations say while they run.
+impl std::fmt::Display for Op {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Op::CreateTable(t) => write!(f, "create table {}", t.name),
+            Op::DropTable(name, _) => write!(f, "drop table {name}"),
+            Op::RenameTable(from, to) => write!(f, "rename table {from} to {to}"),
+            Op::AddColumn(t, c) => write!(f, "add column {t}.{}", c.name),
+            Op::RemoveColumn(t, c, _) => write!(f, "remove column {t}.{c}"),
+            Op::RenameColumn(t, from, to) => write!(f, "rename column {t}.{from} to {to}"),
+            Op::ChangeColumn(t, ColumnDef { name, .. }) => write!(f, "change column {t}.{name}"),
+            Op::ChangeNull(t, name, allowed) => write!(f, "{} NULL in column {t}.{name}", if *allowed { "allow" } else { "forbid" }),
+            Op::ChangeDefault(t, name, ..) => write!(f, "change default of column {t}.{name}"),
+            Op::AddIndex(i) => write!(f, "add index {}", i.name),
+            Op::RemoveIndex(i) => write!(f, "remove index {}", i.name),
+            Op::RenameIndex(_, from, to) => write!(f, "rename index {from} to {to}"),
+            Op::AddForeignKey(k) => write!(f, "add foreign key {}.{} to {}", k.table, k.column, k.references.table),
+            Op::RemoveForeignKey(k) => write!(f, "remove foreign key {}.{} to {}", k.table, k.column, k.references.table),
+            Op::AddCheck(c) => write!(f, "add check {}", c.name),
+            Op::RemoveCheck(c) => write!(f, "remove check {}", c.name),
+            Op::Execute(sql, _) => f.write_str(&sql.squish().as_str().truncate(80)),
+            Op::Run(_) => f.write_str("run code"),
+            Op::UpOnly(ops) | Op::Only(_, ops) => write!(f, "{} changes", ops.len()),
+            Op::Irreversible(why) => f.write_str(why),
+        }
     }
 }
 

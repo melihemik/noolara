@@ -1,0 +1,13 @@
+use noolara::prelude::*;
+
+pub struct <%= class %>;
+
+impl Migration for <%= class %> {
+    fn change(&self, s: &mut Schema) {
+<% for line in lines %>
+        <%= line %>
+<% else %>
+        // s.add_column("posts", "views", ColumnType::Integer).not_null().default(0);
+<% endfor %>
+    }
+}

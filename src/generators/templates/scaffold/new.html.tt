@@ -1,0 +1,7 @@
+{{ provide("title", "New <%= lower %>") }}
+
+<h1>New <%= lower %></h1>
+
+{{ render("form", <%= one %>=<%= one %>) }}
+
+<p>{{ link_to("Back to <%= lowers %>", <%= routes %>_path()) }}</p>

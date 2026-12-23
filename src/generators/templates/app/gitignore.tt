@@ -1,0 +1,13 @@
+/target
+/tmp
+/log
+
+# Files that people have uploaded<% if database == "sqlite" %> and the databases<% endif %>
+
+/storage/*
+!/storage/.keep
+
+# Keys and passwords
+/config/master.key
+/config/credentials/*.key
+.env*

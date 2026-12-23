@@ -1,0 +1,6 @@
+[database]
+url = "<%= urls.development %>"
+
+[log]
+# With all statements that go to the database.
+level = "debug"

@@ -14,29 +14,40 @@ pub use schema::Schema;
 pub use table::{CheckDef, ForeignKeyDef, IndexDef, TableBuilder, index_name};
 
 /// A schema migration. Implement either `change`, which is also run backwards to undo it, or `up`
-/// and `down`.
+/// and `down`. The module it's in begins with its version, which is the time when it was written:
 ///
 /// ```
-/// use noolara::record::{Migration, Schema};
-/// pub struct CreatePosts;
-/// impl Migration for CreatePosts {
-///     fn version(&self) -> &'static str { "20260101000000" }
-///     fn name(&self) -> &'static str { "CreatePosts" }
-///     fn change(&self, s: &mut Schema) {
-///         s.create_table("posts", |t| {
-///             t.string("title").not_null();
-///             t.text("body");
-///             t.boolean("published").not_null().default(false);
-///             t.references("user").not_null();
-///             t.timestamps();
-///         });
+/// mod m20260101120000_create_posts {
+///     use noolara::prelude::*;
+///
+///     pub struct CreatePosts;
+///
+///     impl Migration for CreatePosts {
+///         fn change(&self, s: &mut Schema) {
+///             s.create_table("posts", |t| {
+///                 t.string("title").not_null();
+///                 t.text("body");
+///                 t.boolean("published").not_null().default(false);
+///                 t.references("user").not_null();
+///                 t.timestamps();
+///             });
+///         }
 ///     }
 /// }
+/// # use noolara::prelude::*;
+/// assert_eq!(m20260101120000_create_posts::CreatePosts.version(), "20260101120000");
 /// ```
 pub trait Migration: Send + Sync {
-    /// Timestamp version, e.g. `"20261219120000"`.
-    fn version(&self) -> &'static str;
-    fn name(&self) -> &'static str;
+    /// Says in which order migrations run: `"20260101120000"` for one in a module such as
+    /// `m20260101120000_create_posts`.
+    fn version(&self) -> &'static str {
+        version_in(std::any::type_name::<Self>())
+    }
+
+    /// The name of the type.
+    fn name(&self) -> &'static str {
+        name_in(std::any::type_name::<Self>())
+    }
 
     fn change(&self, _schema: &mut Schema) {}
 
@@ -56,10 +67,55 @@ pub trait Migration: Send + Sync {
     }
 }
 
+/// The digits in the name of the innermost module that begins with some:
+/// `blog::db::migrate::m20260101120000_create_posts::CreatePosts`.
+fn version_in(path: &'static str) -> &'static str {
+    let digits = |module: &'static str| {
+        let version = module.strip_prefix('m').unwrap_or(module).trim_start_matches('_');
+        &version[..version.find(|c: char| !c.is_ascii_digit()).unwrap_or(version.len())]
+    };
+    path.rsplit("::").skip(1).map(digits).find(|version| !version.is_empty()).unwrap_or_default()
+}
+
+fn name_in(path: &'static str) -> &'static str {
+    let path = path.split('<').next().unwrap_or(path);
+    path.rsplit("::").next().unwrap_or(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::record::db::{Db, Dialect};
+
+    mod m20260101000003_add_slug_to_posts {
+        use crate::record::{ColumnType, Migration, Schema};
+
+        pub struct AddSlugToPosts;
+
+        impl Migration for AddSlugToPosts {
+            fn change(&self, s: &mut Schema) {
+                s.add_column("posts", "slug", ColumnType::String(None));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn versions_come_from_modules() {
+        let last = m20260101000003_add_slug_to_posts::AddSlugToPosts;
+        assert_eq!((last.version(), last.name()), ("20260101000003", "AddSlugToPosts"));
+        assert_eq!(version_in("blog::m1::_20260101000003_add::Add"), "20260101000003");
+        assert_eq!((version_in("blog::migrations::Add"), name_in("blog::Add<blog::Post>")), ("", "Add"));
+
+        let db = Db::memory().await.unwrap();
+        let migrations: Vec<Box<dyn Migration>> = vec![Box::new(last), Box::new(AddViews), Box::new(CreatePosts)];
+        assert_eq!(Migrator::new(&db, &migrations).migrate().await.unwrap()[2], "20260101000003 AddSlugToPosts");
+
+        struct Unversioned;
+        impl Migration for Unversioned {}
+        let migrations: Vec<Box<dyn Migration>> = vec![Box::new(Unversioned)];
+        let error = Migrator::new(&db, &migrations).migrate().await.unwrap_err().to_string();
+        assert!(error.contains("Unversioned has no version"), "{error}");
+    }
 
     struct CreatePosts;
     impl Migration for CreatePosts {

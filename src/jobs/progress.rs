@@ -30,7 +30,7 @@ const SAVE_EVERY: Duration = Duration::from_secs(1);
 ///
 /// impl Job for ImportJob {
 ///     async fn perform(self, app: App) -> noolara::Result<()> {
-///         let db = app.db().unwrap();
+///         let db = app.db()?;
 ///         let progress = Progress::current();
 ///         if progress.step("prepare").await? {
 ///             db.execute("DELETE FROM imported", &[]).await?;

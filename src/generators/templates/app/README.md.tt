@@ -1,0 +1,45 @@
+# <%= title %>
+
+An application made with [noolara](https://github.com/melihemik/noolara).
+
+```sh
+cargo run -- db:prepare     # create the database and its tables
+cargo run                   # start the server: http://localhost:3000
+cargo test                  # run the tests
+```
+
+`cargo run -- help` lists all commands, such as `routes`, `db:migrate` and `generate`:
+
+```sh
+cargo run -- generate scaffold Post <% if not is_api %>title:string! body:text<% else %>title:string! body:text --api<% endif %>
+
+cargo run -- db:migrate
+```
+
+## Where things are
+
+| | |
+|---|---|
+| `src/routes.rs` | which address leads to which action |
+| `src/controllers`, `src/models` | what the actions do, and the records in the database |
+| `src/db/migrate`, `src/db/seeds.rs` | the tables, and what is in them from the start |
+| `src/jobs`, `src/mailers`, `src/channels`, `src/tasks` | work in the background, mails, live updates, commands |
+<% if not is_api %>
+| `app/views`, `app/assets`, `app/javascript` | templates, styles and pictures, scripts |
+<% else %>
+| `app/views` | templates of mails |
+<% endif %>
+| `config` | settings, one file for each environment, and translations |
+| `tests/app`, `tests/fixtures` | tests, and the records for them |
+<% if has_docker %>
+
+## Production
+
+```sh
+docker build -t <%= app %> .
+docker run -d -p 80:3000 -e SECRET_KEY_BASE=... -v <%= app %>_storage:/app/storage <%= app %>
+```
+
+`cargo run -- secret` makes a value for `SECRET_KEY_BASE`. Other settings are in
+`config/environments/production.toml`.
+<% endif %>

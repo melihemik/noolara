@@ -1,0 +1,7 @@
+// Every page loads this. See config/importmap.toml for where modules come from.
+import "@hotwired/turbo-rails"
+import "controllers"
+
+// Uploads that start as soon as a form is sent, for f.file_field("photo", direct_upload=true):
+// import * as ActiveStorage from "@rails/activestorage"
+// ActiveStorage.start()

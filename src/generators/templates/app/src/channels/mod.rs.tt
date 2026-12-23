@@ -1,0 +1,9 @@
+//! Live updates over WebSockets. `cargo run -- generate channel` adds more.
+
+use noolara::prelude::*;
+
+/// All channels that pages can subscribe to.
+pub fn register(app: Application) -> Application {
+    app
+    // noolara:channels
+}

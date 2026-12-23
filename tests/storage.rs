@@ -164,7 +164,9 @@ async fn one_file() {
     assert_eq!((first.filename.as_str(), first.content_type.as_str(), first.byte_size), ("ada.png", "image/png", 33));
     assert_eq!((first.width(), first.height()), (Some(20), Some(10)));
     assert_eq!((first.service_name.as_str(), first.key.len()), ("files", 28));
-    assert!(first.download().await.unwrap_err().to_string().contains("app.scope"));
+    let (file, runtime) = (first.clone(), tokio::runtime::Handle::current());
+    let elsewhere = tokio::task::spawn_blocking(move || runtime.block_on(file.download()).unwrap_err().to_string());
+    assert!(elsewhere.await.unwrap().contains("app.scope"));
     assert_eq!(site.app.scope(first.download()).await.unwrap(), png(20, 10));
     assert_eq!(site.app.storage().download(&first).await.unwrap(), png(20, 10));
 

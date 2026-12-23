@@ -1,0 +1,17 @@
+<% set record = one if not namespace else "[\"" ~ namespace | join("\", \"") ~ "\", " ~ one ~ "]" %>
+{% call(f) form_with(model=<%= record %>) %}
+  {{ f.error_messages() }}
+
+<% for field in fields %>
+<% for input in field.inputs %>
+  <div>
+    {{ f.label("<%= input.name %>") }}
+    {{ <%= input.code %> }}
+  </div>
+
+<% endfor %>
+<% endfor %>
+  <div>
+    {{ f.submit() }}
+  </div>
+{% endcall %}

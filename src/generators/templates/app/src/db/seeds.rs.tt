@@ -1,0 +1,10 @@
+use noolara::prelude::*;
+
+/// What `cargo run -- db:seed` puts into the database. It should do no harm to run it twice.
+pub async fn run(_app: App) -> Result<()> {
+    // for name in ["News", "Events"] {
+    //     let category = Category { name: name.into(), ..Default::default() };
+    //     Category::where_eq("name", name).first_or_create(app.db()?, category).await?;
+    // }
+    Ok(())
+}

@@ -1,0 +1,49 @@
+/* The styles of all pages. They are meant to be replaced by your own. */
+
+:root {
+  color-scheme: light dark;
+  --accent: light-dark(#b3261e, #ff8a80);
+  --line: light-dark(#d0d0d0, #555);
+  --good: light-dark(#dff3e3, #1d3a24);
+  --bad: light-dark(#fbe3e1, #4a1f1c);
+}
+
+* { box-sizing: border-box; }
+
+body {
+  font: 1rem/1.6 system-ui, sans-serif;
+  max-width: 46rem;
+  margin: 2rem auto;
+  padding: 0 1rem;
+}
+
+h1 { line-height: 1.2; }
+a { color: var(--accent); }
+pre { padding: 1rem; overflow-x: auto; border: 1px solid var(--line); border-radius: 0.4rem; }
+
+form div { margin-bottom: 1rem; }
+label { display: block; font-weight: 600; }
+
+input:not([type=checkbox], [type=radio], [type=submit], [type=file]), select, textarea {
+  width: 100%;
+  padding: 0.4rem 0.6rem;
+  font: inherit;
+  border: 1px solid var(--line);
+  border-radius: 0.3rem;
+}
+
+button, input[type=submit] {
+  padding: 0.4rem 1rem;
+  font: inherit;
+  color: light-dark(white, black);
+  background: var(--accent);
+  border: 0;
+  border-radius: 0.3rem;
+  cursor: pointer;
+}
+
+.notice, .alert, #error_explanation { padding: 0.6rem 1rem; border-radius: 0.3rem; }
+.notice { background: var(--good); }
+.alert, #error_explanation { background: var(--bad); }
+.field_with_errors { display: contents; }
+.field_with_errors input, .field_with_errors textarea, .field_with_errors select { border-color: var(--accent); }

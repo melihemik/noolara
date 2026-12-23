@@ -353,7 +353,9 @@ impl FormBuilder {
                 return Ok(written);
             }
             if let Some(value) = record.field(attribute) {
-                return Ok(value.clone());
+                // `user_id: i64` is zero as long as nobody has been chosen.
+                let is_unset = value.as_i64() == Some(0) || value.as_str() == Some("00000000-0000-0000-0000-000000000000");
+                return Ok(if is_unset && attribute.ends_with("_id") { Value::from(()) } else { value.clone() });
             }
             if let Some(ids) = record.ids(attribute) {
                 return ids;

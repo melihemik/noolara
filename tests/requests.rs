@@ -91,6 +91,90 @@ async fn hosts_and_https() {
     assert!(page.response.cookies[0].to_header().contains("; Secure"));
 }
 
+/// Where the names of controllers come from.
+mod controllers {
+    pub mod admin {
+        use noolara::prelude::*;
+
+        #[derive(Model, Debug, Clone, Default, Serialize)]
+        pub struct Note {
+            pub id: Id,
+        }
+        impl Model for Note {}
+
+        pub struct NotesController;
+        impl Controller for NotesController {}
+
+        impl NotesController {
+            /// Render the template that the parameter names.
+            pub async fn show(c: Context) -> Result<Response> {
+                c.render(&c.param("template").unwrap_or_default(), context! {})
+            }
+
+            pub async fn path(c: Context) -> Result<Response> {
+                Ok(Response::text(c.path_to(&Note { id: 7.into() })?))
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn templates_of_the_controller() {
+    use controllers::admin::NotesController;
+    let files = [
+        ("app/views/admin/notes/index.html", "own index"),
+        ("app/views/admin/notes/feed.xml", "own feed"),
+        ("app/views/application/index.html", "index of all"),
+        ("app/views/application/empty.html", "nothing here"),
+        ("app/views/index.html", "at the top"),
+        ("app/views/top.html", "at the top"),
+        ("app/views/shared/note.html", "shared"),
+    ];
+    let site = site(
+        &files,
+        |_| {},
+        |r| {
+            r.controller::<NotesController>(|r| {
+                r.get("/notes/path", NotesController::path);
+                r.get("/notes/:id", NotesController::show).name("note");
+            });
+            r.get("/closure", |c: Context| async move { c.render("top", context! {}) });
+        },
+    )
+    .await;
+    for (template, content) in [
+        ("index", "own index"),
+        ("empty", "nothing here"),
+        ("top", "at the top"),
+        ("shared/note", "shared"),
+        ("admin/notes/index", "own index"),
+        ("feed.xml", "own feed"),
+    ] {
+        assert_eq!(site.get(&format!("/notes/1?template={template}")).await.assert_ok().body, content, "{template}");
+    }
+    // There is one, but not in the format that a browser asks for.
+    assert_eq!(site.get("/notes/1?template=feed").await.assert_ok().body, "own feed");
+    let request = Request::new("GET", "/notes/1?template=feed").with_header("accept", "text/html");
+    site.request(request).await.assert_status(500).assert_not_contains("own feed");
+    site.get("/closure").await.assert_ok().assert_contains("at the top");
+    assert_eq!(site.get("/notes/path").await.body, "/notes/7");
+    let missing = site.app().views().render_standalone("missing", "html", &(), None, "en").unwrap_err();
+    assert!(missing.to_string().contains("missing.html"), "{missing}");
+}
+
+#[tokio::test]
+async fn parts_of_applications() {
+    let greet = |app: Application| {
+        app.manage(Greeting("Hello")).routes(|r| {
+            r.get("/greeting", |c: Context| async move { Ok(Response::text(c.app().state::<Greeting>().unwrap().0)) });
+        })
+    };
+    let site = site_with(&[], |_| {}, |app| app.include(greet).include(|app| app)).await;
+    assert_eq!(site.get("/greeting").await.assert_ok().body, "Hello");
+}
+
+struct Greeting(&'static str);
+
 #[tokio::test]
 async fn blocked_hosts_in_development() {
     let configure = |config: &mut Config| {
@@ -831,9 +915,10 @@ async fn the_current_app() {
     let mail = &site.app().mailer().deliveries()[0];
     assert_eq!((mail.subject.as_str(), mail.to.as_slice()), ("Hoş geldiniz", &["ada@example.com".to_string()][..]));
 
-    // Tests and tasks are on their own.
-    assert!(App::current().is_err());
-    assert!(Signup::create(db, Signup::default()).await.is_err());
+    // In tests it's the one of the client, but other threads and tasks are on their own.
+    Signup::create(db, Signup { email: "bob@example.com".into(), ..Default::default() }).await.unwrap();
+    assert_eq!(site.app().mailer().deliveries()[1].to, ["bob@example.com"]);
+    assert!(std::thread::spawn(|| App::current().is_err()).join().unwrap());
     let app = site.app().clone();
     let task = tokio::spawn(app.scope(async { App::current().map(|app| app.config().env) }));
     assert_eq!(task.await.unwrap().unwrap(), Environment::Test);

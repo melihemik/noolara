@@ -180,7 +180,7 @@ fn settings(adapter: Adapter) -> JobsConfig {
 async fn start(application: Application) -> (App, Arc<Diary>) {
     let diary = Arc::new(Diary::default());
     let app = application.manage(diary.clone()).build().await.unwrap();
-    if app.db().is_some() {
+    if app.database().is_some() {
         app.migrate().await.unwrap();
     }
     (app, diary)

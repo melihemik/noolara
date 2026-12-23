@@ -4,7 +4,7 @@ use super::pattern::{Pattern, unanchored};
 use super::resources::ResourceInfo;
 use super::table::DirectUrl;
 use super::{Condition, Handler, Route, RouteTable, handler};
-use crate::controller::{Context, Controller, Layout, settle, wrap_action};
+use crate::controller::{Context, Controller, Layout, modules_of_controllers, settle, wrap_action};
 use crate::error::{Error, Result};
 use crate::http::url::encode_segment;
 use crate::http::{Request, Response};
@@ -18,6 +18,8 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub(super) struct ControllerInfo {
     id: TypeId,
+    /// `blog::controllers::posts_controller::PostsController`
+    path: &'static str,
     name: String,
     wrap: fn(Handler) -> Handler,
     skip_csrf: bool,
@@ -28,6 +30,7 @@ impl ControllerInfo {
     pub fn of<C: Controller>() -> Self {
         ControllerInfo {
             id: TypeId::of::<C>(),
+            path: std::any::type_name::<C>(),
             name: C::controller_name(),
             wrap: wrap_action::<C>,
             skip_csrf: C::skip_forgery_protection(),
@@ -266,18 +269,6 @@ pub(super) fn join_path(a: &str, b: &str) -> String {
     }
 }
 
-/// `(controller, action)` for a function: `pages::about` and `pages_controller::about` are
-/// `pages#about`.
-fn label_of<H>() -> Option<(String, String)> {
-    let path = std::any::type_name::<H>();
-    if path.contains("{{closure}}") || path.contains('<') {
-        return None;
-    }
-    let (module, action) = path.rsplit_once("::").unwrap_or(("-", path));
-    let module = module.rsplit("::").next().unwrap_or(module);
-    Some((module.trim_end_matches("_controller").to_string(), action.to_string()))
-}
-
 macro_rules! verbs {
     ($($(#[$doc:meta])* $name:ident => $method:literal,)*) => {$(
         $(#[$doc])*
@@ -334,7 +325,35 @@ impl Router {
         (!self.names.contains(&name)).then_some(name)
     }
 
-    /// Add a route to the current frame. Without a name it gets one if possible.
+    /// `(controller, action)` for a function: `PagesController::about`, `pages::about` and
+    /// `pages_controller::about` are `pages#about`. Closures have no name.
+    fn label_of<H>(&mut self, path: &str, action: &str) -> (String, String) {
+        let function = std::any::type_name::<H>();
+        let surrounding = &self.frame().controllers;
+        let around = surrounding.last().map(|controller| controller.name.clone());
+        if function.contains("{{closure}}") || function.contains('<') {
+            return (around.unwrap_or_else(|| "-".into()), action.to_string());
+        }
+        let (owner, action) = function.rsplit_once("::").unwrap_or(("-", function));
+        let action = action.to_string();
+        if let Some(own) = surrounding.iter().find(|controller| controller.path == owner) {
+            return (own.name.clone(), action);
+        }
+        let last = owner.rsplit("::").next().unwrap_or(owner);
+        if last.ends_with("Controller") {
+            self.errors.push(format!(
+                "{}: {last}::{action} has to be inside of `r.controller::<{last}>(|r| {{ ... }})`, because the filters and the layout of {last} don't apply otherwise",
+                join_path(&self.frame().path, path)
+            ));
+        }
+        // A module with functions can be a controller too.
+        let modules = modules_of_controllers(owner).filter(|modules| !modules.is_empty()).map(|modules| modules.join("/"));
+        let module = modules.or(around).unwrap_or_else(|| last.to_string());
+        (module.trim_end_matches("_controller").to_string(), action)
+    }
+
+    /// Add a route to the current frame. Without a name it gets one if possible. The label says
+    /// which action it leads to; without a controller, it's one of the innermost.
     pub(super) fn add(&mut self, method: &str, path: &str, handler: Handler, label: (&str, &str), name: Option<String>) -> RouteRef<'_> {
         let from = self.routes.len();
         let full = join_path(&self.frame().path, path);
@@ -354,7 +373,10 @@ impl Router {
             method: method.to_string(),
             path: full,
             name,
-            controller: controllers.last().map_or(label.0, |c| &c.name).to_string(),
+            controller: match (label.0, controllers.last()) {
+                ("", Some(controller)) => controller.name.clone(),
+                (name, _) => name.to_string(),
+            },
             action: label.1.to_string(),
             handler: controllers.iter().rev().fold(settle(handler), |inner, controller| (controller.wrap)(inner)),
             skip_csrf: frame.skip_csrf || controllers.iter().any(|c| c.skip_csrf),
@@ -383,7 +405,7 @@ impl Router {
         F: Fn(Context) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Response>> + Send + 'static,
     {
-        let (controller, action) = label_of::<F>().unwrap_or_else(|| ("-".into(), path.trim_matches('/').replace('/', "_")));
+        let (controller, action) = self.label_of::<F>(path, &path.trim_matches('/').replace('/', "_"));
         let from = self.routes.len();
         let handler = handler(f);
         for method in methods {
@@ -393,12 +415,28 @@ impl Router {
     }
 
     /// `root "pages#home"`
+    ///
+    /// ```
+    /// # use noolara::prelude::*;
+    /// # struct PagesController;
+    /// # impl Controller for PagesController {}
+    /// # impl PagesController {
+    /// #     async fn home(_c: Context) -> Result<Response> { Ok(Response::text("")) }
+    /// #     async fn about(_c: Context) -> Result<Response> { Ok(Response::text("")) }
+    /// # }
+    /// # let mut r = Router::new();
+    /// r.controller::<PagesController>(|r| {
+    ///     r.root(PagesController::home);
+    ///     r.get("/about", PagesController::about);
+    /// });
+    /// # assert_eq!(r.build().unwrap().describe().matches("pages#").count(), 2);
+    /// ```
     pub fn root<F, Fut>(&mut self, f: F) -> RouteRef<'_>
     where
         F: Fn(Context) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Response>> + Send + 'static,
     {
-        let (controller, action) = label_of::<F>().unwrap_or_else(|| ("-".into(), "root".into()));
+        let (controller, action) = self.label_of::<F>("/", "root");
         let name = format!("{}root", self.frame().prefix);
         self.add("GET", "/", handler(f), (&controller, &action), Some(name))
     }
@@ -433,7 +471,7 @@ impl Router {
     /// Rails 7.1's `/up` health check: 200 when the app boots (and the database answers).
     pub fn health_check(&mut self, path: &str) -> RouteRef<'_> {
         let check = handler(|c: Context| async move {
-            if let Some(db) = c.app().db() {
+            if let Some(db) = c.app().database() {
                 db.scalar::<i64>("SELECT 1", &[]).await?;
             }
             Ok(Response::html("<!DOCTYPE html><html><body style=\"background-color: green\"></body></html>"))

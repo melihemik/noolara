@@ -1,0 +1,8 @@
+use crate::support::client;
+
+#[tokio::test]
+async fn home() {
+    let client = client().await;
+    client.get("/").await.assert_ok().assert_contains("Hello world");
+    client.get("/up").await.assert_ok();
+}

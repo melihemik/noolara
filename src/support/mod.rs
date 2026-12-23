@@ -220,8 +220,8 @@ pub fn secure_random_base58(length: usize) -> String {
 }
 
 /// The known word that someone who wrote `word` may have meant.
-pub(crate) fn similar<'a>(word: &str, known: impl Iterator<Item = &'a String>) -> Option<&'a str> {
-    let candidates = known.map(|name| (distance(word, name), name.as_str()));
+pub(crate) fn similar<'a, S: AsRef<str> + ?Sized + 'a>(word: &str, known: impl Iterator<Item = &'a S>) -> Option<&'a str> {
+    let candidates = known.map(|name| (distance(word, name.as_ref()), name.as_ref()));
     candidates.filter(|(distance, name)| *distance <= 2 && *distance * 3 <= name.len()).min().map(|(_, name)| name)
 }
 

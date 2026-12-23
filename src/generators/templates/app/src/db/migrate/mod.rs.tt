@@ -1,0 +1,9 @@
+//! Changes to the tables, the oldest first. `cargo run -- generate migration` adds more.
+
+use noolara::prelude::*;
+
+pub fn all() -> Vec<Box<dyn Migration>> {
+    vec![
+        // noolara:migrations
+    ]
+}

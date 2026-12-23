@@ -1,0 +1,9 @@
+//! Tests that send requests to the application. Each of them has the database for itself, and what
+//! it does there is undone.
+
+<% if is_api %>
+mod health;
+<% else %>
+mod pages_controller;
+<% endif %>
+mod support;

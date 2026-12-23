@@ -1,0 +1,32 @@
+# syntax=docker/dockerfile:1
+#
+#   docker build -t <%= app %> .
+#   docker run -d -p 80:3000 -e SECRET_KEY_BASE=... -v <%= app %>_storage:/app/storage <%= app %>
+
+FROM rust:1-slim AS build
+WORKDIR /app
+
+# First only what the app depends on, so that it isn't built again after every change.
+COPY Cargo.toml Cargo.loc[k] ./
+RUN mkdir src && touch src/lib.rs && echo 'fn main() {}' > src/main.rs && cargo build --release && rm -r src
+
+COPY . .
+RUN touch src/lib.rs src/main.rs && cargo build --release
+
+FROM debian:stable-slim
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home app && mkdir storage tmp && chown app:app storage tmp
+
+COPY --from=build /app/target/release/<%= app %> /usr/local/bin/app
+COPY --from=build /app/config config
+COPY --from=build /app/public public
+COPY --from=build /app/app app
+
+USER app
+ENV NOOLARA_ENV=production
+EXPOSE 3000
+VOLUME /app/storage
+
+# The database is brought up to date before the server starts.
+CMD ["sh", "-c", "app db:prepare && exec app server"]

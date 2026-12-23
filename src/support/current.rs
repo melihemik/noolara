@@ -18,13 +18,14 @@
 //! Every request and every job starts without values. Tasks started with `tokio::spawn` don't
 //! see them.
 
-use crate::app::App;
+use crate::app::{App, AppInner};
 use crate::i18n::I18n;
 use std::any::{Any, TypeId};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
 use std::pin::pin;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 /// What a scope starts with.
@@ -78,8 +79,24 @@ pub(crate) fn scope_with<F: Future>(surroundings: Surroundings, future: F) -> im
 }
 
 fn surroundings() -> Surroundings {
-    let default = || Surroundings { app: None, i18n: DEFAULT_I18N.clone(), locale: "en".into(), id: None };
-    with(|c| c.surroundings.clone()).unwrap_or_else(default)
+    with(|c| c.surroundings.clone()).unwrap_or_else(|| match app_of_test() {
+        Some(app) => app.surroundings(),
+        None => Surroundings { app: None, i18n: DEFAULT_I18N.clone(), locale: "en".into(), id: None },
+    })
+}
+
+thread_local! {
+    /// Every test has a thread for itself.
+    static OF_TEST: RefCell<Weak<AppInner>> = const { RefCell::new(Weak::new()) };
+}
+
+/// The app of the test that runs in this thread, for what it does outside of requests.
+pub(crate) fn app_of_test() -> Option<App> {
+    OF_TEST.with_borrow(App::upgrade)
+}
+
+pub(crate) fn set_app_of_test(app: &App) {
+    OF_TEST.set(app.downgrade());
 }
 
 /// The app that the current request or job belongs to.

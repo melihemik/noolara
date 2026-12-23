@@ -4,7 +4,7 @@ use super::Layout;
 use crate::app::App;
 use crate::error::{Error, Result};
 use crate::http::{CookieOptions, Format, Params, Request, SetCookie, UploadedFile};
-use crate::record::Db;
+use crate::record::{Db, Model};
 use crate::routing::{PathArgs, Route};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -251,9 +251,9 @@ impl Context {
 
     // ----- database & services ------------------------------------------
 
-    /// The application database (error when none is configured).
+    /// The database, or an error if the app has none.
     pub fn db(&self) -> Result<&Db> {
-        self.app.db().ok_or_else(|| Error::Config("no database configured".into()))
+        self.app.db()
     }
 
     pub fn cache(&self) -> &crate::cache::Cache {
@@ -507,6 +507,21 @@ impl Context {
         let args =
             PathArgs { positional: args.iter().map(|a| a.to_string()).collect(), defaults: self.path_defaults(), ..Default::default() };
         self.app.routes().build_path(name, &args)
+    }
+
+    /// The path of a record: `/posts/1` for a post, as long as its route is called `post`.
+    ///
+    /// ```
+    /// # use noolara::prelude::*;
+    /// # #[derive(Model, Debug, Clone, Default)] struct Post { id: Id }
+    /// # impl Model for Post {}
+    /// async fn create(c: Context) -> Result<Response> {
+    ///     let post = Post::create(c.db()?, Post::default()).await?;
+    ///     Ok(c.redirect_to(c.path_to(&post)?).notice("Post was created."))
+    /// }
+    /// ```
+    pub fn path_to<M: Model>(&self, record: &M) -> Result<String> {
+        self.path_for(&M::param_key(), &[&record.to_param()])
     }
 
     /// Absolute URL for a named route.

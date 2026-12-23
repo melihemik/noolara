@@ -83,6 +83,20 @@ impl RenderState {
         policy.contains("{nonce}").then(|| c.csp_nonce())
     }
 
+    /// The template that an action means: `index` is one of its controller, `posts/index`, or else
+    /// one that all controllers have, `application/index`.
+    fn template_of(&self, controller: &str, name: &str) -> String {
+        if name.contains('/') || controller.is_empty() {
+            return name.to_string();
+        }
+        let own = format!("{controller}/{name}");
+        let exists = |name: &str| {
+            let has_formats = || !self.templates.formats_of(name, &self.locale, self.variant.as_deref()).is_empty();
+            self.templates.files.contains(name) || has_formats()
+        };
+        [&own, &format!("application/{name}"), name].into_iter().find(|name| exists(name)).unwrap_or(&own).to_string()
+    }
+
     /// The URL for a path.
     pub fn absolute(&self, path: String) -> String {
         if path.starts_with('/') && !path.starts_with("//") { format!("{}{path}", self.base_url) } else { path }
@@ -353,7 +367,9 @@ impl ViewEngine {
     ) -> Result<Page> {
         let started = Instant::now();
         let globals = Value::from_object(Globals::new(c.clone()));
-        let page = self.render_in(self.page(Some(c), c.locale()), formats, template, data, globals, layout, &Format::Html);
+        let page = self.page(Some(c), c.locale());
+        let template = page.template_of(c.controller_name(), template);
+        let page = self.render_in(page, formats, &template, data, globals, layout, &Format::Html);
         current::count_view(started.elapsed());
         page
     }

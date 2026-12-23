@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <style>
+      /* Styles for mails have to be here. */
+    </style>
+  </head>
+
+  <body>
+    {{ content }}
+  </body>
+</html>

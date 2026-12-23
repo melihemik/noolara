@@ -1,0 +1,5 @@
+<h1><%= class %>: <%= mail %></h1>
+
+<p>
+  {{ greeting }}, find me in <%= path %>
+</p>

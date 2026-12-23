@@ -419,7 +419,8 @@ async fn broadcasts_belong_to_the_transaction() {
     assert_eq!(cable.broadcasts(format!("post:post_{}", post.id)), [json!("one"), json!({ "two": 2 })]);
     cable.clear_broadcasts();
     assert_eq!(cable.broadcasts(PostChannel::broadcasting_for(&post)), Vec::<Json>::new());
-    assert!(PostChannel::broadcast_to(&post, "one").await.is_err(), "there is no current app");
+    PostChannel::broadcast_to(&post, "one").await.unwrap();
+    assert_eq!(cable.broadcasts(PostChannel::broadcasting_for(&post)), [json!("one")], "tests have the app of their client");
 }
 
 #[tokio::test]
@@ -496,9 +497,9 @@ async fn records_change_pages() {
     let removed = format!("<turbo-stream action=\"remove\" target=\"a\"></turbo-stream>\n{refresh}");
     assert_eq!(app.cable().broadcasts(&post), [json!(refresh), json!(removed)]);
 
-    // Without an app there are no pages.
+    // What the test does itself is heard as well.
     Comment::create(&db, comment_on(&post, "Quiet")).await.unwrap().destroy(&db).await.unwrap();
-    assert_eq!(page.received().await, Vec::<Json>::new());
+    assert_eq!(page.received().await.len(), 2);
 }
 
 fn messages() -> Query<()> {

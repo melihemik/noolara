@@ -124,7 +124,13 @@ impl App {
         &self.0.config
     }
 
-    pub fn db(&self) -> Option<&Db> {
+    /// The database, or an error if the app has none.
+    pub fn db(&self) -> Result<&Db> {
+        self.database().ok_or_else(|| Error::Config("there is no database: set database.url".into()))
+    }
+
+    /// The database, if the app has one.
+    pub fn database(&self) -> Option<&Db> {
         self.0.db.as_ref()
     }
 
@@ -247,16 +253,19 @@ impl App {
     /// # }
     /// ```
     ///
-    /// Fails elsewhere, as in tests, scripts and tasks started with `tokio::spawn`. Those have to
-    /// be run with [`App::scope`].
+    /// In tests it's the app of the last [`TestClient`](crate::testing::TestClient). Fails
+    /// elsewhere, as in scripts and tasks started with `tokio::spawn`. Those have to be run with
+    /// [`App::scope`].
     pub fn current() -> Result<App> {
-        current::app().ok_or_else(|| Error::msg("this doesn't run in a request, a job or `app.scope`, so there is no current app"))
+        current::app()
+            .or_else(current::app_of_test)
+            .ok_or_else(|| Error::msg("this doesn't run in a request, a job or `app.scope`, so there is no current app"))
     }
 
     /// The current app, or else the one that uses this database.
     pub(crate) fn of(db: &Db) -> Result<App> {
         let missing = || Error::msg("this needs an app: build one with this database, or use `app.scope`");
-        current::app().or_else(|| db.app()).ok_or_else(missing)
+        current::app().or_else(|| db.app()).or_else(current::app_of_test).ok_or_else(missing)
     }
 
     /// Run something with the application's translations, [`App::current`] and room for values in
@@ -279,14 +288,21 @@ impl App {
         locale: Option<&str>,
         future: F,
     ) -> impl Future<Output = F::Output> + use<F> {
-        let locale = locale.unwrap_or(self.i18n().default_locale()).to_string();
-        current::scope_with(current::Surroundings { app: Some(self.clone()), i18n: self.0.i18n.clone(), locale, id }, future)
+        let surroundings = self.surroundings();
+        let locale = locale.map_or(surroundings.locale, String::from);
+        current::scope_with(current::Surroundings { locale, id, ..surroundings }, future)
+    }
+
+    /// What requests and jobs start with.
+    pub(crate) fn surroundings(&self) -> current::Surroundings {
+        let locale = self.i18n().default_locale().to_string();
+        current::Surroundings { app: Some(self.clone()), i18n: self.0.i18n.clone(), locale, id: None }
     }
 
     /// A migrator over the app's migrations plus the framework's own tables
     /// (jobs, Action Cable, Active Storage).
     pub fn migrator(&self) -> Result<Migrator<'_>> {
-        let db = self.db().ok_or_else(|| Error::Config("there is no database: set database.url".into()))?;
+        let db = self.db()?;
         Ok(migrator(db, &self.0.migrations))
     }
 

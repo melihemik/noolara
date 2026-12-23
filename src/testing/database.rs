@@ -23,7 +23,7 @@ pub(super) async fn prepare(mut application: Application) -> Result<(App, Arc<Fi
         }
     }
     let app = application.build().await?;
-    let fixtures = match app.db() {
+    let fixtures = match app.database() {
         Some(db) => {
             app.migrate().await?;
             load_fixtures(app.config(), db).await?

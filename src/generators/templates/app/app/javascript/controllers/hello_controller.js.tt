@@ -1,0 +1,8 @@
+import { Controller } from "@hotwired/stimulus"
+
+// An example: <p data-controller="hello"></p>
+export default class extends Controller {
+  connect() {
+    this.element.textContent = "Hello World!"
+  }
+}

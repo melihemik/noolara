@@ -1,112 +1,63 @@
-//! The `noolara` command: create applications and run generators.
+//! The `noolara` command: make applications, write code for them, and run their commands from
+//! everywhere below their directory.
 //!
 //! ```text
-//! noolara new blog [--database=postgresql] [--path=../noolara]
-//! noolara generate scaffold Post title:string body:text
-//! noolara <any app command>      # forwarded to `cargo run --` inside an app
+//! noolara new blog --database=postgresql
+//! noolara generate scaffold Post title:string! body:text
+//! noolara db:migrate             # the same as `cargo run -- db:migrate`
 //! ```
 
-use noolara::generators::{self, NewOptions};
-use std::path::PathBuf;
+use noolara::config::Config;
+use noolara::generators;
+use std::process::{Command, ExitCode};
 
-const USAGE: &str = "\
-noolara — a Rails-inspired web framework for Rust
+const HELP: &str = "\
+Usage: noolara COMMAND [arguments]
 
-Usage:
-  noolara new APP_PATH [--database=sqlite|postgresql|mysql] [--path=NOOLARA_CHECKOUT] [--git=URL]
-  noolara generate|g GENERATOR [args]     (run inside an application)
-  noolara COMMAND [args]                  (server, db:migrate, routes, ... run via `cargo run --`)
-  noolara version
+  new PATH [options]             Make an application (`noolara new --help` lists the options)
+  generate, g GENERATOR ...      Write code (`noolara generate` lists what there is)
+  destroy, d GENERATOR ...       Take back what a generator did
+  version                        The version of this command
+
+All other commands are those of the application, as with `cargo run --`:
+
+  server, s                      Start the server
+  test, t [NAME]                 Run the tests
+  help                           List the others, such as routes and db:migrate
 ";
 
-fn main() {
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let code = match run(&args) {
-        Ok(()) => 0,
+    match run(&args) {
+        Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e}");
-            1
-        }
-    };
-    std::process::exit(code);
-}
-
-/// `noolara new APP_PATH` with `--name=value` or `--name value` options.
-fn parse_new(args: &[String]) -> noolara::Result<(PathBuf, NewOptions)> {
-    let mut path = None;
-    let mut options = NewOptions::default();
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        if !arg.starts_with('-') {
-            if path.replace(PathBuf::from(arg)).is_some() {
-                return Err(noolara::Error::msg(format!("unexpected argument `{arg}`\n\n{USAGE}")));
-            }
-            continue;
-        }
-        let (name, value) = match arg.split_once('=') {
-            Some((name, value)) => (name, Some(value.to_string())),
-            None => (arg.as_str(), args.next().cloned()),
-        };
-        let value = value.filter(|v| !v.is_empty()).ok_or_else(|| noolara::Error::msg(format!("{name} needs a value")))?;
-        match name {
-            "--database" | "-d" => options.database = value,
-            "--git" => options.noolara_git = value,
-            "--path" => {
-                let absolute = std::fs::canonicalize(&value).map_err(|e| noolara::Error::msg(format!("--path {value}: {e}")))?;
-                options.noolara_path = Some(absolute.display().to_string());
-            }
-            _ => return Err(noolara::Error::msg(format!("unknown option `{name}`\n\n{USAGE}"))),
-        }
-    }
-    Ok((path.ok_or_else(|| noolara::Error::msg("usage: noolara new APP_PATH"))?, options))
-}
-
-fn run(args: &[String]) -> noolara::Result<()> {
-    let Some(command) = args.first() else {
-        println!("{USAGE}");
-        return Ok(());
-    };
-    match command.as_str() {
-        "new" => {
-            let (path, options) = parse_new(&args[1..])?;
-            generators::new_app(&path, &options)
-        }
-        "generate" | "g" => generators::generate(&std::env::current_dir()?, &args[1..]),
-        "version" | "-v" | "--version" => {
-            println!("noolara {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
-        }
-        "help" | "-h" | "--help" => {
-            println!("{USAGE}");
-            Ok(())
-        }
-        _ => {
-            // Forward app commands (server, db:migrate, routes, ...) to the application binary.
-            if !std::path::Path::new("Cargo.toml").exists() {
-                return Err(noolara::Error::msg(format!("`{command}` must be run inside a noolara application\n\n{USAGE}")));
-            }
-            let status = std::process::Command::new("cargo").arg("run").arg("--quiet").arg("--").args(args).status()?;
-            if status.success() { Ok(()) } else { Err(noolara::Error::msg(format!("command exited with {status}"))) }
+            ExitCode::FAILURE
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn parse(args: &str) -> noolara::Result<(PathBuf, NewOptions)> {
-        parse_new(&args.split_whitespace().map(String::from).collect::<Vec<_>>())
-    }
-
-    #[test]
-    fn options_of_new() {
-        let (path, options) = parse("blog -d postgresql --git=https://example.com/noolara").unwrap();
-        assert_eq!((path, options.database.as_str()), (PathBuf::from("blog"), "postgresql"));
-        assert_eq!((options.noolara_git.as_str(), options.noolara_path), ("https://example.com/noolara", None));
-        assert!(parse("--path . blog").unwrap().1.noolara_path.unwrap().starts_with('/'));
-        for wrong in ["", "blog --databse mysql", "blog shop", "blog --path", "blog --path=/does/not/exist"] {
-            assert!(parse(wrong).is_err(), "{wrong}");
+fn run(args: &[String]) -> noolara::Result<ExitCode> {
+    let (command, rest) = args.split_first().map_or(("--help", args), |(command, rest)| (command.as_str(), rest));
+    let root = Config::find_root();
+    let is_inside = root.join("Cargo.toml").is_file();
+    match command {
+        "new" => generators::new_app(&std::env::current_dir()?, rest)?,
+        "generate" | "g" => generators::generate(&root, rest)?,
+        "destroy" | "d" => generators::destroy(&root, rest)?,
+        "version" | "-v" | "--version" => println!("noolara {}", env!("CARGO_PKG_VERSION")),
+        "-h" | "--help" => println!("{HELP}"),
+        "help" if !is_inside => println!("{HELP}"),
+        _ if !is_inside => {
+            return Err(noolara::Error::msg(format!("{command} is for applications, and this isn't the directory of one\n\n{HELP}")));
         }
+        "test" | "t" => return cargo(&root, &["test"], rest),
+        _ => return cargo(&root, &["run", "--quiet", "--"], args),
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cargo(root: &std::path::Path, command: &[&str], args: &[String]) -> noolara::Result<ExitCode> {
+    let status = Command::new("cargo").args(command).args(args).current_dir(root).status()?;
+    Ok(if status.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }

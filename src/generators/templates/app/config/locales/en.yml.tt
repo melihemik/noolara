@@ -1,0 +1,3 @@
+# Texts by their names: {{ t("hello") }} in templates, c.t("hello") in actions.
+en:
+  hello: "Hello world"

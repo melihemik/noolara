@@ -1,0 +1,9 @@
+//! Mails. `cargo run -- generate mailer` adds more.
+
+use noolara::prelude::*;
+
+/// Examples of all mails, which are at `/noolara/mailers` in development.
+pub fn register(app: Application) -> Application {
+    app
+    // noolara:mailers
+}

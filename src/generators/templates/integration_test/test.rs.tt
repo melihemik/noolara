@@ -1,0 +1,7 @@
+use crate::support::client;
+
+#[tokio::test]
+async fn <%= name %>() {
+    let client = client().await;
+    client.get("/").await.assert_ok();
+}

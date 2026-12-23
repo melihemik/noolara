@@ -12,12 +12,11 @@ fn failed<T>(message: String) -> Result<T> {
     Err(Error::Migration(message))
 }
 
+/// Make one of the changes that [`Op::for_dialect`] returns.
 pub(super) fn apply<'a>(db: &'a Db, op: &'a Op) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
         let d = db.dialect();
         match op {
-            Op::UpOnly(ops) => apply_all(db, ops).await?,
-            Op::Only(dialect, ops) if *dialect == d => apply_all(db, ops).await?,
             Op::Run(step) => step.0(db.clone()).await?,
             _ if d == Dialect::Sqlite && op.rebuilds() => rebuild(db, op).await?,
             Op::RenameTable(from, to) => {
@@ -58,13 +57,6 @@ pub(super) fn apply<'a>(db: &'a Db, op: &'a Op) -> BoxFuture<'a, Result<()>> {
         }
         Ok(())
     })
-}
-
-pub(super) async fn apply_all(db: &Db, ops: &[Op]) -> Result<()> {
-    for op in ops {
-        apply(db, op).await?;
-    }
-    Ok(())
 }
 
 async fn run(db: &Db, op: &Op) -> Result<()> {

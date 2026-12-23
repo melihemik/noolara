@@ -197,7 +197,7 @@ impl Cable {
 
     pub(crate) async fn broadcast_json(&self, stream: String, message: String) -> Result<()> {
         let app = self.app()?;
-        match app.db().cloned() {
+        match app.database().cloned() {
             Some(db) => db.after_commit(move |db| async move { app.cable().publish(Some(&db), &stream, &message).await }).await,
             None => self.publish(None, &stream, &message).await,
         }
@@ -258,7 +258,7 @@ impl Cable {
 
     /// Make sure that the listeners of this process get what other processes send.
     async fn listen_to_others(&self) -> Result<()> {
-        match self.app()?.db() {
+        match self.app()?.database() {
             Some(db) if self.adapter == Adapter::Database => self.reader.start(db).await,
             _ => Ok(()),
         }

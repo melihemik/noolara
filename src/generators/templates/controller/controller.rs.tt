@@ -1,0 +1,27 @@
+use noolara::prelude::*;
+
+pub struct <%= class %>;
+
+impl Controller for <%= class %> {}
+<% if is_resource is defined %>
+
+impl Resource for <%= class %> {}
+<% endif %>
+<% if actions %>
+
+impl <%= class %> {
+<% for action in actions %>
+    /// GET <%= url %>/<%= action %>
+    pub async fn <%= action %>(c: Context) -> Result<Response> {
+<% if is_api %>
+        c.json(&json!({}))
+<% else %>
+        c.render("<%= action %>", context! {})
+<% endif %>
+    }
+<% if not loop.last %>
+
+<% endif %>
+<% endfor %>
+}
+<% endif %>

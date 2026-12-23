@@ -171,7 +171,7 @@ impl App {
     /// In development there is a page about migrations that haven't run yet, instead of errors
     /// about missing tables.
     async fn check_migrations(&self, c: &Context) -> Result<()> {
-        let is_known = self.0.migrated.load(Ordering::Relaxed) || self.0.migrations.is_empty() || self.db().is_none();
+        let is_known = self.0.migrated.load(Ordering::Relaxed) || self.0.migrations.is_empty() || self.database().is_none();
         if is_known || !self.config().env.is_development() || c.path() == MIGRATE_PATH {
             return Ok(());
         }

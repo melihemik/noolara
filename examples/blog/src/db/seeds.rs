@@ -3,7 +3,7 @@ use noolara::prelude::*;
 
 /// `cargo run -- db:seed`
 pub async fn run(app: App) -> noolara::Result<()> {
-    let db = app.db().ok_or_else(|| Error::msg("no database"))?;
+    let db = app.db()?;
     if Post::count(db).await? == 0 {
         Post::create(
             db,

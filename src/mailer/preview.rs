@@ -40,7 +40,7 @@ impl Preview {
     /// The mail, without a trace of what was saved in order to make it.
     async fn mail(&self, app: &App, locale: &str) -> Result<Mail> {
         let mail = i18n::with_locale(locale, (self.compose)(app.clone()));
-        let mut mail = match app.db() {
+        let mut mail = match app.database() {
             Some(db) => db.rehearse(mail).await?,
             None => mail.await?,
         };

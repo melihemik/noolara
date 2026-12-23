@@ -1,0 +1,20 @@
+use noolara::prelude::*;
+
+/// Have it done with `<%= class %> {}.perform_later().await?`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct <%= class %> {
+    // What it needs to know, for example the id of a record.
+}
+
+impl Job for <%= class %> {
+<% if queue %>
+    fn queue() -> &'static str {
+        "<%= queue %>"
+    }
+
+<% endif %>
+    async fn perform(self, _app: App) -> Result<()> {
+        // Do something later.
+        Ok(())
+    }
+}

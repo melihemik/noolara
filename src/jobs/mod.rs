@@ -286,7 +286,7 @@ impl JobSystem {
         if self.adapter() != Adapter::Database {
             return Ok(Store::Memory(self.memory.clone()));
         }
-        let db = self.app()?.db().cloned().ok_or_else(|| Error::Config("jobs.adapter = \"database\" needs a database".into()))?;
+        let db = self.app()?.db().cloned().map_err(|_| Error::Config("jobs.adapter = \"database\" needs a database".into()))?;
         Ok(Store::Database(Database { db, keep_finished: Duration::hours(self.settings.keep_finished_hours.into()) }))
     }
 
@@ -324,7 +324,7 @@ impl JobSystem {
             wake.notify_one();
             Ok(())
         };
-        match app.db() {
+        match app.database() {
             Some(db) => db.after_commit(|_| push).await,
             None => push.await,
         }
@@ -358,7 +358,7 @@ impl JobSystem {
     pub(crate) fn start_in_server(&self) {
         let is_needed = match self.adapter() {
             Adapter::Async => true,
-            Adapter::Database => self.settings.in_server && self.app().is_ok_and(|app| app.db().is_some()),
+            Adapter::Database => self.settings.in_server && self.app().is_ok_and(|app| app.database().is_some()),
             Adapter::Inline | Adapter::Test => false,
         };
         if is_needed {

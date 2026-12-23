@@ -1,0 +1,57 @@
+use crate::models::<%= class %>;
+use noolara::prelude::*;
+
+pub struct <%= controller %>;
+
+impl Controller for <%= controller %> {}
+
+impl Resource for <%= controller %> {
+    /// GET <%= url %>
+    async fn index(c: Context) -> Result<Response> {
+        c.json(&<%= class %>::query()<% if files %>.includes("<%= files %>")<% endif %>.order_desc("<%= "created_at" if has_uuids else "id" %>").all(c.db()?).await?)
+    }
+
+    /// GET <%= url %>/1
+    async fn show(c: Context) -> Result<Response> {
+        c.json(&find_<%= one %>(&c).await?)
+    }
+
+    /// POST <%= url %>. If something is wrong, the answer is 422 with the errors.
+    async fn create(c: Context) -> Result<Response> {
+        let mut <%= one %> = <%= class %>::new_from(&<%= one %>_params(&c)?)?;
+        <%= one %>.save(c.db()?).await?;
+        let location = c.url_for("<%= route %>", &[&<%= one %>.to_param()])?;
+        Ok(c.json(&<%= one %>)?.with_status(201).with_header("location", location))
+    }
+
+    /// PATCH <%= url %>/1
+    async fn update(c: Context) -> Result<Response> {
+        let mut <%= one %> = find_<%= one %>(&c).await?;
+        <%= one %>.update(c.db()?, &<%= one %>_params(&c)?).await?;
+        c.json(&<%= one %>)
+    }
+
+    /// DELETE <%= url %>/1
+    async fn destroy(c: Context) -> Result<Response> {
+        find_<%= one %>(&c).await?.destroy(c.db()?).await?;
+        Ok(Response::no_content())
+    }
+}
+
+/// The <%= lower %> that the address is about.
+async fn find_<%= one %>(c: &Context) -> Result<<%= class %>> {
+<% if files %>
+    <%= class %>::query().includes("<%= files %>").find(c.db()?, c.id<% if has_uuids %>_as::<Uuid><% endif %>()?).await
+<% else %>
+    <%= class %>::find(c.db()?, c.id<% if has_uuids %>_as::<Uuid><% endif %>()?).await
+<% endif %>
+}
+
+/// What may be set from outside.
+fn <%= one %>_params(c: &Context) -> Result<Params> {
+<% if params %>
+    c.params().expect("<%= one %>", &["<%= params | join("\", \"") %>"])
+<% else %>
+    c.params().expect("<%= one %>", &[] as &[&str])
+<% endif %>
+}

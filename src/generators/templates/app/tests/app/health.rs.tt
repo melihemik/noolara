@@ -1,0 +1,6 @@
+use crate::support::client;
+
+#[tokio::test]
+async fn health_check() {
+    client().await.get("/up").await.assert_ok();
+}

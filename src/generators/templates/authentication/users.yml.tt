@@ -1,0 +1,9 @@
+# Those who sign in during tests. The user `one` is who `client()` in tests/app/support.rs is.
+<% for label in ["one", "two"] %>
+<%= label %>:
+  email_address: <%= label %>@example.com
+  password: password
+<% if not loop.last %>
+
+<% endif %>
+<% endfor %>

@@ -1,12 +1,14 @@
 //! Applying and reverting migrations.
 
-use super::apply::apply_all;
+use super::apply::apply;
+use super::schema::Op;
 use super::{Migration, Schema};
 use crate::error::{Error, Result};
 use crate::record::db::{Db, Dialect, FromRow, PoolOptions};
 use crate::record::value::Value;
 use std::collections::BTreeSet;
 use std::future::Future;
+use std::time::Instant;
 
 /// Status of one migration.
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +25,7 @@ pub struct MigrationStatus {
 pub struct Migrator<'a> {
     db: &'a Db,
     migrations: Vec<&'a dyn Migration>,
+    report: Option<Box<dyn Fn(&str) + Send + Sync + 'a>>,
 }
 
 /// Versions are numbers, however many digits they have.
@@ -39,7 +42,27 @@ impl<'a> Migrator<'a> {
     /// Build a migrator from borrowed migrations (app + framework migrations).
     pub fn from_refs(db: &'a Db, mut migrations: Vec<&'a dyn Migration>) -> Self {
         migrations.sort_by(|a, b| order(a.version()).cmp(&order(b.version())));
-        Migrator { db, migrations }
+        Migrator { db, migrations, report: None }
+    }
+
+    /// Tell this function what happens, line by line, instead of the log.
+    ///
+    /// ```no_run
+    /// # async fn f(app: noolara::App) -> noolara::Result<()> {
+    /// app.migrator()?.reporting_to(|line| println!("{line}")).migrate().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn reporting_to(mut self, report: impl Fn(&str) + Send + Sync + 'a) -> Self {
+        self.report = Some(Box::new(report));
+        self
+    }
+
+    fn report(&self, line: &str) {
+        match &self.report {
+            Some(report) => report(line),
+            None => log::info!("{line}"),
+        }
     }
 
     /// Versions already applied.
@@ -92,9 +115,8 @@ impl<'a> Migrator<'a> {
 
     /// Apply or revert migrations so the schema is at `version`; `0` reverts all of them.
     pub async fn migrate_to(&self, version: &str) -> Result<Vec<String>> {
-        let known = self.migrations.iter().any(|m| m.version() == version);
-        if !known && !order(version).1.is_empty() {
-            return Err(Error::Migration(format!("there is no migration with version {version}")));
+        if !order(version).1.is_empty() {
+            self.find(version)?;
         }
         self.check()?;
         self.exclusively(async {
@@ -113,6 +135,33 @@ impl<'a> Migrator<'a> {
     pub async fn rollback(&self, steps: usize) -> Result<Vec<String>> {
         self.check()?;
         self.exclusively(async { self.run_all(self.last_applied(steps).await?, false).await }).await
+    }
+
+    /// Apply the next `steps` migrations (`db:forward`).
+    pub async fn forward(&self, steps: usize) -> Result<Vec<String>> {
+        self.exclusively(async { self.run_all(self.pending().await?.into_iter().take(steps).collect(), true).await }).await
+    }
+
+    /// Apply this migration, whatever becomes of the others (`db:migrate:up`).
+    pub async fn up(&self, version: &str) -> Result<Vec<String>> {
+        self.run_one(version, true).await
+    }
+
+    /// Revert this migration, also if it isn't the last one (`db:migrate:down`).
+    pub async fn down(&self, version: &str) -> Result<Vec<String>> {
+        self.run_one(version, false).await
+    }
+
+    async fn run_one(&self, version: &str, up: bool) -> Result<Vec<String>> {
+        self.check()?;
+        let migration = self.find(version)?;
+        let is_applied = self.applied_versions().await?.contains(version);
+        self.exclusively(async { self.run_all(Vec::from_iter((is_applied != up).then_some(migration)), up).await }).await
+    }
+
+    fn find(&self, version: &str) -> Result<&'a dyn Migration> {
+        let found = self.migrations.iter().copied().find(|m| m.version() == version);
+        found.ok_or_else(|| Error::Migration(format!("there is no migration with version {version}")))
     }
 
     /// Revert the last `steps` applied migrations and apply them again (`db:migrate:redo`).
@@ -135,6 +184,11 @@ impl<'a> Migrator<'a> {
 
     /// Two migrations with one version would count as one.
     fn check(&self) -> Result<()> {
+        if let Some(migration) = self.migrations.iter().find(|m| m.version().is_empty()) {
+            let name = migration.name();
+            let module = format!("m{}_{}", chrono::Utc::now().format("%Y%m%d%H%M%S"), crate::support::underscore(name));
+            return Err(Error::Migration(format!("{name} has no version: put it into a module that begins with one, such as {module}")));
+        }
         match self.migrations.windows(2).find(|pair| pair[0].version() == pair[1].version()) {
             Some([a, b]) => {
                 Err(Error::Migration(format!("{} and {} have the same version {}; change one of them", a.name(), b.name(), a.version())))
@@ -180,9 +234,15 @@ impl<'a> Migrator<'a> {
         let mut done = Vec::new();
         for migration in migrations {
             let name = format!("{} {}", migration.version(), migration.name());
-            log::info!("== {name}: {}", if up { "migrating" } else { "reverting" });
+            self.report(&format!("== {name}: {}", if up { "migrating" } else { "reverting" }));
+            let started = Instant::now();
             match self.run(migration, up).await {
-                Ok(true) => done.push(name),
+                Ok(true) => {
+                    let (what, seconds) = (if up { "migrated" } else { "reverted" }, started.elapsed().as_secs_f64());
+                    self.report(&format!("== {name}: {what} ({seconds:.4}s)"));
+                    done.push(name);
+                }
+                // Another process was faster.
                 Ok(false) => {}
                 Err(e) => {
                     let reason = match e {
@@ -206,22 +266,27 @@ impl<'a> Migrator<'a> {
         } else {
             migration.down(&mut schema)
         }
+        let ops = Op::for_dialect(schema.ops, self.db.dialect());
         // Changes that can't be made at all are better found before anything is done.
-        for op in &schema.ops {
-            if let super::schema::Op::Irreversible(_) = op {
+        for op in &ops {
+            if let Op::Irreversible(_) = op {
                 op.statements(self.db.dialect())?;
             }
         }
-        let rebuilds = self.db.dialect() == Dialect::Sqlite && schema.ops.iter().any(|op| op.rebuilds());
+        let rebuilds = self.db.dialect() == Dialect::Sqlite && ops.iter().any(Op::rebuilds);
         let version: [Value; 1] = [migration.version().into()];
         let body = |db: Db| {
-            let (schema, version) = (&schema, &version);
+            let (ops, version) = (&ops, &version);
             Box::pin(async move {
                 let applied = db.scalar::<i64>("SELECT COUNT(*) FROM schema_migrations WHERE version = ?", version).await? > 0;
                 if applied == up {
                     return Ok(false);
                 }
-                apply_all(&db, &schema.ops).await?;
+                for op in ops {
+                    let started = Instant::now();
+                    apply(&db, op).await?;
+                    self.report(&format!("   {op} ({:.4}s)", started.elapsed().as_secs_f64()));
+                }
                 if rebuilds {
                     check_foreign_keys(&db).await?;
                 }

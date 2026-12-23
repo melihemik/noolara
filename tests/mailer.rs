@@ -87,7 +87,8 @@ async fn templates() {
     assert_eq!((mail.subject.as_str(), mail.text_body.as_deref()), ("Hoş geldin Ada", Some("Merhaba Ada!")));
     let mail = app.mailer().compose("user_mailer/new_invoice", context! { number => 7 }).unwrap();
     assert_eq!((mail.subject.as_str(), mail.text_body.as_deref(), mail.html_body), ("New invoice", Some("7 of Shop"), None));
-    assert!(Mail::render("user_mailer/welcome", ()).unwrap_err().to_string().contains("no current app"));
+    let elsewhere = std::thread::spawn(|| Mail::render("user_mailer/welcome", ()).unwrap_err().to_string());
+    assert!(elsewhere.join().unwrap().contains("no current app"));
     let error = app.mailer().compose("user_mailer/nothing", ()).unwrap_err().to_string();
     assert!(error.starts_with("Missing template user_mailer/nothing.html or user_mailer/nothing.text in "), "{error}");
 

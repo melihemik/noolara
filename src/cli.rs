@@ -1,12 +1,13 @@
 //! The application command line (`bin/rails`): `cargo run -- <command>`.
 
 use crate::app::{App, Application};
-use crate::config::{Config, Credentials, LogConfig};
+use crate::config::{Config, Credentials, Environment, LogConfig};
 use crate::error::{Error, Result};
 use crate::record::Db;
 use crate::record::db::{name_of, redact_url};
 use crate::support::current;
 use std::io::Write;
+use std::process::ExitCode;
 
 const HELP: &str = "\
 Usage: cargo run -- <command> [options]
@@ -35,7 +36,8 @@ Usage: cargo run -- <command> [options]
   credentials:show                Print decrypted credentials
   credentials:edit                Edit credentials with $EDITOR
   secret                          Generate a secret key base
-  generate, g <generator> ...     Run a generator (see `noolara help generate`)
+  generate, g <generator> ...     Write code (`generate` alone lists what there is)
+  destroy, d <generator> ...      Take back what a generator did
   about                           Framework and environment information
 ";
 
@@ -76,6 +78,61 @@ fn init_logging(settings: &LogConfig) {
         .try_init();
 }
 
+/// The program of an application: it does what the arguments say, and starts the server if there
+/// are none.
+///
+/// ```no_run
+/// use noolara::prelude::*;
+/// use std::process::ExitCode;
+///
+/// fn application(config: Config) -> Application {
+///     Application::with_config(config).routes(|r| {
+///         r.root(|_c: Context| async { Ok(Response::text("Hello!")) });
+///     })
+/// }
+///
+/// fn main() -> ExitCode {
+///     noolara::run(application)
+/// }
+/// ```
+///
+/// `-e production` runs a command in another environment than `NOOLARA_ENV` says.
+pub fn main(application: impl FnOnce(Config) -> Application) -> ExitCode {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let outcome = in_environment(&mut args).and_then(|env| {
+        let config = Config::load_from(&Config::find_root(), env)?;
+        // What the application does with files works the same from all of its directories.
+        std::env::set_current_dir(&config.root)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        runtime.block_on(run(application(config), args))
+    });
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Take `-e production` out of the arguments, or `NOOLARA_ENV=production`.
+fn in_environment(args: &mut Vec<String>) -> Result<Environment> {
+    let is_long = |arg: &str| arg.starts_with("--environment=") || arg.starts_with("NOOLARA_ENV=");
+    let Some(at) = args.iter().position(|arg| is_long(arg) || arg == "-e" || arg == "--environment") else {
+        return Ok(Environment::current());
+    };
+    let arg = args.remove(at);
+    let name = match arg.split_once('=') {
+        Some((_, name)) => name.to_string(),
+        None if at < args.len() => args.remove(at),
+        None => String::new(),
+    };
+    if name.is_empty() {
+        return Err(Error::msg(format!("{arg} needs the name of an environment, such as production")));
+    }
+    Ok(Environment::parse(&name))
+}
+
 /// Run a command against an application.
 pub async fn run(application: Application, args: Vec<String>) -> Result<()> {
     init_logging(&application.config().log);
@@ -84,9 +141,12 @@ pub async fn run(application: Application, args: Vec<String>) -> Result<()> {
     match command.as_str() {
         "help" | "-h" | "--help" => {
             if rest.first().map(|s| s == "generate").unwrap_or(false) {
-                println!("{}", crate::generators::HELP);
+                println!("{}", crate::generators::help());
             } else {
                 println!("{HELP}");
+                for (at, task) in application.tasks().iter().enumerate() {
+                    println!("{}  {:<31} {}", if at == 0 { "Of this application:\n" } else { "" }, task.name, task.about);
+                }
             }
             Ok(())
         }
@@ -104,6 +164,7 @@ pub async fn run(application: Application, args: Vec<String>) -> Result<()> {
         }
         "credentials:edit" => edit_credentials(application.config()),
         "generate" | "g" => crate::generators::generate(&application.config().root, &rest),
+        "destroy" | "d" => crate::generators::destroy(&application.config().root, &rest),
         "db:create" => db_create(application.config()).await,
         "db:drop" => db_drop(application.config()).await,
         "db:reset" => {
@@ -125,9 +186,13 @@ pub async fn run(application: Application, args: Vec<String>) -> Result<()> {
             migrate(&app, None).await.map(|_| ())
         }
         _ => {
+            let task = application.tasks().iter().find(|task| task.name == command).cloned();
             let application = with_options(application, &command, &rest)?;
             let app = application.build().await?;
-            let outcome = run_app_command(&app, &command, &rest).await;
+            let outcome = match task {
+                Some(task) => app.scope((task.run)(app.clone(), rest)).await,
+                None => run_app_command(&app, &command, &rest).await,
+            };
             // Jobs in memory would get lost.
             app.jobs().stop().await;
             outcome
@@ -201,7 +266,7 @@ async fn run_app_command(app: &App, command: &str, rest: &[String]) -> Result<()
         }
         "db:seed" => app.seed().await,
         "db:fixtures:load" => {
-            let db = app.db().ok_or_else(|| Error::Config("there is no database: set database.url".into()))?;
+            let db = app.db()?;
             if app.config().env.is_production() {
                 return Err(Error::Config("fixtures replace what is in the tables; they are not for production".into()));
             }
@@ -242,7 +307,7 @@ async fn run_app_command(app: &App, command: &str, rest: &[String]) -> Result<()
         "storage:purge_unattached" => {
             let hours = flag(rest, "-o", "--older-than").map_or(Ok(48), |hours| hours.parse::<u32>());
             let hours = hours.map_err(|_| Error::msg("--older-than needs a number of hours"))?;
-            let db = app.db().ok_or_else(|| Error::Config("files need a database: set database.url".into()))?;
+            let db = app.db()?;
             let purged = app.storage().purge_unattached(db, chrono::Duration::hours(hours.into())).await?;
             println!("Files that were deleted: {purged}");
             Ok(())
@@ -265,7 +330,7 @@ async fn run_app_command(app: &App, command: &str, rest: &[String]) -> Result<()
 }
 
 async fn serve_with(app: &App, host: Option<String>, port: Option<u16>) -> Result<()> {
-    if app.db().is_some() && app.config().env.is_development() {
+    if app.database().is_some() && app.config().env.is_development() {
         let pending = app.migrator()?.pending().await?;
         if !pending.is_empty() {
             log::warn!("{} pending migration(s); run `cargo run -- db:migrate`", pending.len());

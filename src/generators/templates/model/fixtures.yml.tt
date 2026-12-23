@@ -1,0 +1,14 @@
+# The table <%= table %> in tests: client.fixture::<<%= class %>>("one").await
+<% for fixture in fixtures %>
+<% if fixture.lines %>
+<%= fixture.label %>:
+<% for line in fixture.lines %>
+  <%= line %>
+<% endfor %>
+<% else %>
+<%= fixture.label %>: {}
+<% endif %>
+<% if not loop.last %>
+
+<% endif %>
+<% endfor %>

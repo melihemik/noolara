@@ -1,0 +1,12 @@
+use noolara::prelude::*;
+
+pub struct PagesController;
+
+impl Controller for PagesController {}
+
+impl PagesController {
+    /// GET /
+    pub async fn home(c: Context) -> Result<Response> {
+        c.render("home", context! {})
+    }
+}

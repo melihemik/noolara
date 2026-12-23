@@ -234,3 +234,56 @@ fn mistakes_are_collected() {
     }
     assert!(matches!(table().path("post", &[]), Err(Error::Message(_))));
 }
+
+/// The actions of applications are in modules like these.
+mod controllers {
+    use super::*;
+
+    pub mod pages_controller {
+        use super::*;
+
+        pub struct PagesController;
+        impl Controller for PagesController {}
+        impl PagesController {
+            pub async fn home(_c: Context) -> Result<Response> {
+                Ok(Response::text("home"))
+            }
+        }
+    }
+
+    pub mod admin {
+        pub mod stats {
+            use super::super::*;
+            pub async fn index(_c: Context) -> Result<Response> {
+                Ok(Response::text("stats"))
+            }
+        }
+    }
+}
+
+#[test]
+fn actions_belong_to_their_controllers() {
+    use controllers::pages_controller::PagesController;
+    let table = draw(|r| {
+        r.controller::<Posts>(|r| {
+            r.controller::<PagesController>(|r| {
+                r.root(PagesController::home);
+                r.get("/other", page);
+                r.get("/closure", |_c: Context| async { Ok(Response::text("")) });
+            });
+            r.get("/stats", controllers::admin::stats::index);
+        });
+        r.get("/alone", |_c: Context| async { Ok(Response::text("")) });
+    });
+    for (url, action) in [("/", "pages#home"), ("/other", "pages#page"), ("/closure", "pages#closure"), ("/stats", "admin/stats#index")] {
+        assert_eq!(recognize(&table, "GET", url).split(' ').next(), Some(action), "{url}");
+    }
+    assert!(recognize(&table, "GET", "/alone").starts_with("-#alone"));
+
+    let mut r = Router::new();
+    r.controller::<Posts>(|r| {
+        r.scope("/x", |r| _ = r.get("/home", PagesController::home));
+    });
+    let error = r.build().map(|_| ()).unwrap_err().to_string();
+    assert!(error.contains("/x/home: PagesController::home has to be inside of `r.controller::<PagesController>("), "{error}");
+}

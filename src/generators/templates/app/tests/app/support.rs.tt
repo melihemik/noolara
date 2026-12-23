@@ -1,0 +1,10 @@
+//! What tests have in common.
+
+use noolara::prelude::*;
+use noolara::testing::TestClient;
+
+/// The application with the records of `tests/fixtures`.
+pub async fn client() -> TestClient {
+    let config = Config::test(env!("CARGO_MANIFEST_DIR")).unwrap();
+    TestClient::build(<%= library %>::application(config)).await.unwrap()
+}

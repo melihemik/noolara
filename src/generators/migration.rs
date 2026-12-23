@@ -1,0 +1,116 @@
+//! `generate migration`
+
+use super::Run;
+use super::field::{Field, parse_all};
+use super::name::checked;
+use crate::error::{Error, Result};
+use crate::support::{camelize, pluralize, singularize};
+use minijinja::context;
+
+const DIR: &str = "src/db/migrate";
+
+pub(super) fn migration(run: &Run) -> Result<()> {
+    let name = run.plain_name()?.given;
+    if run.files.is_undoing() {
+        return write(run, &name, Vec::new());
+    }
+    if let Some(existing) = find(run, &name) {
+        return Err(Error::msg(format!("there is a migration with this name already: {DIR}/{existing}.rs")));
+    }
+    if let Some(tables) = name.strip_prefix("create_join_table") {
+        let given = if run.rest().is_empty() {
+            tables.split('_').filter(|part| !part.is_empty()).map(String::from).collect()
+        } else {
+            run.rest().to_vec()
+        };
+        let [a, b] = &given[..] else {
+            return Err(Error::msg("which two tables? For example: generate migration CreateJoinTablePostsTags posts tags"));
+        };
+        return write(run, &name, vec![format!("s.create_join_table(\"{}\", \"{}\");", table_of(a)?, table_of(b)?)]);
+    }
+    let mut fields = parse_all(run.rest())?;
+    super::model::find_parents(run, &mut fields, None)?;
+    if let Some(table) = name.strip_prefix("create_") {
+        return create_table(run, &table_of(table)?, &fields);
+    }
+    let columns = fields.iter().filter(|field| !field.is_file());
+    let lines = if let Some((_, table)) = name.strip_prefix("add_").and_then(|rest| rest.rsplit_once("_to_")) {
+        let table = table_of(table)?;
+        columns.map(|field| add_column(&table, field)).collect()
+    } else if let Some((_, table)) = name.strip_prefix("remove_").and_then(|rest| rest.rsplit_once("_from_")) {
+        let table = table_of(table)?;
+        columns.map(|field| remove_column(&table, field)).collect()
+    } else if !fields.is_empty() {
+        return Err(Error::msg(format!(
+            "what should happen to these fields? Names such as Add{0}ToPosts, Remove{0}FromPosts and CreatePosts say it",
+            camelize(&fields[0].name)
+        )));
+    } else {
+        Vec::new()
+    };
+    write(run, &name, lines)
+}
+
+/// `Post` and `posts` are both about the table `posts`.
+fn table_of(name: &str) -> Result<String> {
+    Ok(pluralize(&singularize(&checked(name)?)))
+}
+
+fn add_column(table: &str, field: &Field) -> String {
+    let options = field.column_options();
+    if field.is_reference() {
+        return format!("s.add_reference(\"{table}\", \"{}\"){options};", field.name);
+    }
+    format!("s.add_column(\"{table}\", \"{}\", {}){options};", field.column(), field.column_type())
+}
+
+fn remove_column(table: &str, field: &Field) -> String {
+    if field.is_reference() {
+        return format!("s.remove_reference(\"{table}\", \"{}\"){};", field.name, field.column_options());
+    }
+    format!("s.remove_column_with_type(\"{table}\", \"{}\", {});", field.column(), field.column_type())
+}
+
+pub(super) fn create_table(run: &Run, table: &str, fields: &[Field]) -> Result<()> {
+    let mut lines = Vec::new();
+    if run.option("primary-key-type") == "uuid" {
+        lines.push("t.id(ColumnType::Uuid);".to_string());
+    }
+    lines.extend(fields.iter().filter_map(Field::table_line));
+    if run.has("timestamps") {
+        lines.push("t.timestamps();".into());
+    }
+    save(run, &format!("create_{table}"), "migration/create_table.rs", context! { table, lines })
+}
+
+fn write(run: &Run, name: &str, lines: Vec<String>) -> Result<()> {
+    save(run, name, "migration/migration.rs", context! { lines })
+}
+
+fn save(run: &Run, name: &str, template: &str, values: minijinja::Value) -> Result<()> {
+    let class = camelize(name);
+    let module = find(run, name).unwrap_or_else(|| format!("m{}_{name}", next_version(run)));
+    run.create(&format!("{DIR}/{module}.rs"), template, context! { class, ..values })?;
+    let list = format!("{DIR}/mod.rs");
+    run.files.declare(&list, &[&format!("mod {module};")])?;
+    run.files.insert(&list, "// noolara:migrations", &format!("Box::new({module}::{class}),"))
+}
+
+/// The module of a migration: `m20260102030405_create_posts`.
+fn find(run: &Run, name: &str) -> Option<String> {
+    let modules = run.files.names_in(DIR).into_iter().filter_map(|file| file.strip_suffix(".rs").map(String::from));
+    modules.into_iter().find(|module| version_of(module).is_some_and(|(_, rest)| rest == name))
+}
+
+fn version_of(module: &str) -> Option<(u64, &str)> {
+    let (version, name) = module.strip_prefix('m')?.split_once('_')?;
+    Some((version.parse().ok()?, name))
+}
+
+/// The current time, but later than all other migrations.
+fn next_version(run: &Run) -> u64 {
+    let now = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string().parse().unwrap_or_default();
+    let versions =
+        run.files.names_in(DIR).into_iter().filter_map(|file| version_of(file.trim_end_matches(".rs")).map(|(version, _)| version));
+    versions.max().map_or(now, |last| now.max(last + 1))
+}

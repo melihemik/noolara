@@ -238,9 +238,21 @@ impl Config {
             .expect("built-in defaults are valid")
     }
 
-    /// Configuration for tests rooted at `root` (reads files but never fails on a missing secret).
-    pub fn test(root: &Path) -> Result<Config> {
-        Self::load_from(root, Environment::Test)
+    /// The directory of the application: `NOOLARA_ROOT`, or else the closest one with a
+    /// `config/settings.toml` that the current directory is in, or else the current directory.
+    pub fn find_root() -> PathBuf {
+        if let Some(root) = std::env::var_os("NOOLARA_ROOT").filter(|root| !root.is_empty()) {
+            return root.into();
+        }
+        let here = std::env::current_dir().unwrap_or_else(|_| ".".into());
+        let root = here.ancestors().find(|dir| dir.join(DEFAULT_CONFIG_PATH).is_file());
+        root.map_or_else(|| here.clone(), Path::to_path_buf)
+    }
+
+    /// The configuration for tests of the application in this directory:
+    /// `Config::test(env!("CARGO_MANIFEST_DIR"))`.
+    pub fn test(root: impl AsRef<Path>) -> Result<Config> {
+        Self::load_from(root.as_ref(), Environment::Test)
     }
 
     fn apply_env_vars(doc: &mut toml::Value) {

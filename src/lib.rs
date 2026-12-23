@@ -43,6 +43,7 @@ pub mod support;
 pub mod testing;
 pub mod view;
 
+pub use cli::main as run;
 pub use error::{Error, Result};
 pub use noolara_macros::Model;
 
@@ -78,5 +79,6 @@ pub mod prelude {
     pub use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
     pub use rust_decimal::Decimal;
     pub use serde::{Deserialize, Serialize};
+    pub use serde_json::json;
     pub use uuid::Uuid;
 }

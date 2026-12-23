@@ -1,0 +1,19 @@
+<div id="{{ dom_id(<%= one %>) }}">
+<% for field in fields if field.is_shown %>
+  <p>
+    <strong><%= field.human %>:</strong>
+<% if field.is_list %>
+    {% for file in <%= one %>.<%= field.name %> %}
+      <br>{{ link_to(file.filename, file) }}
+    {% endfor %}
+<% elif field.is_file %>
+    {% if <%= one %>.<%= field.name %> %}{{ link_to(<%= one %>.<%= field.name %>.filename, <%= one %>.<%= field.name %>) }}{% endif %}
+<% elif field.is_time %>
+    {{ l(<%= one %>.<%= field.name %>) }}
+<% else %>
+    {{ <%= one %>.<%= field.column %> }}
+<% endif %>
+  </p>
+
+<% endfor %>
+</div>

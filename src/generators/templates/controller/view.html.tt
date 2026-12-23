@@ -1,0 +1,5 @@
+{{ provide("title", "<%= title %>") }}
+
+<h1><%= title %>: <%= human %></h1>
+
+<p>Find me in <%= path %></p>

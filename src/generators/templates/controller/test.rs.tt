@@ -1,0 +1,8 @@
+use crate::support::client;
+<% for action in actions %>
+
+#[tokio::test]
+async fn <%= action %>() {
+    client().await.get("<%= url %>/<%= action %>").await.assert_ok();
+}
+<% endfor %>

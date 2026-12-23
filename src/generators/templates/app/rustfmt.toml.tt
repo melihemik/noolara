@@ -1,0 +1,3 @@
+edition = "2024"
+# Routes and other lists are easier to read if every item is on a line of its own.
+use_small_heuristics = "Max"

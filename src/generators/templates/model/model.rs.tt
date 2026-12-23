@@ -1,0 +1,18 @@
+<% if parents %>
+use super::{<%= parents | join(", ") %>};
+<% endif %>
+use noolara::prelude::*;
+
+#[derive(Model, Debug, Clone, Default, Serialize)]
+pub struct <%= class %> {
+    pub id: <%= id_type %>,
+<% for line in lines %>
+    <%= line %>
+<% endfor %>
+<% if has_timestamps %>
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+<% endif %>
+}
+
+impl Model for <%= class %> {}

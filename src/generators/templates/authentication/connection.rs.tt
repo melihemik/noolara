@@ -1,0 +1,22 @@
+use crate::controllers::authentication::{current_user, resume_session};
+use crate::models::User;
+use noolara::cable;
+use noolara::prelude::*;
+
+/// Who is at the other end of a WebSocket. Only those who are signed in can open one, and channels
+/// find them with `sub.connection::<Connection>()?.user`.
+pub struct Connection {
+    pub user: User,
+}
+
+impl cable::Connection for Connection {
+    async fn connect(c: &Context) -> Result<Self> {
+        resume_session(c).await?;
+        Ok(Connection { user: current_user(c)? })
+    }
+
+    /// For `app.cable().disconnect(&user)`.
+    fn identifier(&self) -> String {
+        self.user.dom_id()
+    }
+}

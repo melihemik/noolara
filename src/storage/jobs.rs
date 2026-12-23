@@ -29,7 +29,7 @@ impl Job for PurgeJob {
     }
 
     async fn perform(self, app: App) -> Result<()> {
-        let db = database(&app)?;
+        let db = app.db()?;
         match Blob::find(db, self.blob_id).await {
             Ok(blob) => app.storage().purge(db, &blob).await,
             Err(Error::RecordNotFound(_)) => Ok(()),
@@ -81,7 +81,7 @@ impl Job for TransformJob {
     }
 
     async fn perform(self, app: App) -> Result<()> {
-        let db = database(&app)?;
+        let db = app.db()?;
         Blob::find(db, self.blob_id).await?.variant(self.variation)?.process(db).await
     }
 }
@@ -114,12 +114,8 @@ impl Job for PurgeUnattachedJob {
     }
 
     async fn perform(self, app: App) -> Result<()> {
-        let purged = app.storage().purge_unattached(database(&app)?, Duration::hours(self.after_hours.into())).await?;
+        let purged = app.storage().purge_unattached(app.db()?, Duration::hours(self.after_hours.into())).await?;
         log::info!("{purged} files that nobody needs are deleted");
         Ok(())
     }
-}
-
-fn database(app: &App) -> Result<&crate::record::Db> {
-    app.db().ok_or_else(|| Error::Config("files need a database: set database.url".into()))
 }

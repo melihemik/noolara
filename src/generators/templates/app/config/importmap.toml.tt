@@ -1,0 +1,5 @@
+# Every file in app/javascript is a module: `import "controllers/hello_controller"`. Turbo, Stimulus,
+# Action Cable and direct uploads come with noolara. Others are listed here:
+#
+# "chart.js" = "https://cdn.jsdelivr.net/npm/chart.js@4/+esm"
+# "sortable" = "sortable.js"       # a file in vendor/javascript

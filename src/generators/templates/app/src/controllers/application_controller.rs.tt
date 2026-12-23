@@ -1,0 +1,6 @@
+use noolara::prelude::*;
+
+/// What goes for all actions, because `routes.rs` puts them into this one.
+pub struct ApplicationController;
+
+impl Controller for ApplicationController {}

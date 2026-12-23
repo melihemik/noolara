@@ -1,0 +1,21 @@
+import consumer from "channels/consumer"
+
+consumer.subscriptions.create("<%= class %>", {
+  connected() {
+    // The server is ready for this subscription.
+  },
+
+  disconnected() {
+    // The server has ended it.
+  },
+
+  received(data) {
+    // Something was broadcast to the channel.
+    console.log("<%= class %>", data)
+  }<% for method in methods %>,
+
+  <%= method.method %>(data) {
+    return this.perform("<%= method.action %>", data)
+  }<% endfor %>
+
+})

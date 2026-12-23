@@ -1,0 +1,17 @@
+use noolara::prelude::*;
+
+pub struct <%= class %>;
+
+impl <%= class %> {
+<% for mail in mails %>
+    /// Send it with `<%= class %>::<%= mail.name %>("to@example.org")?.deliver_later().await?`. Its
+    /// subject is the translation `<%= module %>.<%= mail.name %>.subject`, or "<%= mail.subject %>".
+    pub fn <%= mail.name %>(to: &str) -> Result<Mail> {
+        let greeting = "Hi";
+        Ok(Mail::render("<%= module %>/<%= mail.name %>", context! { greeting })?.to(to))
+    }
+<% if not loop.last %>
+
+<% endif %>
+<% endfor %>
+}

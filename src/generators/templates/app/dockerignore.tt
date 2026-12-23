@@ -1,0 +1,10 @@
+/.git
+/.github
+/target
+/tmp
+/log
+/storage
+/config/master.key
+/config/credentials/*.key
+.env*
+Dockerfile

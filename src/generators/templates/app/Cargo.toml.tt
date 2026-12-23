@@ -1,0 +1,22 @@
+[package]
+name = "<%= app %>"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# More features: "smtp" to send mails, "images" for variants of pictures, "s3" to keep files in S3.
+noolara = <%= noolara %>
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+# Passwords take long to check, and without optimization very long.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+# The app is a workspace of its own, also inside of another one.
+[workspace]
