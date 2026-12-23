@@ -103,6 +103,14 @@ impl<K> Id<K> {
     pub fn get(&self) -> Option<&K> {
         self.key.as_ref()
     }
+
+    /// The key, or an error if the record isn't saved yet: `user_id: user.id.required()?`.
+    pub fn required(&self) -> Result<K>
+    where
+        K: Clone,
+    {
+        self.key.clone().ok_or_else(|| Error::msg("a record has no id before it's saved"))
+    }
 }
 
 impl<K: PrimaryKey> KeyField for Id<K> {

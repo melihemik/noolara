@@ -157,10 +157,16 @@ impl<M: Model> Query<M> {
     /// Load the records and destroy each of them, with callbacks and dependents, in one
     /// transaction. Returns them.
     pub async fn destroy_all(&self, db: &Db) -> Result<Vec<M>> {
+        self.destroy_each(db, |_| {}).await
+    }
+
+    /// The same for records that have to be told something first.
+    pub(crate) async fn destroy_each(&self, db: &Db, prepare: impl Fn(&mut M) + Send) -> Result<Vec<M>> {
         self.relation.check_deletable()?;
         let query = self.clone().unscope(Clause::Lock);
         db.join_transaction(|tx| async move {
-            let records = query.all(&tx).await?;
+            let mut records = query.all(&tx).await?;
+            records.iter_mut().for_each(prepare);
             for record in &records {
                 record.destroy(&tx).await?;
             }

@@ -133,6 +133,9 @@ pub trait ModelSchema: Sized + Send + Sync + Unpin + Clone + 'static {
     }
     #[doc(hidden)]
     fn reset_associations(&mut self) {}
+    /// Take the owner that this record is reached from as its parent (`inverse_of`).
+    #[doc(hidden)]
+    fn remember_parent(&mut self, _foreign_key: &str, _parent: &dyn std::any::Any) {}
     #[doc(hidden)]
     fn validate_associations<'a>(
         &'a mut self,

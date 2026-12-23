@@ -84,8 +84,15 @@ pub fn validate_parent<'a, O: ModelSchema, P: Model>(
     Box::pin(async move {
         let foreign_key = &association::<O>(name).foreign_key;
         let key = owner.attribute(foreign_key).unwrap_or_default();
+        let is_refused = dirty::refused_params(owner).iter().any(|(attribute, _)| attribute == foreign_key);
+        if is_refused {
+            // Once is enough: either there is another parent by now, or that one doesn't exist.
+            errors.remove(foreign_key);
+        }
         let exists = match field.loaded() {
-            Some(Some(parent)) if parent.is_new_record() || LookupKey::of(&parent.id_value()) == LookupKey::of(&key) => true,
+            Some(Some(parent)) if parent.is_new_record() => true,
+            _ if is_refused => false,
+            Some(Some(parent)) if LookupKey::of(&parent.id_value()) == LookupKey::of(&key) => true,
             _ if key.is_null() => false,
             // It existed when the record was saved with this key.
             _ if dirty::stored(owner).is_some() && dirty::unsaved_change(owner, foreign_key).is_none() => true,
@@ -287,6 +294,13 @@ pub fn destroy_related<'a, O: ModelSchema, T: Model>(
         match &relation.relation.owner {
             // Only the connection goes; the records themselves may belong to others too.
             Some(Owner::Link(link)) => link_rows(link).delete_all(db).await.map(|_| ()),
+            // Their callbacks can still ask for the owner, who isn't in the database after this.
+            _ if dependent == Dependent::Destroy => {
+                let mut parent = owner.clone();
+                parent.reset_associations();
+                let foreign_key = &association::<O>(name).foreign_key;
+                relation.destroy_each(db, |record| record.remember_parent(foreign_key, &parent)).await.map(|_| ())
+            }
             _ => release(db, relation, dependent).await,
         }
     })

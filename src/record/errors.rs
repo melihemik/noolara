@@ -162,6 +162,11 @@ impl Errors {
         Errors { model, context: self.context.clone(), entries: own.collect() }
     }
 
+    /// Take back what has been said about an attribute.
+    pub fn remove(&mut self, attribute: &str) {
+        self.entries.retain(|error| error.attribute != attribute);
+    }
+
     /// Drop all errors about an attribute except for the first one.
     pub(crate) fn keep_first(&mut self, attribute: &str) {
         let mut is_first = true;

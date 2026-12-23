@@ -97,7 +97,13 @@ pub struct Picture {
 }
 
 impl Model for Author {}
-impl Model for Profile {}
+impl Model for Profile {
+    /// Says goodbye to the author, who may be gone too.
+    async fn after_destroy_commit(&self, db: &Db) -> Result<()> {
+        assert_eq!(self.author(db).await?.id, self.author_id);
+        Ok(())
+    }
+}
 impl Model for Article {}
 impl Model for Comment {}
 impl Model for Tag {}
@@ -379,6 +385,18 @@ async fn records_saved_together() {
     assert_eq!(error.validation_errors().unwrap().full_messages(), ["Article must exist"]);
     comment.article_id = 98;
     assert!(comment.save(&db).await.is_err());
+    comment.restore_attributes().unwrap();
+    for wrong in ["", "that one", "99"] {
+        let form = Params::from_value(json!({ "article_id": wrong }));
+        for mut comment in [Comment { body: "?".into(), ..Default::default() }, comment.clone()] {
+            let error = comment.update(&db, &form).await.unwrap_err();
+            assert_eq!(error.validation_errors().unwrap().full_messages(), ["Article must exist"], "{wrong}");
+        }
+    }
+    let mut other = Comment::new_from(&Params::from_value(json!({ "body": "?", "article_id": "" }))).unwrap();
+    other.article = Article { title: "Its own".into(), author: ada.clone().into(), ..Default::default() }.into();
+    other.save(&db).await.unwrap();
+    other.article(&db).await.unwrap().destroy(&db).await.unwrap();
 
     // Nested attributes, as a form with `fields_for` sends them.
     let mut ada = Author::find(&db, ada.id.unwrap()).await.unwrap();

@@ -232,7 +232,7 @@ pub fn expand(model: &Model) -> Expansion {
     if model.associations().next().is_none() {
         return expansion;
     }
-    let (mut definitions, mut links, mut preloads) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut definitions, mut links, mut preloads, mut inverses) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut validate, mut parents, mut children, mut dependents) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut idents, mut names) = (Vec::new(), Vec::new());
     for (field, association) in model.associations() {
@@ -263,6 +263,13 @@ pub fn expand(model: &Model) -> Expansion {
                     let (counter, touch) = (attr::option(&association.counter_cache), attr::option(&association.touch));
                     links.push(quote!(#a::ParentLink::new::<#target>(#foreign_key, #counter, #touch)));
                 }
+                inverses.push(quote! {
+                    if foreign_key == #foreign_key {
+                        if let ::core::option::Option::Some(parent) = parent.downcast_ref::<#target>() {
+                            self.#ident = #a::BelongsTo::from_loaded(::core::option::Option::Some(::core::clone::Clone::clone(parent)));
+                        }
+                    }
+                });
                 parents.push(quote!(#a::save_parent::<Self, #target>(self, db, #name, #slot).await?;));
                 expansion.normalize.extend(quote!(#a::follow_parent::<Self, #target>(self, #name, #slot);));
             }
@@ -299,6 +306,14 @@ pub fn expand(model: &Model) -> Expansion {
             fn parent_links() -> &'static [#a::ParentLink] {
                 const LINKS: &[#a::ParentLink] = &[#(#links),*];
                 LINKS
+            }
+        }
+    });
+    let remember_parent = (!inverses.is_empty()).then(|| {
+        quote! {
+            #[allow(clippy::collapsible_if)]
+            fn remember_parent(&mut self, foreign_key: &str, parent: &dyn ::core::any::Any) {
+                #(#inverses)*
             }
         }
     });
@@ -355,6 +370,8 @@ pub fn expand(model: &Model) -> Expansion {
         fn reset_associations(&mut self) {
             #(self.#idents.reset();)*
         }
+
+        #remember_parent
 
         #[allow(unused_variables)]
         fn validate_associations<'a>(
