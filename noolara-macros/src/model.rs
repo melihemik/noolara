@@ -33,6 +33,8 @@ pub struct Field {
     pub secure_token: Option<usize>,
     pub normalizers: Vec<syn::Expr>,
     pub blank_to_none: bool,
+    /// Whether the encryption is deterministic.
+    pub encrypted: Option<bool>,
     pub validations: Vec<Validations>,
 }
 
@@ -72,6 +74,7 @@ impl Field {
             secure_token: None,
             normalizers: Vec::new(),
             blank_to_none: false,
+            encrypted: None,
             validations: Vec::new(),
         };
         let mut primary_key = false;
@@ -94,6 +97,16 @@ impl Field {
                 parsed.validations.push(Validations::parse(attribute)?);
             } else if path.is_ident("normalizes") {
                 parsed.parse_normalizers(attribute)?;
+            } else if path.is_ident("encrypts") {
+                let mut is_deterministic = false;
+                attr::attribute(attribute, |meta| match attr::name(&meta).as_str() {
+                    "deterministic" => {
+                        is_deterministic = !meta.input.peek(syn::Token![=]) || attr::boolean(&meta)?;
+                        Ok(())
+                    }
+                    _ => Err(attr::unknown(&meta, "deterministic")),
+                })?;
+                parsed.encrypted = Some(is_deterministic);
             } else if path.is_ident("secure_token") {
                 let mut length = 24;
                 attr::attribute(attribute, |meta| match attr::name(&meta).as_str() {
@@ -114,6 +127,23 @@ impl Field {
             }
         }
         Ok((parsed, primary_key))
+    }
+
+    /// Refuse what an encrypted column can't do.
+    fn check_encryption(&self) -> Result<()> {
+        let Some(is_deterministic) = self.encrypted else { return Ok(()) };
+        let uniqueness = || self.validations.iter().flat_map(Validations::uniqueness_cases);
+        if !self.is_column() {
+            return attr::error(self.ident.span(), "#[encrypts] is for fields with a column");
+        }
+        if !is_deterministic && uniqueness().next().is_some() {
+            return attr::error(self.ident.span(), "only what is encrypted deterministically can be unique: #[encrypts(deterministic)]");
+        }
+        if uniqueness().any(|is_case_sensitive| !is_case_sensitive) {
+            let message = "the case can't be ignored in what is encrypted; #[normalizes(downcase)] makes it the same";
+            return attr::error(self.ident.span(), message);
+        }
+        Ok(())
     }
 
     fn parse_normalizers(&mut self, attribute: &syn::Attribute) -> Result<()> {
@@ -228,7 +258,11 @@ impl Model {
     }
 
     fn check(&self) -> Result<()> {
+        if self.key.encrypted.is_some() {
+            return attr::error(self.key.ident.span(), "records are found by their key, so it can't be encrypted");
+        }
         for field in &self.fields {
+            field.check_encryption()?;
             let text_only = [("normalizes", field.is_normalized()), ("secure_token", field.secure_token.is_some())];
             if let Some((name, _)) = text_only.iter().find(|(_, used)| *used && !field.is_column() && !field.is_virtual()) {
                 return attr::error(field.ident.span(), format!("#[{name}] is for fields that hold text"));

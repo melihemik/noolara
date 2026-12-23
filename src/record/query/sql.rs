@@ -1,7 +1,7 @@
 //! Pieces of SQL: expressions, conditions, ordering and joins.
 
 use super::relation::Relation;
-use crate::record::db::Dialect;
+use crate::record::db::{Db, Dialect};
 use crate::record::value::Value;
 
 /// A statement under construction with its bind parameters.
@@ -9,11 +9,18 @@ pub(crate) struct Sql {
     pub dialect: Dialect,
     text: String,
     params: Vec<Value>,
+    /// In how many ways an encrypted value may have been written.
+    ways: usize,
 }
 
 impl Sql {
     pub fn new(dialect: Dialect) -> Self {
-        Sql { dialect, text: String::new(), params: Vec::new() }
+        Sql { dialect, text: String::new(), params: Vec::new(), ways: 1 }
+    }
+
+    /// For the database as it is, with all of its keys.
+    pub fn of(db: &Db) -> Self {
+        Sql { ways: db.encryption().map_or(1, |encryption| encryption.ways()), ..Sql::new(db.dialect()) }
     }
 
     pub fn push(&mut self, sql: &str) -> &mut Self {
@@ -43,6 +50,14 @@ impl Sql {
         self.text.push_str(sql);
         self.params.extend(params.iter().cloned());
         self
+    }
+
+    /// What the database may have for a value: an encrypted one may have been written with other keys.
+    fn forms(&self, value: &Value) -> Vec<Value> {
+        match value {
+            Value::Secret(secret) => secret.in_all_ways(self.ways).collect(),
+            other => vec![other.clone()],
+        }
     }
 
     /// `write` for every item, with `separator` in between.
@@ -206,7 +221,7 @@ impl Order {
     }
 
     pub(crate) fn write(&self, sql: &mut Sql) {
-        let mut term = Sql::new(sql.dialect);
+        let mut term = Sql { ways: sql.ways, ..Sql::new(sql.dialect) };
         match &self.by {
             OrderBy::Column(name) => {
                 term.name(name);
@@ -220,10 +235,15 @@ impl Order {
                 sql.raw(raw, params);
                 return;
             }
+            OrderBy::Values(_, values) if values.is_empty() => {
+                term.push("CASE WHEN 1=0 THEN 0 END");
+            }
             OrderBy::Values(column, values) => {
                 term.push("CASE ").name(column);
-                for (i, v) in values.iter().enumerate() {
-                    term.push(" WHEN ").bind(v).push(&format!(" THEN {i}"));
+                for (i, value) in values.iter().enumerate() {
+                    for form in term.forms(value) {
+                        term.push(" WHEN ").bind(&form).push(&format!(" THEN {i}"));
+                    }
                 }
                 term.push(&format!(" ELSE {} END", values.len()));
             }
@@ -320,6 +340,13 @@ impl Condition {
                     _ => sql.push("1=0"),
                 };
             }
+            Condition::Compare { column, op, value: value @ Value::Secret(_) } if sql.ways > 1 => {
+                let forms = sql.forms(value);
+                sql.name(column).push(if *op == "=" { " IN (" } else { " NOT IN (" }).list(&forms, ", ", |sql, form| {
+                    sql.bind(form);
+                });
+                sql.push(")");
+            }
             Condition::Compare { column, op, value } => {
                 sql.name(column).push(&format!(" {op} ")).bind(value);
             }
@@ -344,8 +371,9 @@ impl Condition {
                         if !no_nulls {
                             sql.push("(").name(column).push(&format!(" IS {not}NULL")).push(if *negated { " AND " } else { " OR " });
                         }
-                        sql.name(column).push(&format!(" {not}IN (")).list(values, ", ", |sql, v| {
-                            sql.bind(v);
+                        let forms: Vec<Value> = values.into_iter().flat_map(|value| sql.forms(value)).collect();
+                        sql.name(column).push(&format!(" {not}IN (")).list(&forms, ", ", |sql, form| {
+                            sql.bind(form);
                         });
                         sql.push(if no_nulls { ")" } else { "))" });
                     }

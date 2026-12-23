@@ -87,8 +87,7 @@ impl<M> Query<M> {
 
     /// How the database is going to run the query.
     pub async fn explain(&self, db: &Db) -> Result<String> {
-        self.relation.check()?;
-        let (sql, params) = self.to_sql(db.dialect());
+        let (sql, params) = self.relation.sql_for(db)?;
         let explain = if db.dialect() == Dialect::Sqlite { "EXPLAIN QUERY PLAN" } else { "EXPLAIN" };
         let rows = db.fetch_all(&format!("{explain} {sql}"), &params).await?;
         let line = |row: Row| match row.get("detail") {

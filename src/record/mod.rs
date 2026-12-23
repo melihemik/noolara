@@ -53,6 +53,7 @@
 pub mod associations;
 pub mod db;
 mod dirty;
+pub mod encryption;
 pub mod errors;
 mod insert;
 pub mod key;
@@ -66,6 +67,7 @@ pub mod value;
 
 pub use associations::{BelongsTo, HasMany, HasOne};
 pub use db::{Db, Dialect, ExecResult, FromRow, Row};
+pub use encryption::Encryption;
 pub use errors::{ErrorEntry, Errors};
 pub use key::{Change, Id, KeyField, PrimaryKey};
 pub use migration::{ColumnDef, ColumnType, IndexDef, Migration, MigrationStatus, Migrator, OnDelete, Schema, TableBuilder};

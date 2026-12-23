@@ -52,14 +52,14 @@ impl Path {
                 owner_column: qualified(table, &association.foreign_key),
                 owner_attribute: None,
                 conditions: Vec::new(),
-                owner: Some(Owner::Link(Link {
+                owner: Some(Owner::Link(Box::new(Link {
                     table: table.clone(),
                     owner_column: association.foreign_key.clone(),
                     owner_key: Value::Null,
                     target_column: key.clone(),
                     values: Vec::new(),
                     target: None,
-                })),
+                }))),
             }),
             Some(Through::Association { .. }) => {
                 let (via, source) = association.through_parts(O::associations())?;
@@ -68,14 +68,14 @@ impl Path {
                 if source.kind == AssociationKind::BelongsTo {
                     path.joins = inner_join(hop, vec![(qualified(hop, &source.foreign_key), target_key)]);
                     if via.kind != AssociationKind::BelongsTo {
-                        path.owner = Some(Owner::Link(Link {
+                        path.owner = Some(Owner::Link(Box::new(Link {
                             table: hop.to_string(),
                             owner_column: via.foreign_key.clone(),
                             owner_key: Value::Null,
                             target_column: source.foreign_key.clone(),
                             values: via.polymorphic.iter().map(|(c, model)| (c.clone(), Value::from(*model))).collect(),
                             target: Some(via.target),
-                        }));
+                        })));
                     }
                 } else {
                     let hop_key = qualified(hop, (via.target.primary_key)());
@@ -150,7 +150,7 @@ pub fn related<O: ModelSchema, T: Model>(owner: &O, name: &str, scope: Scope<T>)
         return query.none();
     }
     query.relation.owner = path.owner.map(|owner| match owner {
-        Owner::Link(link) => Owner::Link(Link { owner_key: key.clone(), ..link }),
+        Owner::Link(link) => Owner::Link(Box::new(Link { owner_key: key.clone(), ..*link })),
         columns => columns,
     });
     query.relation.conditions.push(Condition::Compare { column: path.owner_column, op: "=", value: key });

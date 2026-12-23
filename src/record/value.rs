@@ -1,5 +1,6 @@
 //! Database values and conversions between Rust types and columns.
 
+use super::encryption::Secret;
 use super::errors::Errors;
 use crate::error::{Error, Result};
 use crate::http::Param;
@@ -32,6 +33,8 @@ pub enum Value {
     Time(NaiveTime),
     Json(serde_json::Value),
     Uuid(Uuid),
+    /// A value for an [encrypted](super::encryption) column.
+    Secret(Secret),
 }
 
 impl Value {
@@ -43,7 +46,7 @@ impl Value {
     /// also keeps prepared statements for `x = 1` and `x = 1.5` apart.
     pub(crate) fn postgres_cast(&self) -> &'static str {
         match self {
-            Value::Null | Value::Text(_) => "",
+            Value::Null | Value::Text(_) | Value::Secret(_) => "",
             Value::Bool(_) => "::bool",
             Value::Int(_) => "::int8",
             Value::Float(_) => "::float8",
@@ -133,6 +136,7 @@ impl std::fmt::Display for Value {
             Value::Time(t) => write!(f, "{}", t.format("%H:%M:%S%.f")),
             Value::Json(v) => write!(f, "{v}"),
             Value::Uuid(u) => write!(f, "{u}"),
+            Value::Secret(secret) => write!(f, "{secret}"),
         }
     }
 }

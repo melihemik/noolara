@@ -48,7 +48,10 @@ fn query<'q>(sql: &'q str, params: &'q [Value]) -> sqlx::query::Query<'q, Sqlite
             // longer ones are kept exactly, as text.
             Value::Decimal(d) if d.mantissa().unsigned_abs() < 1_000_000_000_000_000 => q.bind(d.to_f64()),
             Value::DateTime(t) => q.bind(format_db_timestamp(t)),
-            Value::Decimal(_) | Value::Date(_) | Value::Time(_) | Value::Json(_) | Value::Uuid(_) => q.bind(p.to_string()),
+            // `Db` has encrypted secrets before.
+            Value::Decimal(_) | Value::Date(_) | Value::Time(_) | Value::Json(_) | Value::Uuid(_) | Value::Secret(_) => {
+                q.bind(p.to_string())
+            }
         };
     }
     q

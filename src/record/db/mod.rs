@@ -15,12 +15,13 @@ pub use driver::PoolOptions;
 pub use introspection::{ColumnInfo, ForeignKeyInfo, IndexInfo};
 pub use row::{ExecResult, FromRow, Row};
 
+use super::encryption::Encryption;
 use super::value::{FromValue, Value};
 use crate::app::{App, AppInner};
 use crate::error::{Error, Result};
 use driver::{Command, Pool, Reply};
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Instant;
 use transaction::Transaction;
 
@@ -34,11 +35,15 @@ pub struct Db {
     dialect: Dialect,
     url: Arc<str>,
     log_queries: bool,
-    app: OwnApp,
+    owner: Arc<Mutex<Owner>>,
 }
 
-/// The app that uses the database. All handles know it.
-type OwnApp = Arc<Mutex<Weak<AppInner>>>;
+/// Who uses the database. All handles know it.
+#[derive(Default)]
+struct Owner {
+    app: Weak<AppInner>,
+    encryption: Option<Arc<Encryption>>,
+}
 
 impl std::fmt::Debug for Db {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -95,7 +100,7 @@ impl Db {
     pub async fn connect_with(url: &str, options: PoolOptions) -> Result<Db> {
         let dialect = Dialect::from_url(url)?;
         let pool = Pool::connect(dialect, url, &options).await.map_err(|error| not_connected(error, url))?;
-        Ok(Db { pool, transaction: None, dialect, url: url.into(), log_queries: false, app: OwnApp::default() })
+        Ok(Db { pool, transaction: None, dialect, url: url.into(), log_queries: false, owner: Arc::default() })
     }
 
     /// A fresh in-memory SQLite database (great for tests).
@@ -120,11 +125,30 @@ impl Db {
     /// The app that was built with this database, if there is one. If there are several, it's the
     /// last of them.
     pub(crate) fn app(&self) -> Option<App> {
-        App::upgrade(&self.app.lock().unwrap_or_else(|e| e.into_inner()))
+        App::upgrade(&self.owner().app)
     }
 
     pub(crate) fn set_app(&self, app: Weak<AppInner>) {
-        *self.app.lock().unwrap_or_else(|e| e.into_inner()) = app;
+        self.owner().app = app;
+    }
+
+    fn owner(&self) -> MutexGuard<'_, Owner> {
+        self.owner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The keys for [encrypted attributes](super::encryption). An application sets them.
+    pub fn encrypt_with(&self, encryption: Encryption) {
+        self.owner().encryption = Some(Arc::new(encryption));
+    }
+
+    pub(crate) fn encryption(&self) -> Option<Arc<Encryption>> {
+        self.owner().encryption.clone()
+    }
+
+    /// The keys, for something that can't be done without them.
+    pub(crate) fn encryption_or_err(&self) -> Result<Arc<Encryption>> {
+        let missing = || Error::Config("encrypted attributes need encryption.key: `cargo run -- db:encryption:init` makes one up".into());
+        self.encryption().ok_or_else(missing)
     }
 
     /// Open and idle connections in the pool.
@@ -151,10 +175,14 @@ impl Db {
 
     /// The one way to the database: every statement passes through here.
     async fn run(&self, command: Command, sql: &str, params: &[Value]) -> Result<Reply> {
+        let encrypted = match params.iter().any(|value| matches!(value, Value::Secret(_))) {
+            true => Cow::Owned(self.encryption_or_err()?.encrypt_all(params)?),
+            false => Cow::Borrowed(params),
+        };
         let (prepared, values) = match command {
             Command::Script => (Cow::Borrowed(sql), Cow::Borrowed(params)),
             _ => {
-                let (prepared, values) = self.dialect.prepare(sql, params)?;
+                let (prepared, values) = self.dialect.prepare(sql, &encrypted)?;
                 (Cow::Owned(prepared), values)
             }
         };

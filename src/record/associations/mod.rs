@@ -62,8 +62,10 @@ pub use loading::*;
 #[doc(hidden)]
 pub use nested::*;
 
+use super::encryption::Encrypted;
 use super::model::ModelSchema;
 use super::value::{ToValue, Value};
+use crate::error::Result;
 use crate::record::key::PrimaryKey;
 use crate::support::inflector::{pluralize, singularize};
 
@@ -110,6 +112,9 @@ pub struct Target {
     pub columns: fn() -> &'static [&'static str],
     pub associations: fn() -> &'static [Association],
     pub parent_links: fn() -> &'static [ParentLink],
+    /// Convert a value that a column is compared with, or set to, to the type of its field.
+    pub(crate) cast: fn(&str, Value) -> Result<Value>,
+    pub(crate) encrypted: fn() -> Encrypted,
     /// A key for a new row, if the application chooses it.
     pub(crate) new_key: fn() -> Option<Value>,
 }
@@ -123,8 +128,30 @@ impl Target {
             columns: M::column_names,
             associations: M::associations,
             parent_links: M::parent_links,
+            cast: |column, value| M::cast(column, M::normalize_value(column, value)?, true),
+            encrypted: M::encrypted_columns,
             new_key: || M::Key::generate().map(|k| k.to_value()),
         }
+    }
+
+    /// The model behind a table that associations lead to from here. In queries, a table may also
+    /// go by the name of the association.
+    pub(crate) fn find(self, table: &str) -> Option<Target> {
+        let mut found: Vec<(&str, Target)> = vec![("", self)];
+        let mut next = 0;
+        while let Some((_, model)) = found.get(next).copied() {
+            for association in (model.associations)() {
+                let target = association.target;
+                if (target.table)() == table {
+                    return Some(target);
+                }
+                if !found.iter().any(|(name, known)| *name == association.name && (known.table)() == (target.table)()) {
+                    found.push((association.name, target));
+                }
+            }
+            next += 1;
+        }
+        found.into_iter().find_map(|(name, target)| (name == table).then_some(target))
     }
 }
 

@@ -4,6 +4,7 @@ use super::BoxFuture;
 use super::associations::{count_associated, preload_all, update_parents};
 use super::db::Db;
 use super::dirty::{self, LOCK_VERSION, overwrite};
+use super::encryption::conceal;
 use super::errors::Errors;
 use super::insert::{Conflict, insert, insert_all};
 use super::key::{Change, saved_key};
@@ -301,6 +302,27 @@ pub trait Record: Model {
     /// Set further columns to the current time along with `updated_at`: `touch(:last_seen_at)`.
     fn touch_columns(&mut self, db: &Db, columns: &[&str]) -> impl Future<Output = Result<()>> + Send {
         async move { touch(self, db, columns).await }
+    }
+
+    /// Write the [encrypted](super::encryption) attributes that the database has again, with the
+    /// current key. Changes that aren't saved stay unsaved.
+    fn encrypt(&self, db: &Db) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            let row = row_of(self, "encrypt")?;
+            let encrypted = Self::encrypted_columns();
+            let columns: Vec<&str> = encrypted.iter().map(|(column, _)| *column).collect();
+            if columns.is_empty() {
+                return Ok(());
+            }
+            // Nobody may change them in between.
+            let rewrite = |tx| async move {
+                let stored = row.clone().lock().select(&columns.join(", ")).rows(&tx).await?.pop();
+                let values = stored.ok_or_else(|| gone(self))?.into_values();
+                let changes: Vec<(&str, Value)> = columns.iter().zip(values).map(|(c, v)| (*c, conceal(encrypted, c, v))).collect();
+                row.update_all(&tx, &changes).await.map(|_| ())
+            };
+            db.join_transaction(rewrite).await
+        }
     }
 
     /// Load the record again, forgetting unsaved changes and loaded associations.

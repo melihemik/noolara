@@ -2,8 +2,9 @@
 
 use super::sql::{Condition, Expr, Join, JoinValue, Order, OrderBy, Sql};
 use crate::error::{Error, Result};
-use crate::record::associations::{Association, AssociationKind, Link, Through};
+use crate::record::associations::{Association, AssociationKind, Link, Target, Through};
 use crate::record::db::{Db, Dialect, Row};
+use crate::record::encryption::{conceal, is_deterministic};
 use crate::record::value::Value;
 
 /// A common table expression (`WITH name AS (...)`).
@@ -19,18 +20,15 @@ pub(crate) enum Owner {
     /// Columns of theirs hold its key (and its type, if the association is polymorphic).
     Columns(Vec<String>),
     /// Rows of a join table.
-    Link(Link),
+    Link(Box<Link>),
 }
 
 #[derive(Clone)]
 pub(crate) struct Relation {
     pub table: String,
     pub primary_key: &'static str,
-    /// The table's columns, when known: they are qualified with the table's name.
-    pub columns: &'static [&'static str],
-    pub associations: fn() -> &'static [Association],
-    /// Convert a value to the type of a column's field.
-    pub cast: fn(&str, Value) -> Result<Value>,
+    /// What is known about the table, if it has a model.
+    pub model: Option<Target>,
     pub with: Vec<With>,
     pub select: Vec<Expr>,
     pub distinct: bool,
@@ -59,13 +57,11 @@ impl std::fmt::Debug for Relation {
 }
 
 impl Relation {
-    pub fn new(table: String, primary_key: &'static str, columns: &'static [&'static str]) -> Self {
+    pub fn new(table: String) -> Self {
         Relation {
             table,
-            primary_key,
-            columns,
-            associations: || &[],
-            cast: |_, value| Ok(value),
+            primary_key: "id",
+            model: None,
             with: Vec::new(),
             select: Vec::new(),
             distinct: false,
@@ -85,6 +81,10 @@ impl Relation {
         }
     }
 
+    pub fn of(model: Target) -> Self {
+        Relation { primary_key: (model.primary_key)(), model: Some(model), ..Relation::new((model.table)().to_string()) }
+    }
+
     pub fn fail(&mut self, message: impl Into<String>) {
         self.error.get_or_insert(message.into());
     }
@@ -101,14 +101,48 @@ impl Relation {
 
     /// Run the query.
     pub async fn rows(&self, db: &Db) -> Result<Vec<Row>> {
+        let (sql, params) = self.sql_for(db)?;
+        let mut rows = db.fetch_all(&sql, &params).await?;
+        self.decrypt(db, &mut rows)?;
+        Ok(rows)
+    }
+
+    /// The statement as the database gets it.
+    pub fn sql_for(&self, db: &Db) -> Result<(String, Vec<Value>)> {
         self.check()?;
-        let (sql, params) = self.to_sql(db.dialect());
-        db.fetch_all(&sql, &params).await
+        let mut sql = Sql::of(db);
+        self.write_select(&mut sql);
+        Ok(sql.finish())
+    }
+
+    /// Which columns of a result are encrypted.
+    fn encrypted(&self, columns: &[String]) -> Vec<usize> {
+        // Unless there is something like `posts.*`, each column belongs to an expression.
+        let is_listed = self.select.len() == columns.len();
+        let is_encrypted = |(i, name): &(usize, &String)| match self.select.get(*i) {
+            Some(Expr::Column(column)) if is_listed && !column.ends_with('*') => self.encryption(column).is_some(),
+            _ => self.encryption(name).is_some(),
+        };
+        columns.iter().enumerate().filter(is_encrypted).map(|(i, _)| i).collect()
+    }
+
+    fn decrypt(&self, db: &Db, rows: &mut [Row]) -> Result<()> {
+        let encrypted = rows.first().map_or_else(Vec::new, |row| self.encrypted(row.columns()));
+        if encrypted.is_empty() {
+            return Ok(());
+        }
+        let encryption = db.encryption_or_err()?;
+        rows.iter_mut().try_for_each(|row| encrypted.iter().try_for_each(|i| row.change(*i, |value| encryption.decrypt(value))))
+    }
+
+    /// The names of the table's columns, when known.
+    fn columns(&self) -> &'static [&'static str] {
+        self.model.map_or(&[], |model| (model.columns)())
     }
 
     /// `title` becomes `posts.title` when it is a known column, so joins don't make it ambiguous.
     pub fn resolve(&self, column: &str) -> String {
-        if self.columns.contains(&column) { format!("{}.{column}", self.table) } else { column.to_string() }
+        if self.columns().contains(&column) { format!("{}.{column}", self.table) } else { column.to_string() }
     }
 
     pub fn primary_key_column(&self) -> String {
@@ -122,22 +156,61 @@ impl Relation {
             Some(_) => return None,
             None => column,
         };
-        self.columns.contains(&name).then_some(name)
+        self.columns().contains(&name).then_some(name)
+    }
+
+    /// The model that a column belongs to, and its name without the table: one of this table, or
+    /// of one that associations lead to (`comments.body`).
+    fn field<'a>(&self, column: &'a str) -> Option<(Target, &'a str)> {
+        let model = self.model?;
+        if let Some(name) = self.own_column(column) {
+            return Some((model, name));
+        }
+        let (table, name) = column.rsplit_once('.')?;
+        model.find(table).filter(|model| (model.columns)().contains(&name)).map(|model| (model, name))
+    }
+
+    /// Whether a column is encrypted deterministically, if it's encrypted.
+    fn encryption(&self, column: &str) -> Option<bool> {
+        self.field(column).and_then(|(model, name)| is_deterministic((model.encrypted)(), name))
+    }
+
+    /// Why the database can't do something with a column: it doesn't see more of encrypted values
+    /// than whether they are the same, if at all.
+    pub fn encryption_problem(&self, column: &str, needs_only_equality: bool) -> Option<String> {
+        match self.encryption(column)? {
+            _ if !needs_only_equality => {
+                Some(format!("`{column}` is encrypted: the database can only tell whether it's equal to something"))
+            }
+            true => None,
+            false => Some(format!("`{column}` is encrypted differently each time, only #[encrypts(deterministic)] lets it be compared")),
+        }
+    }
+
+    fn check_encryption(&mut self, column: &str, needs_only_equality: bool) {
+        if let Some(problem) = self.encryption_problem(column, needs_only_equality) {
+            self.fail(problem);
+        }
     }
 
     /// A value in the type of the column; `None` for text that isn't one (`id = 'abc'`).
     pub fn convert(&self, column: &str, value: Value) -> Option<Value> {
-        match self.own_column(column) {
-            Some(name) if !value.is_null() => match (self.cast)(name, value.clone()) {
-                Ok(value) => Some(value),
-                Err(_) if matches!(value, Value::Text(_)) => None,
-                Err(_) => Some(value),
-            },
-            _ => Some(value),
+        if matches!(value, Value::Null | Value::Secret(_)) {
+            return Some(value);
         }
+        let Some((model, name)) = self.field(column) else { return Some(value) };
+        let value = match (model.cast)(name, value.clone()) {
+            Ok(value) => value,
+            Err(_) if matches!(value, Value::Text(_)) => return None,
+            Err(_) => value,
+        };
+        Some(conceal((model.encrypted)(), name, value))
     }
 
-    pub fn compare(&self, column: &str, op: &'static str, value: Value) -> Condition {
+    pub fn compare(&mut self, column: &str, op: &'static str, value: Value) -> Condition {
+        if !value.is_null() {
+            self.check_encryption(column, matches!(op, "=" | "!="));
+        }
         match self.convert(column, value) {
             Some(value) => Condition::Compare { column: self.resolve(column), op, value },
             // Everything that has a value differs from something it can't be.
@@ -146,9 +219,15 @@ impl Relation {
         }
     }
 
-    pub fn compare_list(&self, column: &str, values: impl Iterator<Item = Value>, negated: bool) -> Condition {
+    pub fn compare_list(&mut self, column: &str, values: impl Iterator<Item = Value>, negated: bool) -> Condition {
+        self.check_encryption(column, true);
         let values = values.filter_map(|v| self.convert(column, v)).collect();
         Condition::In { column: self.resolve(column), values, negated }
+    }
+
+    pub fn like(&mut self, column: &str, pattern: String, ignore_case: bool, negated: bool) -> Condition {
+        self.check_encryption(column, false);
+        Condition::Like { column: self.resolve(column), pattern, ignore_case, negated }
     }
 
     /// Parse the columns of a SELECT or GROUP BY list.
@@ -161,8 +240,16 @@ impl Relation {
     }
 
     pub fn push_order(&mut self, mut order: Order) {
-        if let OrderBy::Column(name) | OrderBy::Values(name, _) = &mut order.by {
-            *name = self.resolve(name);
+        if let OrderBy::Column(name) | OrderBy::Values(name, _) = &order.by {
+            self.check_encryption(name, matches!(order.by, OrderBy::Values(..)));
+        }
+        match &mut order.by {
+            OrderBy::Column(name) => *name = self.resolve(name),
+            OrderBy::Values(name, values) => {
+                *values = std::mem::take(values).into_iter().filter_map(|value| self.convert(name, value)).collect();
+                *name = self.resolve(name);
+            }
+            _ => {}
         }
         self.order.push(order);
     }
@@ -187,7 +274,7 @@ impl Relation {
 
     /// Whether there is an associated record, as a condition on the primary key.
     pub fn associated(&mut self, path: &str, missing: bool) -> Condition {
-        let mut keys = Relation { associations: self.associations, ..Relation::new(self.table.clone(), self.primary_key, self.columns) };
+        let mut keys = Relation { primary_key: self.primary_key, model: self.model, ..Relation::new(self.table.clone()) };
         keys.join_association(path, false);
         Condition::InQuery { column: self.primary_key_column(), query: self.nest_keys(keys), negated: missing }
     }
@@ -371,7 +458,7 @@ impl Relation {
 
     /// Join a (dotted) path of associations; returns the name the last table goes by.
     pub fn join_association(&mut self, path: &str, left: bool) -> Option<String> {
-        let mut associations = (self.associations)();
+        let mut associations = self.model.map_or(&[][..], |model| (model.associations)());
         let mut owner = Side { name: self.table.clone(), primary_key: self.primary_key };
         for name in path.split('.') {
             let Some(association) = associations.iter().find(|a| a.name == name) else {

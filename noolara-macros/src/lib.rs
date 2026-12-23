@@ -61,6 +61,9 @@ use syn::{DeriveInput, parse_macro_input};
 /// * `#[normalizes(...)]`: tidies up a text before it is validated or compared by a query:
 ///   `strip`, `squish`, `downcase`, `upcase`, `blank_to_none`, or `with = function`, a
 ///   `fn(&str) -> String`.
+/// * `#[encrypts]`: only the application can read what is in the column. With
+///   `#[encrypts(deterministic)]`, records can still be found by it. Needs a key, see
+///   `noolara::record::encryption`.
 /// * `#[secure_token]` or `#[secure_token(length = 36)]`: gets a random value when the record is
 ///   created, and a method `regenerate_<field>(db)`.
 ///
@@ -122,6 +125,7 @@ use syn::{DeriveInput, parse_macro_input};
         model,
         validates,
         normalizes,
+        encrypts,
         secure_token,
         belongs_to,
         has_one,

@@ -171,6 +171,20 @@ impl MessageEncryptor {
     pub fn encrypt_bytes(&self, plaintext: &[u8]) -> Result<String> {
         let mut nonce = [0u8; 12];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
+        self.encrypt_with(plaintext, nonce)
+    }
+
+    /// The same message each time that a text is encrypted, so that it can be compared. The nonce
+    /// depends on the text, because no two texts may have the same one.
+    pub(crate) fn encrypt_deterministically(&self, plaintext: &[u8], nonce_key: &[u8]) -> Result<String> {
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(nonce_key).expect("hmac accepts any key length");
+        mac.update(plaintext);
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&mac.finalize().into_bytes()[..12]);
+        self.encrypt_with(plaintext, nonce)
+    }
+
+    fn encrypt_with(&self, plaintext: &[u8], nonce: [u8; 12]) -> Result<String> {
         let payload = Payload { msg: plaintext, aad: self.purpose.as_bytes() };
         let ct = self.cipher.encrypt(Nonce::from_slice(&nonce), payload).map_err(|_| Error::msg("encryption failed"))?;
         Ok(format!("{}--{}", STANDARD.encode(ct), STANDARD.encode(nonce)))

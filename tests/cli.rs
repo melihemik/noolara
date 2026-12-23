@@ -370,5 +370,12 @@ fn credentials() {
     assert!(is_ok && output.contains("config/credentials/production.toml.enc"), "{output}");
     assert_eq!((site.ok("credentials:fetch key -e production"), site.ok("credentials:fetch aws.key")), ("live".into(), "abc".into()));
     assert!(site.fails("credentials:show -e staging").contains("there is no "));
+
+    // What a command prints for them is all that encrypted attributes need.
+    let output = site.ok("db:encryption:init");
+    let (is_ok, _) = edit(&output[output.find("[encryption]").unwrap()..], &["credentials:edit"]);
+    assert!(is_ok && !output.contains("previous_keys"), "{output}");
+    assert_eq!(site.ok("credentials:fetch encryption.key").len(), 64);
+    assert!(site.ok("db:encryption:init").contains("Move it to `previous_keys"));
     assert_eq!(std::fs::read_dir(site.path("private")).unwrap().count(), 0, "nothing readable is left");
 }

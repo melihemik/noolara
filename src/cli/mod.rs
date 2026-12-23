@@ -165,6 +165,7 @@ static COMMANDS: &[(&str, &[Command])] = &[
             Command::new("db:fixtures:load", "", "Fill the tables with the records in tests/fixtures", {
                 Run::App(|app, _| Box::pin(database::load_fixtures(app)))
             }),
+            Command::new("db:encryption:init", "", "Make up a key for encrypted attributes", Run::Settings(credentials::encryption)),
             Command::new("dbconsole", "[-- ARGUMENTS...]", "Open the database with sqlite3, psql or mysql", Run::Settings(console::open))
                 .short("db")
                 .raw(),

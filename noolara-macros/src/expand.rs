@@ -78,6 +78,15 @@ fn identity(model: &Model) -> TokenStream {
     });
     let readonly: Vec<&String> = model.columns().filter(|f| f.readonly || model.is_counter(f)).map(|f| &f.column).collect();
     let readonly = (!readonly.is_empty()).then(|| quote!(fn readonly_columns() -> &'static [&'static str] { &[#(#readonly),*] }));
+    let encrypted: Vec<TokenStream> = model
+        .columns()
+        .filter_map(|f| {
+            let (column, is_deterministic) = (&f.column, f.encrypted?);
+            Some(quote!((#column, #is_deterministic)))
+        })
+        .collect();
+    let encrypted =
+        (!encrypted.is_empty()).then(|| quote!(fn encrypted_columns() -> &'static [(&'static str, bool)] { &[#(#encrypted),*] }));
     quote! {
         type Key = #field::Key;
 
@@ -88,6 +97,7 @@ fn identity(model: &Model) -> TokenStream {
         #param_key
         #inheritance
         #readonly
+        #encrypted
 
         fn id(&self) -> ::core::option::Option<Self::Key> { #field::key(&self.#key) }
         fn set_id(&mut self, id: ::core::option::Option<Self::Key>) { #field::set_key(&mut self.#key, id) }

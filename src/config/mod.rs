@@ -40,6 +40,7 @@ struct FileConfig {
     secret_key_base: Option<String>,
     server: ServerConfig,
     database: DatabaseConfig,
+    encryption: EncryptionConfig,
     cors: CorsConfig,
     security: SecurityConfig,
     session: SessionConfig,
@@ -67,6 +68,7 @@ pub struct Config {
     pub secret_key_base: String,
     pub server: ServerConfig,
     pub database: DatabaseConfig,
+    pub encryption: EncryptionConfig,
     pub cors: CorsConfig,
     pub security: SecurityConfig,
     pub session: SessionConfig,
@@ -122,6 +124,9 @@ fn env_defaults(env: Environment) -> toml::Value {
             r#"
             [database]
             url = "sqlite::memory:"
+            [encryption]
+            key = "the key for tests, which everybody knows"
+            support_unencrypted_data = true
             [security]
             csrf_protection = false
             expose_detailed_errors = true
@@ -314,6 +319,7 @@ impl Config {
             secret_key_base,
             server: file.server,
             database: file.database,
+            encryption: file.encryption,
             cors: file.cors,
             security: file.security,
             session,

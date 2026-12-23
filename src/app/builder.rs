@@ -438,6 +438,9 @@ impl Application {
         }));
         if let Some(db) = app.database() {
             db.set_app(app.downgrade());
+            if let Some(encryption) = app.config().encryption.keys()? {
+                db.encrypt_with(encryption);
+            }
         }
         for initializer in self.initializers {
             initializer(&app);

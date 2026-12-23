@@ -11,6 +11,7 @@ pub(crate) use relation::{Owner, Relation};
 pub use sql::Order;
 pub(crate) use sql::{Condition, Expr, Join, JoinValue, Sql};
 
+use super::associations::Target;
 use super::db::Dialect;
 use super::model::ModelSchema;
 use super::value::{IntoValues, ToValue, Value};
@@ -81,11 +82,10 @@ pub enum Clause {
 impl<M: ModelSchema> Query<M> {
     /// Every row of the model's table.
     pub(crate) fn of_model() -> Self {
-        let mut relation = Relation::new(M::table_name().to_string(), M::primary_key(), M::column_names());
-        relation.associations = M::associations;
-        relation.cast = |column, value| M::normalize_value(column, value).and_then(|value| M::cast(column, value, true));
+        let mut relation = Relation::of(Target::of::<M>());
         if let Some((column, name)) = M::inheritance() {
-            relation.conditions.push(relation.compare(column, "=", Value::from(name)));
+            let condition = relation.compare(column, "=", Value::from(name));
+            relation.conditions.push(condition);
         }
         Query::from(relation)
     }
@@ -100,7 +100,7 @@ impl<M: ModelSchema> Query<M> {
 impl<M> Query<M> {
     /// A query on any table, without a model's scopes.
     pub fn table(table: impl Into<String>) -> Self {
-        Query::from(Relation::new(table.into(), "id", &[]))
+        Query::from(Relation::new(table.into()))
     }
 
     pub fn table_name(&self) -> &str {
@@ -203,7 +203,7 @@ impl<M> Query<M> {
     }
 
     fn like(self, column: &str, pattern: String, ignore_case: bool, negated: bool) -> Self {
-        self.condition(|r| Condition::Like { column: r.resolve(column), pattern, ignore_case, negated })
+        self.condition(|r| r.like(column, pattern, ignore_case, negated))
     }
 
     /// `column LIKE pattern` with the wildcards `%` and `_`; `\` escapes them. Whether case

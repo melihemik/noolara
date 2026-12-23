@@ -288,6 +288,14 @@ impl Validations {
         self.rules.iter().any(|rule| matches!(rule.kind, Kind::Presence | Kind::Absence | Kind::Length { .. }))
     }
 
+    /// Whether case matters, for each `uniqueness`.
+    pub fn uniqueness_cases(&self) -> impl Iterator<Item = bool> {
+        self.rules.iter().filter_map(|rule| match rule.kind {
+            Kind::Uniqueness { case_sensitive, .. } => Some(case_sensitive),
+            _ => None,
+        })
+    }
+
     /// The code runs only when the conditions of the group hold.
     fn guard(&self, field: &Field, context: TokenStream, code: TokenStream) -> TokenStream {
         let ident = &field.ident;

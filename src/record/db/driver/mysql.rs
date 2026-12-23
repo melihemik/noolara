@@ -30,6 +30,8 @@ fn query<'q>(sql: &'q str, params: &'q [Value]) -> sqlx::query::Query<'q, MySql,
             Value::Time(t) => q.bind(*t),
             Value::Json(v) => q.bind(v),
             Value::Uuid(u) => q.bind(u.to_string()),
+            // `Db` has encrypted it before.
+            Value::Secret(secret) => q.bind(secret.to_string()),
         };
     }
     q

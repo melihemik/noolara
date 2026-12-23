@@ -2,6 +2,7 @@
 
 use super::db::{Db, Dialect};
 use super::dirty;
+use super::encryption::conceal;
 use super::key::PrimaryKey;
 use super::model::{Model, ModelSchema};
 use super::persistence::refresh;
@@ -38,11 +39,18 @@ fn prepare<M: ModelSchema>(record: &mut M, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
+/// What to write. An encrypted column always gets a value, because the database's default isn't
+/// encrypted.
+fn columns<M: ModelSchema>(record: &M) -> Vec<(&'static str, Value)> {
+    let conceal = |(column, value)| (column, conceal(M::encrypted_columns(), column, value));
+    dirty::columns(record).into_iter().map(conceal).collect()
+}
+
 /// Insert the record. Columns without a value get the database's default, which the record
 /// takes over, like its new key.
 pub(crate) async fn insert<M: Model>(record: &mut M, db: &Db) -> Result<()> {
     prepare(record, now())?;
-    let (missing, given): (Vec<_>, Vec<_>) = dirty::columns(record).into_iter().partition(|(_, value)| value.is_null());
+    let (missing, given): (Vec<_>, Vec<_>) = columns(record).into_iter().partition(|(_, value)| value.is_null());
     let mut missing: Vec<&'static str> = missing.into_iter().map(|(column, _)| column).collect();
     let mut sql = Sql::new(db.dialect());
     sql.push("INSERT INTO ").name(M::table_name());
@@ -103,7 +111,7 @@ pub(crate) async fn insert_all<M: Model>(db: &Db, records: Vec<M>, conflict: Con
     for mut record in records {
         record.normalize();
         prepare(&mut record, now)?;
-        rows.push(dirty::columns(&record));
+        rows.push(columns(&record));
     }
     let Some(first) = rows.first() else { return Ok(()) };
     // Columns that no record has a value for are left to the database.

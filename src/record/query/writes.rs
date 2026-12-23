@@ -15,7 +15,7 @@ impl Relation {
     /// `UPDATE ... SET (write) WHERE ...`
     async fn update(&self, db: &Db, write: impl FnOnce(&mut Sql)) -> Result<u64> {
         self.check()?;
-        let mut sql = Sql::new(db.dialect());
+        let mut sql = Sql::of(db);
         sql.push("UPDATE ").name(&self.table).push(" SET ");
         write(&mut sql);
         self.write_target(&mut sql);
@@ -25,7 +25,7 @@ impl Relation {
 
     async fn delete(&self, db: &Db) -> Result<u64> {
         self.check()?;
-        let mut sql = Sql::new(db.dialect());
+        let mut sql = Sql::of(db);
         sql.push("DELETE FROM ").name(&self.table);
         self.write_target(&mut sql);
         let (sql, params) = sql.finish();
@@ -40,7 +40,10 @@ impl Relation {
     /// The values a row needs to be found by this query, as far as its conditions tell.
     fn implied_values(&self) -> Vec<(&str, &Value)> {
         let implied = |condition| match condition {
-            &Condition::Compare { ref column, op: "=", ref value } => self.own_column(column).map(|c| (c, value)),
+            &Condition::Compare { ref column, op: "=", ref value } => {
+                let value = if let Value::Secret(secret) = value { secret.value() } else { value };
+                self.own_column(column).map(|c| (c, value))
+            }
             _ => None,
         };
         self.conditions.iter().filter_map(implied).collect()
@@ -70,10 +73,14 @@ impl<M> Query<M> {
             return Ok(0);
         }
         let r = &self.relation;
+        let convert = |(column, value): &(&str, Value)| match r.convert(column, value.clone()) {
+            Some(converted) => Ok((r.target(column).to_string(), converted)),
+            None => Err(Error::msg(format!("`{column}` can't be {:?}", value.to_string()))),
+        };
+        let changes = changes.iter().map(convert).collect::<Result<Vec<_>>>()?;
         let write = |sql: &mut Sql| {
-            sql.list(changes, ", ", |sql, (column, value)| {
-                let value = r.convert(column, value.clone()).unwrap_or_else(|| value.clone());
-                sql.name(r.target(column)).push(" = ").bind(&value);
+            sql.list(&changes, ", ", |sql, (column, value)| {
+                sql.name(column).push(" = ").bind(value);
             });
         };
         r.update(db, write).await

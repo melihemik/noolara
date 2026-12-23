@@ -4,6 +4,7 @@ use crate::cable::Adapter as CableAdapter;
 use crate::http::SameSite;
 use crate::jobs::Adapter;
 use crate::mailer::DeliveryMethod;
+use crate::record::Encryption;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -78,6 +79,38 @@ impl DatabaseConfig {
             idle_timeout: (self.idle_timeout > 0).then(|| Duration::from_secs(self.idle_timeout)),
             ..Default::default()
         }
+    }
+}
+
+/// `[encryption]`, for [encrypted attributes](crate::record::encryption).
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EncryptionConfig {
+    /// A secret, for the credentials. `db:encryption:init` makes one up.
+    pub key: String,
+    /// Keys that were used before.
+    pub previous_keys: Vec<String>,
+    /// Read and find values that aren't encrypted, too.
+    pub support_unencrypted_data: bool,
+}
+
+impl EncryptionConfig {
+    /// The keys, if there are any.
+    pub fn keys(&self) -> crate::Result<Option<Encryption>> {
+        if self.key.is_empty() {
+            return Ok(None);
+        }
+        let mut encryption = Encryption::new(&self.key)?.support_unencrypted_data(self.support_unencrypted_data);
+        for key in &self.previous_keys {
+            encryption = encryption.with_previous_key(key)?;
+        }
+        Ok(Some(encryption))
+    }
+}
+
+impl std::fmt::Debug for EncryptionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncryptionConfig").field("support_unencrypted_data", &self.support_unencrypted_data).finish_non_exhaustive()
     }
 }
 

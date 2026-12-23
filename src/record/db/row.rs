@@ -60,6 +60,13 @@ impl Row {
         self.columns.iter().position(|c| c == column)
     }
 
+    /// Replace the value at a position.
+    pub(crate) fn change(&mut self, i: usize, change: impl FnOnce(Value) -> Result<Value>) -> Result<()> {
+        let changed = change(std::mem::take(&mut self.values[i]));
+        self.values[i] = changed.map_err(|e| Error::msg(format!("column `{}`: {e}", self.columns[i])))?;
+        Ok(())
+    }
+
     pub(crate) fn set(&mut self, column: &str, value: Value) {
         if let Some(i) = self.position(column) {
             self.values[i] = value;

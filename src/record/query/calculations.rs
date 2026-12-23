@@ -1,7 +1,7 @@
 //! Counting and other aggregates, for all rows or by group.
 
-use super::{Expr, Query, Relation, Sql};
-use crate::error::Result;
+use super::{Expr, Order, Query, Relation, Sql};
+use crate::error::{Error, Result};
 use crate::record::db::{Db, FromRow, Row};
 use crate::record::value::{FromValue, Value};
 
@@ -30,7 +30,7 @@ impl Relation {
             rows.select = vec![call(function, &column)];
             return Ok(first_value(rows.rows(db).await?));
         }
-        let mut sql = Sql::new(db.dialect());
+        let mut sql = Sql::of(db);
         sql.push("SELECT ").push(function).push("(noolara_value) FROM (");
         let mut inner = Sql::new(db.dialect());
         column.write(&mut inner);
@@ -43,9 +43,17 @@ impl Relation {
         db.scalar(&sql, &params).await
     }
 
-    fn expression(&self, column: &str) -> Expr {
+    /// A column, or an SQL expression, to compute something with.
+    fn operand(&self, column: &str, needs_only_equality: bool) -> Result<Expr> {
+        if let Some(problem) = self.encryption_problem(column, needs_only_equality) {
+            return Err(Error::msg(problem));
+        }
         let mut parts = self.expressions(column);
-        if parts.len() == 1 { parts.remove(0) } else { Expr::Raw(column.to_string()) }
+        Ok(if parts.len() == 1 { parts.remove(0) } else { Expr::Raw(column.to_string()) })
+    }
+
+    async fn compute(&self, db: &Db, function: &str, column: &str) -> Result<Value> {
+        self.calculate(db, function, self.operand(column, false)?).await
     }
 }
 
@@ -58,7 +66,7 @@ impl<M> Query<M> {
     pub async fn count(&self, db: &Db) -> Result<i64> {
         let r = &self.relation;
         r.check()?;
-        if r.distinct && r.select.is_empty() && !r.columns.is_empty() && r.group.is_empty() && r.limit.is_none() && r.offset.is_none() {
+        if r.distinct && r.select.is_empty() && r.model.is_some() && r.group.is_empty() && r.limit.is_none() && r.offset.is_none() {
             return self.count_distinct(db, r.primary_key).await;
         }
         let mut rows = r.clone();
@@ -74,7 +82,7 @@ impl<M> Query<M> {
             // The columns don't matter, and grouped rows may not have any but the grouped ones.
             rows.select = vec![Expr::Raw("1 AS one".into())];
         }
-        let (sql, params) = rows.to_sql(db.dialect());
+        let (sql, params) = rows.sql_for(db)?;
         db.scalar(&format!("SELECT COUNT(*) FROM ({sql}) AS noolara_rows"), &params).await
     }
 
@@ -82,14 +90,14 @@ impl<M> Query<M> {
     pub async fn count_distinct(&self, db: &Db, column: &str) -> Result<i64> {
         let mut query = self.relation.clone();
         query.distinct = false;
-        let column = match query.expression(column) {
+        let column = match query.operand(column, true)? {
             Expr::Column(name) => Expr::Raw(db.dialect().quote(&name)),
             raw => raw,
         };
         if query.is_limited() {
             let Expr::Raw(sql) = column else { unreachable!("turned into SQL above") };
             query.select = vec![Expr::Raw(format!("{sql} AS noolara_value"))];
-            let (sql, params) = query.to_sql(db.dialect());
+            let (sql, params) = query.sql_for(db)?;
             return db.scalar(&format!("SELECT COUNT(DISTINCT noolara_value) FROM ({sql}) AS noolara_rows"), &params).await;
         }
         i64::from_value(query.calculate(db, "COUNT", Expr::Raw(format!("DISTINCT {}", as_sql(&column)))).await?)
@@ -97,20 +105,20 @@ impl<M> Query<M> {
 
     /// The sum of a column (or of an SQL expression such as `price * quantity`); 0 without rows.
     pub async fn sum<T: FromValue>(&self, db: &Db, column: &str) -> Result<T> {
-        let sum = self.relation.calculate(db, "SUM", self.relation.expression(column)).await?;
+        let sum = self.relation.compute(db, "SUM", column).await?;
         T::from_value(if sum.is_null() { Value::Int(0) } else { sum })
     }
 
     pub async fn average<T: FromValue>(&self, db: &Db, column: &str) -> Result<Option<T>> {
-        optional(self.relation.calculate(db, "AVG", self.relation.expression(column)).await?)
+        optional(self.relation.compute(db, "AVG", column).await?)
     }
 
     pub async fn minimum<T: FromValue>(&self, db: &Db, column: &str) -> Result<Option<T>> {
-        optional(self.relation.calculate(db, "MIN", self.relation.expression(column)).await?)
+        optional(self.relation.compute(db, "MIN", column).await?)
     }
 
     pub async fn maximum<T: FromValue>(&self, db: &Db, column: &str) -> Result<Option<T>> {
-        optional(self.relation.calculate(db, "MAX", self.relation.expression(column)).await?)
+        optional(self.relation.compute(db, "MAX", column).await?)
     }
 
     /// The number of rows for each value of a column (`group(:status).count`), or of several:
@@ -134,30 +142,33 @@ impl<M> Query<M> {
 
     /// The sum of a column for each value of another (`group(:user_id).sum(:amount)`).
     pub async fn sum_by<K: FromRow, V: FromValue>(&self, db: &Db, columns: &str, column: &str) -> Result<Vec<(K, V)>> {
-        self.by(db, columns, self.call("SUM", column, db)).await
+        self.by(db, columns, self.call("SUM", column, db)?).await
     }
 
     pub async fn average_by<K: FromRow, V: FromValue>(&self, db: &Db, columns: &str, column: &str) -> Result<Vec<(K, V)>> {
-        self.by(db, columns, self.call("AVG", column, db)).await
+        self.by(db, columns, self.call("AVG", column, db)?).await
     }
 
     pub async fn minimum_by<K: FromRow, V: FromValue>(&self, db: &Db, columns: &str, column: &str) -> Result<Vec<(K, V)>> {
-        self.by(db, columns, self.call("MIN", column, db)).await
+        self.by(db, columns, self.call("MIN", column, db)?).await
     }
 
     pub async fn maximum_by<K: FromRow, V: FromValue>(&self, db: &Db, columns: &str, column: &str) -> Result<Vec<(K, V)>> {
-        self.by(db, columns, self.call("MAX", column, db)).await
+        self.by(db, columns, self.call("MAX", column, db)?).await
     }
 
-    fn call(&self, function: &str, column: &str, db: &Db) -> String {
+    fn call(&self, function: &str, column: &str, db: &Db) -> Result<String> {
         let mut sql = Sql::new(db.dialect());
-        call(function, &self.relation.expression(column)).write(&mut sql);
-        sql.finish().0
+        call(function, &self.relation.operand(column, false)?).write(&mut sql);
+        Ok(sql.finish().0)
     }
 
     async fn by<K: FromRow, V: FromValue>(&self, db: &Db, columns: &str, value: String) -> Result<Vec<(K, V)>> {
         let mut query = Relation::clone(&self.relation);
         query.lock = None;
+        if let Some(problem) = Expr::parse(columns).iter().find_map(|column| query.encryption_problem(as_sql(column), true)) {
+            return Err(Error::msg(problem));
+        }
         query.group = query.expressions(columns);
         query.select = query.group.clone();
         query.select.push(Expr::Raw(value));
@@ -176,7 +187,7 @@ impl<M> Query<M> {
         let groups = self.relation.group.clone();
         for group in groups {
             self = match group {
-                Expr::Column(name) => self.order_asc(&name),
+                Expr::Column(name) => self.edit(|r| r.order.push(Order::asc(name))),
                 Expr::Raw(sql) => self.order_sql(&sql, ()),
             };
         }

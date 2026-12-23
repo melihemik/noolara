@@ -38,6 +38,10 @@ pub trait ModelSchema: Sized + Send + Sync + Unpin + Clone + 'static {
     fn readonly_columns() -> &'static [&'static str] {
         &[]
     }
+    /// Those with `#[encrypts]`, and whether they are deterministic, see [`encryption`](super::encryption).
+    fn encrypted_columns() -> &'static [(&'static str, bool)] {
+        &[]
+    }
     /// The type column and this model's name in it, if several models share the table.
     fn inheritance() -> Option<(&'static str, &'static str)> {
         None

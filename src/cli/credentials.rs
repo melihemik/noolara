@@ -28,6 +28,16 @@ pub(super) fn secret(_: &Config, _: &Args) -> Result<()> {
     Ok(())
 }
 
+/// A key for encrypted attributes, and where it belongs.
+pub(super) fn encryption(config: &Config, _: &Args) -> Result<()> {
+    println!("Add this to the credentials with `cargo run -- credentials:edit`, and keep a copy of it in a safe place:\n");
+    println!("[encryption]\nkey = \"{}\"", crate::support::secure_random_hex(32));
+    if !config.encryption.key.is_empty() {
+        println!("\nThere is a key already. Move it to `previous_keys = [\"…\"]`, or nothing that was written with it can be read again.");
+    }
+    Ok(())
+}
+
 pub(super) fn show(config: &Config, args: &Args) -> Result<()> {
     let credentials = credentials(config, args);
     println!("{}", credentials.read_plaintext()?.ok_or_else(|| missing(&credentials))?.trim_end());
