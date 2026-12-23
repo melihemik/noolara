@@ -1,12 +1,14 @@
 //! Database connections for SQLite, PostgreSQL and MySQL: queries with `?` placeholders on
 //! every database, native column types, transactions with savepoints and after-commit hooks.
 
+mod admin;
 mod dialect;
 mod driver;
 mod introspection;
 mod row;
 mod transaction;
 
+pub(crate) use admin::{name_of, numbered};
 pub use dialect::Dialect;
 pub(crate) use dialect::skip_opaque;
 pub use driver::PoolOptions;
@@ -147,10 +149,7 @@ impl Db {
         let started = Instant::now();
         let result = match self.open_transaction() {
             None => self.pool.run(command, &prepared, &values).await,
-            Some(transaction) => match transaction.connection.lock().await.as_mut() {
-                Some(connection) => connection.run(command, &prepared, &values).await,
-                None => Err(transaction::finished()),
-            },
+            Some(transaction) => transaction.run(command, &prepared, &values).await,
         };
         let result = result.map_err(|e| e.in_statement(sql));
         crate::support::current::count_query(started.elapsed());
@@ -378,12 +377,56 @@ mod tests {
             assert_eq!((seen(), count(&db).await), (1, 1));
             nested(false).await?;
             assert_eq!((seen(), count(&db).await), (2, 3));
-            assert!(db.rehearse(async { Ok(()) }).await.is_err());
+            // One in the other.
+            let more = db.rehearse(async {
+                insert(&db, "y").await;
+                nested(false).await?;
+                Ok(count(&db).await)
+            });
+            assert_eq!((more.await?, count(&db).await), (6, 3));
+            let refused = db.transaction(|tx| async move { tx.rehearse(async { Ok(()) }).await });
+            assert_eq!(refused.await.unwrap_err().to_string(), "there is a transaction already");
             Ok(())
         })
         .await
         .unwrap();
         assert_eq!((count(&db).await, db.in_transaction()), (0, false));
+    }
+
+    /// As if the pool of the rehearsal had one connection.
+    #[tokio::test]
+    async fn transactions_in_a_rehearsal_wait_for_each_other() {
+        use std::time::Duration;
+        let db = table().await.for_rehearsals().await.unwrap();
+        assert!(!db.in_transaction());
+        let run = async |name: &'static str, fails: bool| -> Result<i64> {
+            db.transaction(|tx| async move {
+                assert!(tx.in_transaction());
+                let before = count(&tx).await;
+                insert(&tx, name).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                insert(&tx, name).await;
+                assert_eq!(count(&tx).await, before + 2);
+                if fails { Err(Error::msg("undo")) } else { Ok(before) }
+            })
+            .await
+        };
+        let later = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            insert(&db, "alone").await;
+        };
+        let (a, b, c, ()) = tokio::join!(run("a", false), run("b", true), run("c", false), later);
+        assert!(b.is_err());
+        let mut before = [a.unwrap(), c.unwrap()];
+        before.sort();
+        assert!(before[0] <= 1 && before[1] <= 3 && before[1] - before[0] >= 2, "{before:?}");
+        assert_eq!(count(&db).await, 5);
+
+        // Dropped in the middle.
+        assert!(tokio::time::timeout(Duration::from_millis(5), run("d", false)).await.is_err());
+        assert_eq!(count(&db).await, 5);
+        run("e", false).await.unwrap();
+        assert_eq!((count(&db).await, db.clone().in_transaction()), (7, false));
     }
 
     #[tokio::test]

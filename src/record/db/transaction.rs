@@ -5,49 +5,145 @@
 //! tasks started with `tokio::spawn` have connections of their own.
 
 use super::Db;
-use super::driver::Tx;
+use super::driver::{Command, Reply, Tx};
 use crate::error::{Error, Result};
-use crate::record::BoxFuture;
+use crate::record::{BoxFuture, Value};
 use std::future::Future;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::sync::OwnedMutexGuard;
 
 type Hook = Box<dyn FnOnce(Db) -> BoxFuture<'static, Result<()>> + Send>;
 
 /// An open transaction.
 pub(super) struct Transaction {
     /// Gone once the transaction is finished.
-    pub connection: tokio::sync::Mutex<Option<Tx>>,
+    connection: Arc<tokio::sync::Mutex<Option<Connection>>>,
     /// Work to do once everything is committed.
     hooks: Mutex<Vec<Hook>>,
-    /// How many savepoints there have been, and how many are open.
-    savepoints: AtomicU32,
-    depth: AtomicU32,
-    /// See [`Db::rehearse`].
+    /// See [`Db::rehearse`]. Nobody is supposed to notice it: to all others, there is no transaction.
     is_rehearsal: bool,
 }
 
-impl Transaction {
-    fn new(connection: Tx, is_rehearsal: bool) -> Self {
-        let (savepoints, depth) = (AtomicU32::new(0), AtomicU32::new(0));
-        Transaction { connection: Some(connection).into(), hooks: Mutex::default(), savepoints, depth, is_rehearsal }
+/// What a transaction has for itself until it's finished.
+struct Connection {
+    source: Source,
+    /// The savepoint of a transaction that has borrowed the connection and not given it back.
+    lent: Option<String>,
+}
+
+enum Source {
+    Pool(Tx),
+    /// A rehearsal has only one connection for all, so the others wait for it.
+    Rehearsal(OwnedMutexGuard<Option<Connection>>),
+}
+
+impl Connection {
+    fn tx(&mut self) -> Result<&mut Tx> {
+        match &mut self.source {
+            Source::Pool(tx) => Ok(tx),
+            Source::Rehearsal(connection) => connection.as_mut().ok_or_else(finished)?.tx(),
+        }
     }
 
-    /// Nobody is supposed to notice a rehearsal, so it doesn't count.
-    fn counts(&self) -> bool {
-        !self.is_rehearsal || self.depth.load(Relaxed) > 0
+    async fn run(&mut self, command: Command, sql: &str, params: &[Value]) -> Result<Reply> {
+        if let Some(savepoint) = self.lent.take() {
+            // Its future was dropped in the middle of the work.
+            self.tx()?.run(Command::Script, &undo(&savepoint), &[]).await?;
+        }
+        self.tx()?.run(command, sql, params).await
+    }
+
+    async fn finish(self, keep: bool) -> Result<()> {
+        match self.source {
+            Source::Pool(tx) if keep => tx.commit().await,
+            Source::Pool(tx) => tx.rollback().await,
+            Source::Rehearsal(mut lender) => {
+                let lender = lender.as_mut().ok_or_else(finished)?;
+                let Some(savepoint) = lender.lent.clone() else { return Ok(()) };
+                let sql = if keep { release(&savepoint) } else { undo(&savepoint) };
+                lender.tx()?.run(Command::Script, &sql, &[]).await?;
+                lender.lent = None;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A name that no other savepoint has. MySQL forgets the first of two with the same name.
+fn savepoint_name() -> String {
+    static COUNT: AtomicU64 = AtomicU64::new(1);
+    format!("noolara_{}", COUNT.fetch_add(1, Relaxed))
+}
+
+fn release(savepoint: &str) -> String {
+    format!("RELEASE SAVEPOINT {savepoint}")
+}
+
+fn undo(savepoint: &str) -> String {
+    format!("ROLLBACK TO SAVEPOINT {savepoint}; RELEASE SAVEPOINT {savepoint}")
+}
+
+impl Transaction {
+    async fn begin(db: &Db, is_rehearsal: bool) -> Result<Self> {
+        let source = match db.open_transaction() {
+            None => Source::Pool(db.pool.begin().await?),
+            Some(rehearsal) => {
+                let mut connection = rehearsal.connection().await?;
+                let lender = connection.as_mut().ok_or_else(finished)?;
+                let savepoint = savepoint_name();
+                lender.run(Command::Script, &format!("SAVEPOINT {savepoint}"), &[]).await?;
+                lender.lent = Some(savepoint);
+                Source::Rehearsal(connection)
+            }
+        };
+        let connection = Arc::new(tokio::sync::Mutex::new(Some(Connection { source, lent: None })));
+        Ok(Transaction { connection, hooks: Mutex::default(), is_rehearsal })
+    }
+
+    async fn connection(&self) -> Result<OwnedMutexGuard<Option<Connection>>> {
+        let connection = self.connection.clone().lock_owned();
+        if !self.is_rehearsal {
+            return Ok(connection.await);
+        }
+        let too_long = |_| Error::msg("waited too long for the end of another transaction: tests have only one connection to the database");
+        tokio::time::timeout(Duration::from_secs(10), connection).await.map_err(too_long)
+    }
+
+    pub async fn run(&self, command: Command, sql: &str, params: &[Value]) -> Result<Reply> {
+        let mut connection = self.connection().await?;
+        let connection = connection.as_mut().ok_or_else(finished)?;
+        #[cfg(feature = "postgres")]
+        if self.is_rehearsal && matches!(connection.tx()?, Tx::Postgres(_)) {
+            // There, a statement that fails is the end of the transaction. But nobody knows of one.
+            connection.run(Command::Script, "SAVEPOINT noolara_statement", &[]).await?;
+            let reply = connection.run(command, sql, params).await;
+            let done = if reply.is_err() { undo("noolara_statement") } else { release("noolara_statement") };
+            connection.run(Command::Script, &done, &[]).await?;
+            return reply;
+        }
+        connection.run(command, sql, params).await
     }
 
     fn hooks(&self) -> MutexGuard<'_, Vec<Hook>> {
         self.hooks.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    async fn finish(&self) -> Result<Tx> {
-        self.connection.lock().await.take().ok_or_else(finished)
+    /// Commit, or undo everything.
+    async fn finish(&self, keep: bool) -> Result<()> {
+        let connection = self.connection().await?.take().ok_or_else(finished)?;
+        connection.finish(keep).await
+    }
+
+    async fn undo(&self) {
+        if let Err(e) = self.finish(false).await {
+            log::error!("rollback failed: {e}");
+        }
     }
 }
 
-pub(super) fn finished() -> Error {
+fn finished() -> Error {
     Error::msg("the transaction is already finished")
 }
 
@@ -78,12 +174,15 @@ fn around(pool: &Arc<str>) -> Option<Arc<Transaction>> {
 impl Db {
     /// The transaction that statements belong to, if any.
     pub(super) fn open_transaction(&self) -> Option<Arc<Transaction>> {
-        self.transaction.clone().or_else(|| around(&self.url))
+        match &self.transaction {
+            Some(own) if !own.is_rehearsal => Some(own.clone()),
+            other => around(&self.url).or_else(|| other.clone()),
+        }
     }
 
     /// Whether statements belong to a transaction.
     pub fn in_transaction(&self) -> bool {
-        self.open_transaction().is_some_and(|transaction| transaction.counts())
+        self.open_transaction().is_some_and(|transaction| !transaction.is_rehearsal)
     }
 
     /// The work is boxed, or else futures of code with a few transactions in each other would
@@ -117,20 +216,19 @@ impl Db {
         F: FnOnce(Db) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        if let Some(open) = self.open_transaction() {
+        if let Some(open) = self.open_transaction().filter(|transaction| !transaction.is_rehearsal) {
             return self.savepoint(&open, f).await;
         }
-        let transaction = Arc::new(Transaction::new(self.pool.begin().await?, false));
+        let transaction = Arc::new(Transaction::begin(self, false).await?);
         let result = self.inside(&transaction, async { f(self.belonging_to(&transaction)).await }).await;
-        let connection = transaction.finish().await?;
         let value = match result {
             Ok(value) => value,
             Err(e) => {
-                roll_back(connection).await;
+                transaction.undo().await;
                 return Err(e);
             }
         };
-        connection.commit().await?;
+        transaction.finish(true).await?;
         let hooks = std::mem::take(&mut *transaction.hooks());
         self.run_hooks(hooks).await?;
         Ok(value)
@@ -145,29 +243,13 @@ impl Db {
         F: FnOnce(Db) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        /// Also when the future is dropped.
-        struct Leave<'a>(&'a Transaction);
-        impl Drop for Leave<'_> {
-            fn drop(&mut self) {
-                self.0.depth.fetch_sub(1, Relaxed);
-            }
-        }
-        let name = format!("noolara_{}", transaction.savepoints.fetch_add(1, Relaxed) + 1);
-        let earlier = transaction.hooks().len();
+        let (name, earlier) = (savepoint_name(), transaction.hooks().len());
         self.execute_batch(&format!("SAVEPOINT {name}")).await?;
-        transaction.depth.fetch_add(1, Relaxed);
-        let open = Leave(transaction);
         let result = self.inside(transaction, async { f(self.belonging_to(transaction)).await }).await;
         if result.is_err() {
             transaction.hooks().truncate(earlier);
-            self.execute_batch(&format!("ROLLBACK TO SAVEPOINT {name}")).await?;
         }
-        self.execute_batch(&format!("RELEASE SAVEPOINT {name}")).await?;
-        drop(open);
-        if !transaction.counts() {
-            let hooks = std::mem::take(&mut *transaction.hooks());
-            self.run_hooks(hooks).await?;
-        }
+        self.execute_batch(&if result.is_ok() { release(&name) } else { undo(&name) }).await?;
         result
     }
 
@@ -190,7 +272,7 @@ impl Db {
         Fut: Future<Output = Result<()>> + Send + 'static,
     {
         match self.open_transaction() {
-            Some(transaction) if transaction.counts() => {
+            Some(transaction) if !transaction.is_rehearsal => {
                 transaction.hooks().push(Box::new(move |db| Box::pin(f(db))));
                 Ok(())
             }
@@ -233,19 +315,21 @@ impl Db {
     /// Requests of a [`TestClient`](crate::testing::TestClient) are part of it too. Transactions
     /// inside work as usual, and so does what is to happen after them. MySQL can't undo changes
     /// to tables, only to rows.
+    ///
+    /// With a database on a server, [`TestClient::build`](crate::testing::TestClient::build) does
+    /// this for the whole test.
     pub async fn rehearse<F: Future<Output = Result<T>>, T>(&self, future: F) -> Result<T> {
-        if self.open_transaction().is_some() {
+        if self.in_transaction() {
             return Err(Error::msg("there is a transaction already"));
         }
-        let transaction = Arc::new(Transaction::new(self.pool.begin().await?, true));
+        let transaction = Arc::new(Transaction::begin(self, true).await?);
         let result = self.inside(&transaction, future).await;
-        roll_back(transaction.finish().await?).await;
+        transaction.undo().await;
         result
     }
-}
 
-async fn roll_back(connection: Tx) {
-    if let Err(e) = connection.rollback().await {
-        log::error!("rollback failed: {e}");
+    /// A handle that stands for a rehearsal, which ends when it and its clones are gone.
+    pub(crate) async fn for_rehearsals(&self) -> Result<Db> {
+        Ok(self.belonging_to(&Arc::new(Transaction::begin(self, true).await?)))
     }
 }

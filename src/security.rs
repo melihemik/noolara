@@ -78,6 +78,11 @@ impl MessageVerifier {
         MessageVerifier { key: self.key.clone(), purpose: purpose.to_string() }
     }
 
+    /// What identifies a text for those who have the key, and tells others nothing about it.
+    pub(crate) fn digest(&self, text: &str) -> String {
+        MessageVerifier { key: self.key.clone(), purpose: format!("{}\0digest", self.purpose) }.sign(text)
+    }
+
     fn sign(&self, data: &str) -> String {
         let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.key).expect("hmac accepts any key length");
         if !self.purpose.is_empty() {

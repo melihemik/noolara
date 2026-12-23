@@ -49,7 +49,7 @@ use crate::error::{Error, Result};
 use crate::http::Response;
 use crate::http::network::TrustedProxies;
 use crate::i18n::I18n;
-use crate::record::{Db, Migration};
+use crate::record::{Db, Migration, Migrator};
 use crate::routing::{BoxFuture, Handler, RouteTable};
 use crate::security::{KeyGenerator, MessageEncryptor, MessageVerifier};
 use crate::support::current;
@@ -253,6 +253,12 @@ impl App {
         current::app().ok_or_else(|| Error::msg("this doesn't run in a request, a job or `app.scope`, so there is no current app"))
     }
 
+    /// The current app, or else the one that uses this database.
+    pub(crate) fn of(db: &Db) -> Result<App> {
+        let missing = || Error::msg("this needs an app: build one with this database, or use `app.scope`");
+        current::app().or_else(|| db.app()).ok_or_else(missing)
+    }
+
     /// Run something with the application's translations, [`App::current`] and room for values in
     /// [`current`], as requests and jobs do.
     ///
@@ -279,17 +285,20 @@ impl App {
 
     /// A migrator over the app's migrations plus the framework's own tables
     /// (jobs, Action Cable, Active Storage).
-    pub fn migrator(&self) -> Result<crate::record::Migrator<'_>> {
-        let db = self.db().ok_or_else(|| Error::Config("no database configured".into()))?;
-        let mut all: Vec<&dyn Migration> = self.0.migrations.iter().map(|m| m.as_ref()).collect();
-        all.extend(crate::storage::migrations().iter().copied());
-        all.extend(crate::jobs::migrations().iter().copied());
-        all.extend(crate::cable::migrations().iter().copied());
-        Ok(crate::record::Migrator::from_refs(db, all))
+    pub fn migrator(&self) -> Result<Migrator<'_>> {
+        let db = self.db().ok_or_else(|| Error::Config("there is no database: set database.url".into()))?;
+        Ok(migrator(db, &self.0.migrations))
     }
 
     /// Apply pending migrations; returns the applied versions.
     pub async fn migrate(&self) -> Result<Vec<String>> {
         self.migrator()?.migrate().await
     }
+}
+
+/// The migrations of an app and those of the framework.
+fn migrator<'a>(db: &'a Db, own: &'a [Box<dyn Migration>]) -> Migrator<'a> {
+    let of_framework = [crate::storage::migrations(), crate::jobs::migrations(), crate::cable::migrations()];
+    let all = own.iter().map(|migration| migration.as_ref()).chain(of_framework.into_iter().flatten().copied());
+    Migrator::from_refs(db, all.collect())
 }

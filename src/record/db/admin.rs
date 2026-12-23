@@ -1,0 +1,107 @@
+//! Creating and dropping whole databases.
+
+use super::{Db, Dialect, sqlite_path};
+use crate::error::{Error, Result};
+
+/// The server and the name in `scheme://user:password@host:port/name?options`.
+fn split(url: &str) -> Option<(String, String)> {
+    let (base, options) = url.split_once('?').map_or((url, None), |(base, options)| (base, Some(options)));
+    let (server, name) = base.rsplit_once('/')?;
+    if name.is_empty() || server.ends_with('/') {
+        return None;
+    }
+    let server = options.map_or(server.to_string(), |options| format!("{server}/?{options}"));
+    Some((server, name.to_string()))
+}
+
+/// Do something with a server, as a database can't be used to create itself.
+async fn on_server(url: &str, sql: impl FnOnce(&str) -> String) -> Result<()> {
+    let dialect = Dialect::from_url(url)?;
+    let (server, name) = split(url).ok_or_else(|| Error::Config("database.url has no name for the database".into()))?;
+    let server = match (dialect, server.split_once("/?")) {
+        (Dialect::Postgres, Some((server, options))) => format!("{server}/postgres?{options}"),
+        (Dialect::Postgres, None) => format!("{server}/postgres"),
+        _ => server,
+    };
+    let db = Db::connect(&server).await?;
+    let result = db.execute(&sql(&dialect.quote_ident(&name)), &[]).await;
+    db.close().await;
+    result.map(|_| ())
+}
+
+impl Db {
+    /// Create the database that a URL names (`db:create`). Tells whether there was none.
+    pub async fn create_database(url: &str) -> Result<bool> {
+        let dialect = Dialect::from_url(url)?;
+        if dialect == Dialect::Sqlite {
+            let is_new = sqlite_path(url).is_some_and(|path| !path.exists());
+            Db::connect(url).await?.close().await;
+            return Ok(is_new);
+        }
+        let options = if dialect == Dialect::MySql { " CHARACTER SET utf8mb4" } else { "" };
+        match on_server(url, |name| format!("CREATE DATABASE {name}{options}")).await {
+            Ok(()) => Ok(true),
+            // Its own code for that is 42P04. Two at the same time get another one.
+            Err(e) if e.to_string().contains("exists") => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Remove the database that a URL names, with all that is in it (`db:drop`).
+    pub async fn drop_database(url: &str) -> Result<()> {
+        if Dialect::from_url(url)? != Dialect::Sqlite {
+            return on_server(url, |name| format!("DROP DATABASE IF EXISTS {name}")).await;
+        }
+        let Some(path) = sqlite_path(url) else { return Ok(()) };
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            match std::fs::remove_file(format!("{}{suffix}", path.display())) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The database next to this one that has a number: `blog_test_2`. The first has none.
+pub(crate) fn numbered(url: &str, number: usize) -> String {
+    let (base, options) = url.split_at(url.find('?').unwrap_or(url.len()));
+    if number == 1 { url.to_string() } else { format!("{base}_{number}{options}") }
+}
+
+/// What a URL calls the database: a name on a server, or a file.
+pub(crate) fn name_of(url: &str) -> String {
+    let path = sqlite_path(url).map(|path| path.display().to_string());
+    path.or_else(|| split(url).filter(|_| !url.starts_with("sqlite")).map(|(_, name)| name)).unwrap_or_else(|| super::redact_url(url))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        let parts = |url| split(url).map(|(server, name)| format!("{server} {name}"));
+        assert_eq!(parts("postgres://u:p@localhost:5432/blog_dev").as_deref(), Some("postgres://u:p@localhost:5432 blog_dev"));
+        assert_eq!(parts("mysql://root@localhost/app?ssl-mode=disabled").as_deref(), Some("mysql://root@localhost/?ssl-mode=disabled app"));
+        assert_eq!(parts("postgres://localhost/"), None);
+        assert_eq!(name_of("postgres://u:p@localhost:5432/blog_dev?x=y"), "blog_dev");
+        assert_eq!(name_of("sqlite://db/blog.sqlite3?mode=rwc"), "db/blog.sqlite3");
+        assert_eq!(name_of("sqlite::memory:"), "sqlite::memory:");
+        assert_eq!(numbered("mysql://root@localhost/app?ssl-mode=disabled", 12), "mysql://root@localhost/app_12?ssl-mode=disabled");
+        assert_eq!(numbered("postgres://localhost/blog_test", 1), "postgres://localhost/blog_test");
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a/b.sqlite3");
+        let url = format!("sqlite://{}", path.display());
+        assert!(Db::create_database(&url).await.unwrap() && path.exists());
+        assert!(!Db::create_database(&url).await.unwrap());
+        Db::drop_database(&url).await.unwrap();
+        assert!(!path.exists());
+        Db::drop_database(&url).await.unwrap();
+    }
+}

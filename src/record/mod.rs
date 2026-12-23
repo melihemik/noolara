@@ -60,6 +60,7 @@ pub mod migration;
 pub mod model;
 pub mod persistence;
 pub mod query;
+mod tokens;
 pub mod validations;
 pub mod value;
 

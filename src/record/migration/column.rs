@@ -1,7 +1,11 @@
 //! Columns, their types and what they refer to.
 
+use crate::error::Result;
 use crate::record::db::Dialect;
-use crate::record::value::{ToValue, Value};
+use crate::record::value::{FromValue, ToValue, Value};
+use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use rust_decimal::Decimal;
+use uuid::Uuid;
 
 /// The types of columns (`t.string`, `t.integer`, ...).
 #[derive(Debug, Clone, PartialEq)]
@@ -95,6 +99,62 @@ impl ColumnType {
             (ColumnType::Custom(name), _) => name,
         };
         name.to_string()
+    }
+
+    /// The type that a database calls by this name, as [`Db::columns`](crate::record::Db::columns)
+    /// tells it.
+    pub(crate) fn from_database(name: &str, d: Dialect) -> ColumnType {
+        let lower = name.to_ascii_lowercase();
+        let (options, base) = match (lower.find('('), lower.find(')')) {
+            (Some(open), Some(close)) if open < close => (&lower[open + 1..close], [&lower[..open], &lower[close + 1..]].concat()),
+            _ => ("", lower.clone()),
+        };
+        let numbers: Vec<u32> = options.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+        match base.trim().trim_end_matches(" unsigned") {
+            "varchar" | "character varying" => ColumnType::String(numbers.first().copied().filter(|limit| *limit != 255)),
+            "text" | "tinytext" | "mediumtext" | "longtext" => ColumnType::Text,
+            "tinyint" if options == "1" => ColumnType::Boolean,
+            "smallint" | "tinyint" => ColumnType::SmallInt,
+            "integer" | "int" | "mediumint" => ColumnType::Integer,
+            "bigint" => ColumnType::BigInt,
+            "real" | "float" | "double" | "double precision" => ColumnType::Float,
+            "decimal" | "numeric" => ColumnType::Decimal(match numbers[..] {
+                // What stands for no limits there.
+                [30, 10] if d == Dialect::MySql => None,
+                [precision, scale] => Some((precision, scale)),
+                _ => None,
+            }),
+            "boolean" | "bool" => ColumnType::Boolean,
+            "datetime" | "timestamp" | "timestamp with time zone" | "timestamp without time zone" => ColumnType::DateTime,
+            "date" => ColumnType::Date,
+            "time" | "time without time zone" => ColumnType::Time,
+            "blob" | "tinyblob" | "mediumblob" | "longblob" | "bytea" | "binary" | "varbinary" => ColumnType::Binary,
+            "json" | "jsonb" => ColumnType::Json,
+            "uuid" => ColumnType::Uuid,
+            "char" if options == "36" => ColumnType::Uuid,
+            _ => ColumnType::Custom(name.to_string()),
+        }
+    }
+
+    /// Give a value the type of the column.
+    pub(crate) fn cast(&self, value: Value) -> Result<Value> {
+        fn typed<T: FromValue + ToValue>(value: Value) -> Result<Value> {
+            Option::<T>::from_value(value).map(|value| value.to_value())
+        }
+        match self {
+            ColumnType::String(_) | ColumnType::Text => typed::<String>(value),
+            ColumnType::SmallInt | ColumnType::Integer | ColumnType::BigInt => typed::<i64>(value),
+            ColumnType::Float => typed::<f64>(value),
+            ColumnType::Decimal(_) => typed::<Decimal>(value),
+            ColumnType::Boolean => typed::<bool>(value),
+            ColumnType::DateTime => typed::<DateTime<Utc>>(value),
+            ColumnType::Date => typed::<NaiveDate>(value),
+            ColumnType::Time => typed::<NaiveTime>(value),
+            ColumnType::Binary => typed::<Vec<u8>>(value),
+            ColumnType::Json => typed::<serde_json::Value>(value),
+            ColumnType::Uuid => typed::<Uuid>(value),
+            ColumnType::Custom(_) => Ok(value),
+        }
     }
 
     /// The type as a primary key. The database numbers integers itself.

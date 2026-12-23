@@ -230,7 +230,7 @@ use crate::error::{Error, Result};
 use crate::http::Body;
 use crate::record::{Db, Query, Record};
 use crate::security::MessageVerifier;
-use crate::support::{current, time::now};
+use crate::support::time::now;
 use attachable::Source;
 use bytes::Bytes;
 use chrono::Duration;
@@ -240,12 +240,6 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Weak};
 use variants::Workshop;
-
-/// The app that has the services for the files of a database.
-fn app_of(db: &Db) -> Result<App> {
-    let missing = || Error::msg("files belong to an app: build one with this database, or use `app.scope`");
-    current::app().or_else(|| db.app()).ok_or_else(missing)
-}
 
 /// The services that keep files: `app.storage()`. See [the module](self).
 pub struct Storage {

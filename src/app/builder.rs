@@ -10,7 +10,7 @@ use crate::http::Response;
 use crate::http::network::TrustedProxies;
 use crate::i18n::I18n;
 use crate::mailer::Mail;
-use crate::record::{Db, Migration};
+use crate::record::{Db, Migration, Migrator};
 use crate::routing::Router;
 use crate::security::{KeyGenerator, MessageEncryptor, MessageVerifier};
 use crate::view::{Extension, Services, ViewEngine};
@@ -267,6 +267,16 @@ impl Application {
     pub fn database(mut self, db: Db) -> Self {
         self.db = Some(db);
         self
+    }
+
+    /// Whether there is one from [`Application::database`].
+    pub(crate) fn has_database(&self) -> bool {
+        self.db.is_some()
+    }
+
+    /// The migrations, for a database that isn't the one of the app.
+    pub(crate) fn migrator<'a>(&'a self, db: &'a Db) -> Migrator<'a> {
+        super::migrator(db, &self.migrations)
     }
 
     /// Connect services and compile routes.

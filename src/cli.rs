@@ -4,7 +4,7 @@ use crate::app::{App, Application};
 use crate::config::{Config, Credentials, LogConfig};
 use crate::error::{Error, Result};
 use crate::record::Db;
-use crate::record::db::{Dialect, redact_url, sqlite_path};
+use crate::record::db::{name_of, redact_url};
 use crate::support::current;
 use std::io::Write;
 
@@ -19,6 +19,7 @@ Usage: cargo run -- <command> [options]
   db:rollback [STEP=n]            Revert the last migration(s)
   db:migrate:status               Show migration status
   db:seed                         Load seed data
+  db:fixtures:load                Replace what is in the tables with the records in tests/fixtures
   db:setup                        db:create + db:migrate + db:seed
   db:prepare                      db:create (if needed) + db:migrate
   db:reset                        db:drop + db:setup
@@ -199,6 +200,15 @@ async fn run_app_command(app: &App, command: &str, rest: &[String]) -> Result<()
             Ok(())
         }
         "db:seed" => app.seed().await,
+        "db:fixtures:load" => {
+            let db = app.db().ok_or_else(|| Error::Config("there is no database: set database.url".into()))?;
+            if app.config().env.is_production() {
+                return Err(Error::Config("fixtures replace what is in the tables; they are not for production".into()));
+            }
+            let fixtures = crate::testing::Fixtures::load(db, app.config().path("tests/fixtures")).await?;
+            fixtures.counts().iter().for_each(|(table, count)| println!("{count:>6}  {table}"));
+            Ok(())
+        }
         "jobs:work" => app.jobs().work().await,
         "jobs:stats" => {
             println!("{}", app.jobs().stats().await?);
@@ -281,45 +291,13 @@ async fn migrate(app: &App, version: Option<String>) -> Result<Vec<String>> {
     Ok(applied)
 }
 
-fn database_name(url: &str) -> Option<(String, String)> {
-    // scheme://user:pass@host:port/dbname?params -> (server url, dbname)
-    let (base, query) = url.split_once('?').map(|(b, q)| (b, Some(q))).unwrap_or((url, None));
-    let idx = base.rfind('/')?;
-    let name = &base[idx + 1..];
-    if name.is_empty() || base[..idx].ends_with('/') {
-        return None;
-    }
-    let mut server = base[..idx].to_string();
-    if let Some(q) = query {
-        server = format!("{server}/?{q}");
-    }
-    Some((server, name.to_string()))
-}
-
 async fn db_create(config: &Config) -> Result<()> {
     let url = &config.database.url;
     if url.is_empty() {
         return Err(Error::Config("database.url is not set".into()));
     }
-    match Dialect::from_url(url)? {
-        Dialect::Sqlite => {
-            let db = Db::connect(url).await?;
-            db.close().await;
-            println!("Created database '{}'", sqlite_path(url).map(|p| p.display().to_string()).unwrap_or_else(|| url.clone()));
-        }
-        d => {
-            let (server, name) = database_name(url).ok_or_else(|| Error::Config("cannot find the database name in the URL".into()))?;
-            let admin_url = if d == Dialect::Postgres { format!("{}/postgres", server.trim_end_matches('/')) } else { server };
-            let db = Db::connect(&admin_url).await?;
-            let sql = format!("CREATE DATABASE {}", d.quote(&name));
-            match db.execute(&sql, &[]).await {
-                Ok(_) => println!("Created database '{name}'"),
-                Err(e) if e.to_string().contains("exists") => println!("Database '{name}' already exists"),
-                Err(e) => return Err(e),
-            }
-            db.close().await;
-        }
-    }
+    let is_new = Db::create_database(url).await?;
+    println!("{} database '{}'", if is_new { "Created" } else { "There is already a" }, name_of(url));
     Ok(())
 }
 
@@ -327,28 +305,8 @@ async fn db_drop(config: &Config) -> Result<()> {
     if config.env.is_production() && std::env::var("DISABLE_DATABASE_ENVIRONMENT_CHECK").as_deref() != Ok("1") {
         return Err(Error::Config("refusing to drop the production database (set DISABLE_DATABASE_ENVIRONMENT_CHECK=1)".into()));
     }
-    let url = &config.database.url;
-    match Dialect::from_url(url)? {
-        Dialect::Sqlite => {
-            if let Some(path) = sqlite_path(url) {
-                for suffix in ["", "-wal", "-shm", "-journal"] {
-                    let p = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
-                    if p.exists() {
-                        std::fs::remove_file(&p)?;
-                    }
-                }
-                println!("Dropped database '{}'", path.display());
-            }
-        }
-        d => {
-            let (server, name) = database_name(url).ok_or_else(|| Error::Config("cannot find the database name in the URL".into()))?;
-            let admin_url = if d == Dialect::Postgres { format!("{}/postgres", server.trim_end_matches('/')) } else { server };
-            let db = Db::connect(&admin_url).await?;
-            db.execute(&format!("DROP DATABASE IF EXISTS {}", d.quote(&name)), &[]).await?;
-            db.close().await;
-            println!("Dropped database '{name}'");
-        }
-    }
+    Db::drop_database(&config.database.url).await?;
+    println!("Dropped database '{}'", name_of(&config.database.url));
     Ok(())
 }
 
@@ -385,22 +343,4 @@ fn tempfile_dir() -> Result<std::path::PathBuf> {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(dir)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn database_names() {
-        assert_eq!(
-            database_name("postgres://u:p@localhost:5432/blog_dev"),
-            Some(("postgres://u:p@localhost:5432".into(), "blog_dev".into()))
-        );
-        assert_eq!(
-            database_name("mysql://root@localhost/app?ssl-mode=disabled"),
-            Some(("mysql://root@localhost/?ssl-mode=disabled".into(), "app".into()))
-        );
-        assert_eq!(database_name("postgres://localhost/"), None);
-    }
 }

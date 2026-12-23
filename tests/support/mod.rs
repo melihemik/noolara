@@ -4,10 +4,18 @@
 use noolara::record::Db;
 use noolara::record::db::{Dialect, PoolOptions};
 
+fn server() -> Option<String> {
+    std::env::var("TEST_DATABASE_URL").ok().filter(|url| !url.is_empty())
+}
+
+pub fn is_server() -> bool {
+    server().is_some()
+}
+
 /// A fresh, empty database for one test: in-memory SQLite, or a database named after the test on
 /// the server in `TEST_DATABASE_URL` (`postgres://user@host/` or `mysql://user:pass@host/`).
 pub async fn database(test: &str) -> Db {
-    let Some(server) = std::env::var("TEST_DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
+    let Some(server) = server() else {
         return Db::memory().await.expect("in-memory database");
     };
     let server = server.trim_end_matches('/');

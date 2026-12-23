@@ -1,12 +1,12 @@
 //! What happens to files when their records are loaded, saved and destroyed.
 
-use super::app_of;
 use super::attachable::{Source, Uploaded};
 use super::attached::{Attachment, Others, State};
 use super::blob::Blob;
 use super::jobs::{PurgeJob, TransformJob};
 use super::migrations::{ATTACHMENTS, BLOBS};
 use super::variants::NamedVariant;
+use crate::app::App;
 use crate::error::{Error, Result};
 use crate::record::{BoxFuture, Db, Errors, Id, Model, ModelSchema, Query, Record};
 use chrono::{DateTime, Utc};
@@ -132,7 +132,7 @@ async fn identify(db: &Db, state: &mut State) -> Result<bool> {
     let mut all_found = true;
     for item in &mut state.items {
         if let Source::SignedId(id) = &item.file.source {
-            match app_of(db)?.storage().find_sent(db, id).await? {
+            match App::of(db)?.storage().find_sent(db, id).await? {
                 Some(blob) => item.file = blob.into(),
                 None => all_found = false,
             }
@@ -185,7 +185,7 @@ pub(crate) fn upload<'a, M: ModelSchema>(record: &'a mut M, db: &'a Db, uploads:
                 return Err(Error::RecordNotFound(format!("the file for {}", options.name)));
             }
             if state.items.iter().any(|item| item.file.source.is_here()) {
-                let app = app_of(db)?;
+                let app = App::of(db)?;
                 let mut work: Vec<BoxFuture<'_, Result<()>>> = Vec::new();
                 for item in &mut state.items {
                     work.push(Box::pin(app.storage().store(db, &mut item.file, options.service)));
@@ -237,7 +237,7 @@ async fn write(db: &Db, state: &mut State, options: &'static AttachmentOptions, 
         item.id = match link_to(item.blob()).filter(|link| stays_linked(&gone, link)) {
             Some(link) => *link.id,
             None => {
-                let app = app_of(db)?;
+                let app = App::of(db)?;
                 app.storage().keep(db, &mut item.file).await?;
                 let blob_id = item.blob().id.unwrap_or_default();
                 if cfg!(feature = "images") && item.blob().is_variable() {
@@ -277,7 +277,7 @@ async fn purge(db: &Db, dependent: Dependent, blobs: Vec<i64>) -> Result<()> {
     if blobs.is_empty() || dependent == Dependent::Nothing {
         return Ok(());
     }
-    let Ok(app) = app_of(db) else {
+    let Ok(app) = App::of(db) else {
         log::warn!("{} files don't belong to a record anymore, but there is no app that could delete them", blobs.len());
         return Ok(());
     };

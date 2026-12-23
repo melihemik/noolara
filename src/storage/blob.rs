@@ -148,7 +148,7 @@ impl Blob {
 
     /// See [`Storage::purge`](super::Storage::purge).
     pub async fn purge(&self, db: &Db) -> Result<()> {
-        super::app_of(db)?.storage().purge(db, self).await
+        App::of(db)?.storage().purge(db, self).await
     }
 }
 

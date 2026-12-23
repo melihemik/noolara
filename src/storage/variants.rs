@@ -1,12 +1,12 @@
 //! Versions of images, which are made when somebody asks for them.
 
+use super::Storage;
 use super::attachable::Attachable;
 use super::attached::Attachment;
 use super::blob::{Blob, Metadata};
 use super::jobs::MirrorJob;
 use super::service::FileInfo;
 use super::variation::Variation;
-use super::{Storage, app_of};
 use crate::app::App;
 use crate::config::StorageConfig;
 use crate::error::{Error, Result};
@@ -147,12 +147,12 @@ impl Variant {
 
     /// Make it now, unless it's there already.
     pub async fn process(&self, db: &Db) -> Result<()> {
-        app_of(db)?.storage().made(db, self).await.map(|_| ())
+        App::of(db)?.storage().made(db, self).await.map(|_| ())
     }
 
     /// Its content.
     pub async fn download(&self, db: &Db) -> Result<Bytes> {
-        app_of(db)?.storage().download_variant(db, self).await
+        App::of(db)?.storage().download_variant(db, self).await
     }
 }
 

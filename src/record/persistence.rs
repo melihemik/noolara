@@ -9,6 +9,7 @@ use super::insert::{Conflict, insert, insert_all};
 use super::key::{Change, saved_key};
 use super::model::{Model, ModelSchema};
 use super::query::Query;
+use super::tokens;
 use super::validations::UniquenessRule;
 use super::value::{FromValue, ToValue, Value};
 use crate::error::{Error, Result};
@@ -17,7 +18,7 @@ use crate::security::password;
 use crate::storage;
 use crate::support::time::now;
 use crate::support::unblock;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use std::future::Future;
 
 /// The methods of every [`Model`] for working with its table.
@@ -435,6 +436,44 @@ pub trait Record: Model {
             let changes: Vec<(&str, Value)> = counters.iter().map(|(column, n)| (column.as_str(), Value::Int(*n))).collect();
             Self::unscoped().where_eq(Self::primary_key(), id).update_all(db, &changes).await.map(|_| ())
         }
+    }
+
+    // ----- tokens ---------------------------------------------------------
+
+    /// A token that stands for this record, for links in mails and the like. Nobody can guess the
+    /// one of another record (`signed_id`, `generates_token_for`).
+    ///
+    /// ```
+    /// use noolara::prelude::*;
+    ///
+    /// #[derive(Model, Clone, Debug, Default)]
+    /// struct Reader { id: Id, email: String, is_subscribed: bool }
+    /// impl Model for Reader {}
+    ///
+    /// /// In a mail: `/unsubscribe?token=...`
+    /// fn token(reader: &Reader) -> Result<String> {
+    ///     reader.signed_id("unsubscribe", 30.days())
+    /// }
+    ///
+    /// async fn unsubscribe(c: Context) -> Result<Response> {
+    ///     let token: String = c.params().fetch("token")?;
+    ///     let Some(mut reader) = Reader::find_signed(c.db()?, "unsubscribe", &token).await? else {
+    ///         return Ok(c.redirect_to("/").alert("This link is no longer valid."));
+    ///     };
+    ///     reader.update_attribute(c.db()?, "is_subscribed", false).await?;
+    ///     Ok(c.redirect_to("/").notice("You won't get mails anymore."))
+    /// }
+    /// ```
+    ///
+    /// It's only good for one purpose, until `expires_in` is over (`None`: forever), and as long as
+    /// [`Model::token_state`] stays the same. Needs an app, see [`App::current`](crate::App::current).
+    fn signed_id(&self, purpose: &str, expires_in: impl Into<Option<Duration>>) -> Result<String> {
+        tokens::generate(self, purpose, &self.token_state(purpose), expires_in.into())
+    }
+
+    /// The record that a [`signed_id`](Record::signed_id) stands for, if it's (still) valid.
+    fn find_signed(db: &Db, purpose: &str, token: &str) -> impl Future<Output = Result<Option<Self>>> + Send {
+        async move { tokens::find(db, purpose, token, |record: &Self| record.token_state(purpose)).await }
     }
 
     // ----- names ----------------------------------------------------------

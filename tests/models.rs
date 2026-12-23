@@ -669,7 +669,11 @@ pub struct Account {
     pub password_digest: Option<String>,
 }
 
-impl Model for Member {}
+impl Model for Member {
+    fn token_state(&self, purpose: &str) -> String {
+        if purpose == "confirmation" { self.email.clone() } else { String::new() }
+    }
+}
 impl Model for Account {}
 
 struct CreateShop;
@@ -1061,4 +1065,49 @@ async fn passwords() {
     let mut account = Account::new_from(&form(json!({ "email": "eve@example.com", "password": "secretive" }))).unwrap();
     account.save(&db).await.unwrap();
     assert!(Account::find(&db, account.id.unwrap()).await.unwrap().authenticate("secretive"));
+}
+
+#[tokio::test]
+async fn tokens_stand_for_records() {
+    noolara::security::password::set_min_cost(true);
+    let db = shop("m_signed_ids").await;
+    let member = |email: &str| Member { email: email.into(), password: Some("analytical".into()), ..Default::default() };
+    let mut ada = Member::create(&db, member("ada@example.com")).await.unwrap();
+    let bob = Member::create(&db, member("bob@example.com")).await.unwrap();
+    assert!(ada.signed_id("invite", None).unwrap_err().to_string().contains("app.scope"));
+    let app = Application::with_config(Config::defaults(Environment::Test)).database(db.clone()).build().await.unwrap();
+    let sign = async |member: &Member, purpose: &str, expires_in: Option<chrono::Duration>| {
+        app.scope(async { member.signed_id(purpose, expires_in) }).await
+    };
+    let find = async |purpose: &str, token: &str| Member::find_signed(&db, purpose, token).await.unwrap().map(|member| member.email);
+
+    let token = sign(&ada, "invite", None).await.unwrap();
+    assert_eq!(find("invite", &token).await.as_deref(), Some("ada@example.com"));
+    assert_ne!(token, sign(&bob, "invite", None).await.unwrap());
+    assert_eq!(find("confirmation", &token).await, None, "made for something else");
+    assert_eq!(find("invite", &format!("x{token}")).await, None);
+    assert_eq!(find("invite", "").await, None);
+    let same_id = Account::find_signed(&db, "invite", &token).await.unwrap();
+    assert!(same_id.is_none(), "made for another model");
+    assert!(sign(&member("eve@example.com"), "invite", None).await.unwrap_err().to_string().contains("isn't saved"));
+
+    let (late, soon) = (sign(&ada, "invite", Some(-1.minutes())).await.unwrap(), sign(&ada, "invite", Some(1.minutes())).await.unwrap());
+    assert_eq!((find("invite", &late).await, find("invite", &soon).await.is_some()), (None, true));
+
+    // Those that depend on something end with it.
+    let token = sign(&ada, "confirmation", None).await.unwrap();
+    assert!(!token.contains("example") && find("confirmation", &token).await.is_some());
+    ada.update_column(&db, "email", "ada@example.org").await.unwrap();
+    assert_eq!(find("confirmation", &token).await, None);
+
+    let reset = async |token: &str| Member::find_by_password_reset_token(&db, token).await.unwrap().is_some();
+    let token = app.scope(async { ada.password_reset_token() }).await.unwrap();
+    assert!(reset(&token).await && !reset(&soon).await);
+    assert_eq!(find("password_reset", &token).await, None, "only works with find_by_password_reset_token");
+    ada.password = Some("difference".into());
+    ada.save(&db).await.unwrap();
+    assert!(!reset(&token).await, "the password was changed");
+    let token = sign(&ada, "invite", None).await.unwrap();
+    ada.destroy(&db).await.unwrap();
+    assert_eq!(find("invite", &token).await, None);
 }
