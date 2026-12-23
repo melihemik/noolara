@@ -1,11 +1,5 @@
-{{ provide('title', 'New post') }}
+{{ provide("title", t(".title")) }}
 
-<h1>New post</h1>
+<h1>{{ t(".title") }}</h1>
 
-{{ render('form', post=post, errors=errors) }}
-
-<br>
-
-<div>
-  {{ link_to('Back to posts', posts_path()) }}
-</div>
+{{ render("form", post=post) }}

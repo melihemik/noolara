@@ -1,0 +1,71 @@
+use crate::support::{sign_in, signed_in, visitor};
+use blog::models::{Post, Tag};
+use noolara::http::UploadedFile;
+use noolara::prelude::*;
+
+#[tokio::test]
+async fn reading() {
+    let client = visitor().await;
+    client.get("/").await.assert_contains("The first compiler").assert_contains("#history").assert_not_contains("Not finished yet");
+    client.get("/posts?tag=software").await.assert_contains("compiler").assert_contains("1 post").assert_not_contains("Engine");
+    client.get("/posts?q=ALGEBRA").await.assert_contains("Engine").assert_not_contains("compiler");
+    client.get("/posts?q=%25").await.assert_contains("There is nothing here yet.");
+
+    let post: Post = client.fixture("engine").await;
+    let path = format!("/posts/{}-notes-on-the-engine", post.id);
+    assert_eq!(post.to_param(), path.trim_start_matches("/posts/"));
+    client.get(&path).await.assert_contains("It weaves algebraic patterns.").assert_contains("Remarkable!");
+    let draft: Post = client.fixture("draft").await;
+    client.get(&format!("/posts/{}", draft.to_param())).await.assert_status(404);
+
+    let json: serde_json::Value = client.get(&format!("{path}.json")).await.assert_ok().json();
+    assert_eq!((&json["author"], &json["tags"], &json["comments_count"]), (&json!("Ada"), &json!(["hardware", "history"]), &json!(1)));
+    client.get("/posts.json").await.assert_ok().assert_not_contains("example.com");
+    client.get("/posts.atom").await.assert_ok().assert_contains("<title>The first compiler</title>");
+}
+
+#[tokio::test]
+async fn writing() {
+    let client = visitor().await;
+    client.get("/posts/new").await.assert_redirected_to("/session/new");
+    sign_in(&client, "ada").await;
+    client.get("/posts/new").await.assert_ok();
+
+    let form = [("post[title]", ""), ("post[body]", "Text"), ("post[tag_names]", "")];
+    client.post_form("/posts", &form).await.assert_status(422).assert_contains("Title can&#39;t be blank");
+
+    let form = [("post[title]", "  Hello,  world "), ("post[body]", "Text"), ("post[tag_names]", "Rust, history, rust,")];
+    let created = client.post_form("/posts", &form).await;
+    let post = Post::query().includes("tags").last(client.db()).await.unwrap().unwrap();
+    created.assert_redirected_to(&format!("/posts/{}-hello-world", post.id));
+    assert_eq!(post.tags.get().unwrap().iter().map(|tag| &tag.name).collect::<Vec<_>>(), ["history", "rust"]);
+    assert_eq!(Tag::count(client.db()).await.unwrap(), 4);
+
+    // It's a draft, so others don't see it.
+    client.get("/").await.assert_contains("Hello, world").assert_contains("Draft");
+    client.new_session().get("/").await.assert_not_contains("Hello, world");
+}
+
+#[tokio::test]
+async fn changing() {
+    let client = signed_in("ada").await;
+    let post: Post = client.fixture("engine").await;
+    let path = format!("/posts/{}", post.to_param());
+    client.get(&format!("{path}/edit")).await.assert_ok().assert_contains("hardware, history");
+
+    let picture = UploadedFile::new("cover.webp", "image/webp", include_bytes!("../../app/assets/images/cover-1.webp").to_vec());
+    let form = [("post[tag_names]", "history")];
+    client.multipart("PATCH", &path, &form, &[("post[cover]", picture)]).await.assert_redirected_to(&path);
+    let post = Post::query().includes("tags, cover").find(client.db(), post.id.unwrap()).await.unwrap();
+    assert_eq!((post.tags.get().unwrap().len(), &*post.cover.required().unwrap().filename), (1, "cover.webp"));
+    let text = UploadedFile::new("cover.txt", "text/plain", "text");
+    client.multipart("PATCH", &path, &form, &[("post[cover]", text)]).await.assert_status(422);
+
+    client.delete(&path).await.assert_redirected_to("/posts");
+    client.get(&path).await.assert_status(404);
+
+    // The posts of others aren't there for her.
+    let other: Post = client.fixture("compiler").await;
+    client.get(&format!("/posts/{}/edit", other.to_param())).await.assert_status(404);
+    client.delete(&format!("/posts/{}", other.to_param())).await.assert_status(404);
+}

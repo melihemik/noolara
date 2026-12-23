@@ -1,0 +1,5 @@
+{{ t(".intro", author=author, title=post.title) }}
+
+{{ comment.body | word_wrap }}
+
+{{ post_url(post, anchor=dom_id(comment)) }}

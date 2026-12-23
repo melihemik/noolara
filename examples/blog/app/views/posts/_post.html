@@ -1,17 +1,12 @@
-<div id="post_{{ post.id }}">
-  <p>
-    <strong>Title:</strong>
-    {{ post.title }}
-  </p>
-
-  <p>
-    <strong>Body:</strong>
-    {{ post.body }}
-  </p>
-
-  <p>
-    <strong>Published:</strong>
-    {{ post.published }}
-  </p>
-
-</div>
+{% call cache(post, post.user, post.tags) %}
+  <article class="post" id="{{ dom_id(post) }}">
+    {% if post.cover %}
+      {% call link_to(post, tabindex="-1") %}{{ image_tag(post.cover.variant("small"), width=160, height=100, alt="", loading="lazy") }}{% endcall %}
+    {% endif %}
+    <div>
+      <h2>{{ link_to(post.title, post) }}</h2>
+      {{ render("byline", post=post) }}
+      <p>{{ post.body | truncate(180, separator=" ") }}</p>
+    </div>
+  </article>
+{% endcall %}

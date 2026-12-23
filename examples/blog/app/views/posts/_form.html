@@ -1,23 +1,33 @@
-{% set f = form_with(model=post, scope='post', url=(post_path(post) if post.id else posts_path()), errors=errors) %}
-{{ f.start() }}
+{% call(f) form_with(model=post) %}
   {{ f.error_messages() }}
 
   <div>
-    {{ f.label('title') }}
-    {{ f.text_field('title') }}
+    {{ f.label("title") }}
+    {{ f.text_field("title", autofocus=true, maxlength=120) }}
   </div>
 
   <div>
-    {{ f.label('body') }}
-    {{ f.text_area('body', rows=4) }}
+    {{ f.label("body") }}
+    {{ f.text_area("body", rows=14) }}
   </div>
 
   <div>
-    {{ f.label('published') }}
-    {{ f.check_box('published') }}
+    {{ f.label("tag_names") }}
+    {{ f.text_field("tag_names", placeholder="rust, web") }}
+  </div>
+
+  <div>
+    {{ f.label("cover") }}
+    {{ f.file_field("cover", accept="image/*") }}
+  </div>
+
+  <div>
+    {{ f.label("published_at") }}
+    {{ f.datetime_field("published_at") }}
+    <small>{{ t(".draft") }}</small>
   </div>
 
   <div>
     {{ f.submit() }}
   </div>
-{{ f.end() }}
+{% endcall %}

@@ -1,3 +1,0 @@
-NotificationMailer#comment_created
-
-{{ greeting }}, find me in app/views/notification_mailer/comment_created.text

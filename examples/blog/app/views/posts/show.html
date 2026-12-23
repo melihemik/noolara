@@ -1,17 +1,35 @@
-{{ provide('title', 'Post') }}
+{{ provide("title", post.title) }}
+{{ turbo_stream_from(post) }}
 
-{{ render('post', post=post) }}
+<article>
+  <h1>{{ post.title }}</h1>
+  {{ render("byline", post=post) }}
 
-<h2>Comments</h2>
-{% for comment in comments %}
-  <p><strong>{{ comment.author }}</strong> ({{ comment.created_at | time_ago }} ago): {{ comment.body }}</p>
-{% else %}
-  <p>No comments yet. {{ link_to('Add one', new_comment_path(post_id=post.id)) }}</p>
-{% endfor %}
+  {% if post.cover %}
+    {{ image_tag(post.cover.variant("wide"), width=1200, height=500, alt="", class="cover") }}
+  {% endif %}
 
-<div>
-  {{ link_to('Edit this post', edit_post_path(post)) }} |
-  {{ link_to('Back to posts', posts_path()) }}
+  {{ post.body | simple_format }}
+</article>
 
-  {{ button_to('Destroy this post', post_path(post), method='delete', confirm='Are you sure?') }}
+<div class="actions" data-controller="mine" data-mine-users-value="[{{ post.user_id }}]" hidden>
+  {{ link_to(t(".edit"), edit_post_path(post), class="button") }}
+  {{ button_to(t(".destroy"), post, method="delete", confirm=t(".sure")) }}
 </div>
+
+<p class="byline" data-controller="readers" data-readers-post-value="{{ post.id }}" hidden>
+  {{ t(".readers") }} <output data-readers-target="count"></output>
+</p>
+
+<section>
+  <h2>{{ t(".comments") }}</h2>
+  <div id="comments">
+    {{ render("comments/comment", collection=post.comments, locals={"post": post}) }}
+  </div>
+
+  {% if current_user %}
+    {{ render("comments/form", post=post) }}
+  {% else %}
+    <p>{{ link_to(t(".sign_in"), new_session_path()) }}</p>
+  {% endif %}
+</section>

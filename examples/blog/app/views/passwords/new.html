@@ -1,0 +1,16 @@
+{{ provide("title", t(".title")) }}
+
+<h1>{{ t(".title") }}</h1>
+
+{% call(f) form_with(url=passwords_path()) %}
+  <div>
+    {{ f.label("email_address", human_attribute_name("user", "email_address")) }}
+    {{ f.email_field("email_address", required=true, autofocus=true, autocomplete="username") }}
+  </div>
+
+  <div>
+    {{ f.submit(t(".send")) }}
+  </div>
+{% endcall %}
+
+<p>{{ link_to(t("sessions.new.title"), new_session_path()) }}</p>

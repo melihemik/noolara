@@ -1,20 +1,13 @@
-app_name = "Blog"
+# What goes for all environments. The files in config/environments have more to say, and an
+# environment variable such as NOOLARA__SERVER__PORT takes precedence over both.
+app_name = "Noolara Blog"
 
 [server]
-host = "127.0.0.1"
 port = 3000
-
-[database]
-url = "sqlite://db/development.sqlite3"
-pool = 5
 
 [i18n]
 default_locale = "en"
 available_locales = ["en", "tr"]
 
 [mailer]
-default_from = "blog@example.com"
-
-[jobs]
-# async (in-process), inline, database (persistent; run `cargo run -- jobs:work`) or test
-adapter = "async"
+default_from = "Blog <hello@example.com>"

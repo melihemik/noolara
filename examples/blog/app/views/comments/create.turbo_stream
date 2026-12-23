@@ -1,0 +1,3 @@
+{{ turbo_stream.append("comments", comment) }}
+{# An empty form for the next one. #}
+{{ turbo_stream.replace("new_comment", partial="comments/form", locals={"post": post, "comment": none}) }}

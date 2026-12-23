@@ -1,2 +1,109 @@
 tr:
-  hello: "Merhaba dünya"
+  layouts:
+    application:
+      write: Yaz
+      sign_in: Giriş yap
+      sign_out: Çıkış yap
+
+  posts:
+    index:
+      search: Ara
+      page: "Sayfa %{page}"
+      count: "%{count} yazı"
+      none: Burada henüz bir şey yok.
+      newer: ← Daha yeni
+      older: Daha eski →
+      tags: Etiketler
+    byline:
+      draft: Taslak
+      comments: { zero: yorum yok, one: 1 yorum, other: "%{count} yorum" }
+    show:
+      edit: Düzenle
+      destroy: Sil
+      sure: Bu yazıyı gerçekten silmek istiyor musunuz?
+      readers: "Şu anda okuyan:"
+      comments: Yorumlar
+      sign_in: Yorum yazmak için giriş yapın
+    form:
+      draft: Tarih yoksa taslak olarak kalır. Saatler UTC'dir.
+    new:
+      title: Yeni yazı
+    edit:
+      title: Yazıyı düzenle
+      back: Geri
+    create:
+      done: Yazınız kaydedildi.
+    update:
+      done: Yazınız kaydedildi.
+    destroy:
+      done: Yazınız silindi.
+
+  sessions:
+    required: Lütfen giriş yapın.
+    wrong: Başka bir e-posta adresi veya şifre deneyin.
+    too_many: Çok fazla deneme oldu. Birkaç dakika sonra yeniden deneyin.
+    new:
+      title: Giriş yap
+    destroy:
+      done: Çıkış yaptınız.
+
+  registrations:
+    new:
+      title: Üye ol
+    create:
+      done: "Hoş geldiniz, %{name}!"
+
+  passwords:
+    new:
+      title: Şifrenizi mi unuttunuz?
+      send: Bağlantı gönder
+    edit:
+      title: Yeni bir şifre seçin
+      save: Kaydet
+    create:
+      done: Bu adresle kayıtlı biri varsa ona ne yapacağını anlatan bir e-posta gönderildi.
+    update:
+      done: Yeni şifreniz hazır.
+    wrong: Bu bağlantı çalışmıyor veya artık geçerli değil.
+
+  passwords_mailer:
+    reset:
+      subject: Yeni bir şifre seçin
+      hello: "Merhaba %{name},"
+      how: "önümüzdeki 15 dakika içinde buradan yeni bir şifre seçebilirsiniz:"
+      how_html: "önümüzdeki 15 dakika içinde %{link} yeni bir şifre seçebilirsiniz."
+      here: buradan
+      nothing: "Bunu siz istemediyseniz yapmanız gereken bir şey yok: şifreniz olduğu gibi kalır."
+
+  comments_mailer:
+    new_comment:
+      subject: "%{author}, “%{title}” yazınıza yorum yaptı"
+      intro: "%{author}, “%{title}” hakkında şunu yazdı:"
+      answer: Yanıtla
+
+  activerecord:
+    models:
+      post: yazı
+      comment: yorum
+      user: kullanıcı
+    attributes:
+      post:
+        title: Başlık
+        body: Metin
+        tag_names: Etiketler
+        cover: Resim
+        published_at: Yayın tarihi
+      comment:
+        body: Yorum
+      user:
+        name: Ad
+        email_address: E-posta adresi
+        password: Şifre
+        password_confirmation: Şifre tekrarı
+  helpers:
+    label:
+      comment:
+        body: Yorumunuz
+    submit:
+      post: { create: Kaydet, update: Kaydet }
+      comment: { create: Gönder, submit: Gönder }

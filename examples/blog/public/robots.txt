@@ -1,1 +1,1 @@
-# See https://www.robotstxt.org/robotstxt.html
+# What crawlers may visit, see https://www.robotstxt.org/robotstxt.html

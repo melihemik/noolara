@@ -1,17 +1,8 @@
-<div id="comment_{{ comment.id }}">
-  <p>
-    <strong>Post:</strong>
-    {{ comment.post_id }}
-  </p>
-
-  <p>
-    <strong>Author:</strong>
-    {{ comment.author }}
-  </p>
-
-  <p>
-    <strong>Body:</strong>
-    {{ comment.body }}
-  </p>
-
-</div>
+{# Live updates show this to everyone, so it can't ask who `current_user` is. #}
+<article class="comment" id="{{ dom_id(comment) }}">
+  <p class="byline">{{ comment.user.name }} · {{ time_tag(comment.created_at, data_controller="time") }}</p>
+  {{ comment.body | simple_format }}
+  <div data-controller="mine" data-mine-users-value="[{{ comment.user_id }}, {{ (post or comment.post).user_id }}]" hidden>
+    {{ button_to("✕", post_comment_path(comment.post_id, comment), method="delete", class="link") }}
+  </div>
+</article>

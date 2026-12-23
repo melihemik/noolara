@@ -1,14 +1,34 @@
-{{ provide('title', 'Posts') }}
+{% if posts.page > 1 %}{{ provide("title", t(".page", page=posts.page)) }}{% endif %}
 
-<h1>Posts</h1>
+{% call form_with(url=posts_path(), method="get", role="search", data_turbo_action="advance") %}
+  <input type="search" name="q" value="{{ q }}" placeholder="{{ t(".search") }}" aria-label="{{ t(".search") }}">
+{% endcall %}
+
+{% if tag or q %}
+  <h1>{% if tag %}#{{ tag }}{% endif %} {% if q %}“{{ q }}”{% endif %} <small>{{ t(".count", count=posts.total) }}</small></h1>
+{% elif posts.page == 1 %}
+  {# Those who are here when something is published see it at once, in their language. #}
+  {{ turbo_stream_from("posts", locale) }}
+{% endif %}
 
 <div id="posts">
-  {% for post in posts %}
-    {{ render('post', post=post) }}
-    <p>{{ link_to('Show this post', post_path(post)) }}</p>
-  {% else %}
-    <p>No posts yet.</p>
-  {% endfor %}
+  {{ render("post", collection=posts.items) }}
 </div>
 
-{{ link_to('New post', new_post_path()) }}
+{% if not posts.items %}
+  <p>{{ t(".none") }}</p>
+{% endif %}
+
+<nav class="pages">
+  {% if posts.page > 1 %}{{ link_to(t(".newer"), posts_path(page=posts.page - 1, q=q, tag=tag), rel="prev") }}{% endif %}
+  {% if posts.page < posts.total_pages %}{{ link_to(t(".older"), posts_path(page=posts.page + 1, q=q, tag=tag), rel="next") }}{% endif %}
+</nav>
+
+{% if tags %}
+  <aside>
+    <h2>{{ t(".tags") }}</h2>
+    <p class="tags">
+      {% for name, count in tags %}{{ link_to("#" ~ name, posts_path(tag=name), title=count) }} {% endfor %}
+    </p>
+  </aside>
+{% endif %}

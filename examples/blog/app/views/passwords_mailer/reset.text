@@ -1,0 +1,6 @@
+{{ t("passwords_mailer.reset.hello", name=user.name) }}
+
+{{ t("passwords_mailer.reset.how") }}
+{{ edit_password_url(token) }}
+
+{{ t("passwords_mailer.reset.nothing") }}

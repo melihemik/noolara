@@ -1,11 +1,37 @@
 # Blog
 
-A [noolara](https://github.com/melihemik/noolara) application.
+The example application of [noolara](../..): several people write, others read and comment.
 
 ```sh
-cargo run -- db:prepare   # create the database and run migrations
-cargo run                 # start the server on http://localhost:3000
-cargo run -- routes       # list routes
-cargo run -- g scaffold Post title:string body:text
+cd examples/blog
+cargo run -- db:prepare     # the database, with two authors and some posts
+cargo run                   # http://localhost:3000
 cargo test
 ```
+
+Sign in as `ada@example.com` or `grace@example.com`, with the password `password`. In two browsers
+it's more fun: comments appear in both, and each shows how many are reading.
+
+## What to look at
+
+It began with `noolara new blog` and the generators, and has this in it:
+
+| | |
+|---|---|
+| Models with associations, validations, callbacks and scopes | `src/models/post.rs`, `comment.rs` |
+| Tags as text in a form, and as records in the database | `src/models/tag.rs`, `after_save` of `Post` |
+| Pictures in several sizes, checked before they are kept | `cover` of `Post` |
+| Signing in and up, forgotten passwords, attempts that are limited | `src/controllers/authentication.rs` and what is next to it |
+| Who may do what: drafts, posts and comments of others | `Post::visible_to`, `own_post`, `Comment::is_deletable_by` |
+| One action, several formats: HTML, JSON, Atom, Turbo Streams | `src/controllers/posts_controller.rs`, `comments_controller.rs` |
+| Pages that change while people look at them | `after_create_commit` of `Comment`, `src/jobs/announce_post_job.rs` |
+| A channel with a script for it | `src/channels/readers_channel.rs`, `app/javascript/controllers/readers_controller.js` |
+| Work that is due later, and work that is due every day | `src/jobs` |
+| Mails, and what they look like at `/noolara/mailers` | `src/mailers`, `app/views/comments_mailer` |
+| Two languages, chosen by the browser or the visitor | `config/locales`, `src/controllers/application_controller.rs` |
+| Parts of pages that are cached | `app/views/posts/_post.html` |
+| A command: `cargo run -- posts:import ada@example.com notes/*.txt` | `src/tasks/posts.rs` |
+| Tests with fixtures for all of it | `tests` |
+
+It runs on PostgreSQL and MySQL too: add the feature `postgres` or `mysql` to noolara in
+`Cargo.toml`, and set `DATABASE_URL`.

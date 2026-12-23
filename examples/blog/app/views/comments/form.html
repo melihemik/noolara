@@ -1,0 +1,6 @@
+{# What wasn't sent well comes back here. #}
+{{ provide("title", post.title) }}
+
+<h1>{{ link_to(post.title, post) }}</h1>
+
+{{ render("form", post=post) }}

@@ -1,23 +1,11 @@
-{% set f = form_with(model=comment, scope='comment', url=(comment_path(comment) if comment.id else comments_path()), errors=errors) %}
-{{ f.start() }}
-  {{ f.error_messages() }}
-
+{% call(f) form_with(model=comment, scope="comment", url=post_comments_path(post), id="new_comment") %}
   <div>
-    {{ f.label('post_id') }}
-    {{ f.number_field('post_id') }}
-  </div>
-
-  <div>
-    {{ f.label('author') }}
-    {{ f.text_field('author') }}
-  </div>
-
-  <div>
-    {{ f.label('body') }}
-    {{ f.text_area('body', rows=4) }}
+    {{ f.label("body") }}
+    {{ f.text_area("body", rows=3, maxlength=2000, required=true) }}
+    {{ f.error_for("body") }}
   </div>
 
   <div>
     {{ f.submit() }}
   </div>
-{{ f.end() }}
+{% endcall %}

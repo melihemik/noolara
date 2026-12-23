@@ -1,22 +1,24 @@
-{{ provide('title', 'Sign in') }}
+{{ provide("title", t(".title")) }}
 
-<h1>Sign in</h1>
+<h1>{{ t(".title") }}</h1>
 
-{% set f = form_with(url=session_path()) %}
-{{ f.start() }}
+{% call(f) form_with(url=session_path()) %}
   <div>
-    {{ f.label('email_address') }}
-    {{ f.email_field('email_address', required=true, autofocus=true, autocomplete='username', placeholder='Enter your email address') }}
+    {{ f.label("email_address", human_attribute_name("user", "email_address")) }}
+    {{ f.email_field("email_address", required=true, autofocus=true, autocomplete="username") }}
   </div>
 
   <div>
-    {{ f.label('password') }}
-    {{ f.password_field('password', required=true, autocomplete='current-password', placeholder='Enter your password', maxlength=72) }}
+    {{ f.label("password", human_attribute_name("user", "password")) }}
+    {{ f.password_field("password", required=true, autocomplete="current-password", maxlength=72) }}
   </div>
 
   <div>
-    {{ f.submit('Sign in') }}
+    {{ f.submit(t(".title")) }}
   </div>
-{{ f.end() }}
+{% endcall %}
 
-<p>{{ link_to('Sign up', new_registration_path()) }}</p>
+<p>
+  {{ link_to(t("registrations.new.title"), new_registration_path()) }} ·
+  {{ link_to(t("passwords.new.title"), new_password_path()) }}
+</p>

@@ -1,12 +1,31 @@
-# Set SECRET_KEY_BASE and DATABASE_URL in the environment, or use encrypted credentials
-# (`cargo run -- credentials:edit`).
+# Secrets don't belong here: put them into the environment, or into the encrypted file that
+# `cargo run -- credentials:edit` opens. SECRET_KEY_BASE has to be in one of these places.
+
 [server]
 host = "0.0.0.0"
 
 [database]
+# DATABASE_URL takes precedence.
 url = "sqlite://storage/production.sqlite3"
 
 [security]
-force_ssl = false
+# Send everyone to HTTPS. A proxy in front of the app takes care of the certificate.
+force_ssl = true
 enable_hsts = true
+# The names of the site: ["example.com", ".example.com"]. Any, as long as there are none.
 allowed_hosts = []
+
+# Jobs and live updates go through the database, so that nothing gets lost when the server
+# restarts, and there can be several of them. The server does the jobs too; with `in_server = false`
+# that is up to `cargo run -- jobs:work`.
+[jobs]
+adapter = "database"
+
+[cable]
+adapter = "database"
+
+[mailer]
+default_url_host = "https://example.com"
+# These need the feature "smtp" in Cargo.toml.
+# delivery_method = "smtp"
+# smtp = { host = "smtp.example.com", username = "me", password = "from the credentials" }

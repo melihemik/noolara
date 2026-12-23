@@ -1,3 +1,6 @@
 [database]
-url = "sqlite://db/development.sqlite3"
-log_queries = true
+url = "sqlite://storage/development.sqlite3"
+
+[log]
+# With all statements that go to the database.
+level = "debug"

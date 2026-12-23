@@ -1,25 +1,21 @@
-use crate::controllers;
-#[allow(unused_imports)]
+use crate::controllers::*;
 use noolara::prelude::*;
 
-/// `config/routes.rb` — see `cargo run -- routes`.
+/// Which address leads to which action. `cargo run -- routes` lists them.
 pub fn draw(r: &mut Router) {
-    r.root(controllers::pages_controller::home).name("root");
-
-    r.resources::<controllers::posts_controller::PostsController>("posts");
-    r.resources::<controllers::comments_controller::CommentsController>("comments");
-    r.resource_with::<controllers::sessions_controller::SessionsController>(
-        "session",
-        ResourceOptions::default().only(&["new", "create", "destroy"]),
-        |_| {},
-    );
-    r.resource_with::<controllers::registrations_controller::RegistrationsController>(
-        "registration",
-        ResourceOptions::default().only(&["new", "create"]),
-        |_| {},
-    );
-    // noolara:routes
-
-    // Reveal health status on /up: 200 when the app boots, 500 otherwise.
+    // For load balancers and monitoring: 200 if the app works.
     r.health_check("/up");
+
+    r.controller::<ApplicationController>(|r| {
+        r.controller::<PostsController>(|r| {
+            r.root(PostsController::index);
+        });
+        r.resources::<PostsController>("posts").nested(|r| {
+            r.resources::<CommentsController>("comments").only(&["create", "destroy"]);
+        });
+        r.resource::<SessionsController>("session").only(&["new", "create", "destroy"]);
+        r.resource::<RegistrationsController>("registration").only(&["new", "create"]);
+        r.resources::<PasswordsController>("passwords").param("token").only(&["new", "create", "edit", "update"]);
+        // noolara:routes
+    });
 }

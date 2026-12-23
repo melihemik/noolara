@@ -1,2 +1,103 @@
 en:
-  hello: "Hello world"
+  layouts:
+    application:
+      write: Write
+      sign_in: Sign in
+      sign_out: Sign out
+
+  posts:
+    index:
+      search: Search
+      page: "Page %{page}"
+      count: { one: 1 post, other: "%{count} posts" }
+      none: There is nothing here yet.
+      newer: ← Newer
+      older: Older →
+      tags: Tags
+    byline:
+      draft: Draft
+      comments: { zero: no comments, one: 1 comment, other: "%{count} comments" }
+    show:
+      edit: Edit
+      destroy: Delete
+      sure: Do you really want to delete this post?
+      readers: "Reading right now:"
+      comments: Comments
+      sign_in: Sign in to say something
+    form:
+      draft: Without a date it stays a draft. Times are in UTC.
+    new:
+      title: New post
+    edit:
+      title: Edit post
+      back: Back
+    create:
+      done: Your post is saved.
+    update:
+      done: Your post is saved.
+    destroy:
+      done: Your post is deleted.
+
+  sessions:
+    required: Please sign in.
+    wrong: Try another email address or password.
+    too_many: Too many attempts. Try again in a few minutes.
+    new:
+      title: Sign in
+    destroy:
+      done: You are signed out.
+
+  registrations:
+    new:
+      title: Sign up
+    create:
+      done: "Welcome, %{name}!"
+
+  passwords:
+    new:
+      title: Forgot your password?
+      send: Send me a link
+    edit:
+      title: Choose a new password
+      save: Save
+    create:
+      done: If there is a user with this email address, they get a mail with instructions.
+    update:
+      done: You have a new password.
+    wrong: This link doesn't work, or not anymore.
+
+  passwords_mailer:
+    reset:
+      subject: Choose a new password
+      hello: "Hello %{name},"
+      how: "you can choose a new password here within the next 15 minutes:"
+      how_html: "you can choose a new password %{link} within the next 15 minutes."
+      here: here
+      nothing: "If you didn't ask for it, there is nothing to do: your password stays as it is."
+
+  comments_mailer:
+    new_comment:
+      subject: "%{author} has commented on “%{title}”"
+      intro: "%{author} writes about “%{title}”:"
+      answer: Answer
+
+  activerecord:
+    models:
+      post: post
+      comment: comment
+      user: user
+    attributes:
+      post:
+        body: Text
+        tag_names: Tags
+        cover: Picture
+        published_at: Published at
+      comment:
+        body: Comment
+  helpers:
+    label:
+      comment:
+        body: Your comment
+    submit:
+      post: { create: Save, update: Save }
+      comment: { create: Send, submit: Send }

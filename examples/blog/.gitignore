@@ -1,8 +1,15 @@
 /target
-/db/*.sqlite3*
-/storage/*
-!/storage/.keep
 /tmp
 /log
+
+# An application keeps this file. Here it would change with every change of the library.
+/Cargo.lock
+
+# Files that people have uploaded and the databases
+/storage/*
+!/storage/.keep
+
+# Keys and passwords
 /config/master.key
-Cargo.lock
+/config/credentials/*.key
+.env*

@@ -1,27 +1,44 @@
 <!DOCTYPE html>
 <html lang="{{ locale }}">
   <head>
-    <title>{{ content_for('title') or 'Blog' }}</title>
+    <meta charset="utf-8">
+    <title>{% if has_content_for("title") %}{{ content_for("title") }} · {% endif %}{{ app_name }}</title>
     <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="current-user" content="{{ current_user.id if current_user }}">
     {{ csrf_meta_tags() }}
-    {{ stylesheet_link_tag('application') }}
-    <script type="module" src="https://cdn.jsdelivr.net/npm/@hotwired/turbo@8/+esm"></script>
-    {{ javascript_include_tag('application', type='module') }}
+    {{ csp_meta_tag() }}
+
+    {{ content_for("head") }}
+
+    <link rel="icon" href="/icon.svg" type="image/svg+xml">
+    {{ auto_discovery_link_tag("atom", posts_url(format="atom"), title=app_name) }}
+    {{ stylesheet_link_tag("application", data_turbo_track="reload") }}
+    {{ javascript_importmap_tags() }}
   </head>
 
   <body>
-    <nav>
-      {{ link_to('Home', root_path()) }} | {{ link_to('Posts', posts_path()) }} |
-      {% if current_user %}
-        {{ current_user.email_address }} {{ button_to('Sign out', session_path(), method='delete') }}
-      {% else %}
-        {{ link_to('Sign in', new_session_path()) }}
-      {% endif %}
-    </nav>
-    {% if notice %}<p class="notice">{{ notice }}</p>{% endif %}
-    {% if alert %}<p class="alert">{{ alert }}</p>{% endif %}
-    <main>
-      {{ content }}
-    </main>
+    <header>
+      {{ link_to(app_name, root_path(), class="name") }}
+      <nav>
+        {% if current_user %}
+          {{ link_to(t(".write"), new_post_path()) }}
+          {{ button_to(t(".sign_out"), session_path(), method="delete", class="link", title=current_user.name) }}
+        {% else %}
+          {{ link_to(t(".sign_in"), new_session_path()) }}
+        {% endif %}
+      </nav>
+    </header>
+
+    {% if notice %}<p class="notice" role="status">{{ notice }}</p>{% endif %}
+    {% if alert %}<p class="alert" role="alert">{{ alert }}</p>{% endif %}
+
+    <main>{{ content }}</main>
+
+    <footer>
+      {% for language, name in [("en", "English"), ("tr", "Türkçe")] %}
+        {{ link_to_if(language != locale, name, "?locale=" ~ language) }} ·
+      {% endfor %}
+      {{ link_to("Atom", posts_path(format="atom")) }}
+    </footer>
   </body>
 </html>

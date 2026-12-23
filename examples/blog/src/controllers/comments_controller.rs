@@ -1,90 +1,40 @@
-use crate::models::Comment;
+use super::authentication::current_user;
+use crate::models::{Comment, Post};
 use noolara::prelude::*;
 
+/// Comments have no pages of their own: they come and go on the page of their post.
 pub struct CommentsController;
 
 impl Controller for CommentsController {}
 
-/// Only allow a list of trusted parameters through.
-fn comment_params(c: &Context) -> noolara::Result<Params> {
-    c.params().expect("comment", &["post_id", "author", "body"])
-}
-
 impl Resource for CommentsController {
-    /// GET /comments
-    async fn index(c: Context) -> noolara::Result<Response> {
-        let comments = Comment::query().order_desc("id").all(c.db()?).await?;
-        c.respond_to().html(|| c.render("comments/index", context! { comments => &comments })).json(|| c.json(&comments)).finish()
-    }
-
-    /// GET /comments/:id
-    async fn show(c: Context) -> noolara::Result<Response> {
-        let comment = Comment::find(c.db()?, c.id()?).await?;
-        c.respond_to().html(|| c.render("comments/show", context! { comment => &comment })).json(|| c.json(&comment)).finish()
-    }
-
-    /// GET /comments/new
-    async fn new(c: Context) -> noolara::Result<Response> {
-        // `/comments/new?post_id=1` pre-fills the post.
-        let comment = Comment { post_id: c.param_as("post_id").unwrap_or_default(), ..Default::default() };
-        c.render("comments/new", context! { comment })
-    }
-
-    /// GET /comments/:id/edit
-    async fn edit(c: Context) -> noolara::Result<Response> {
-        let comment = Comment::find(c.db()?, c.id()?).await?;
-        c.render("comments/edit", context! { comment })
-    }
-
-    /// POST /comments
-    async fn create(c: Context) -> noolara::Result<Response> {
-        let mut comment = Comment::new_from(&comment_params(&c)?)?;
+    /// POST /posts/1-hello-world/comments
+    async fn create(c: Context) -> Result<Response> {
+        let user = current_user(&c)?;
+        let post = Post::visible_to(Some(&user)).find(c.db()?, c.id_of("post_id")?).await?;
+        let mut comment = Comment::new_from(&c.params().expect("comment", &["body"])?)?;
+        (comment.post, comment.user) = (post.clone().into(), user.into());
         match comment.save(c.db()?).await {
-            Ok(()) => {
-                let id = comment.to_param();
-                c.respond_to()
-                    .html(|| Ok(c.redirect_to(c.path_for("comment", &[&id])?).notice("Comment was successfully created.")))
-                    .json(|| Ok(c.json(&comment)?.with_status(201)))
-                    .finish()
-            }
-            Err(Error::RecordInvalid(errors)) => c
+            Ok(()) => c
                 .respond_to()
-                .html(|| c.render_status(422, "comments/new", context! { comment => &comment, errors => errors.to_json() }))
-                .json(|| Ok(c.json(&errors)?.with_status(422)))
+                .turbo_stream(|| c.render("create", context! { post, comment }))
+                .html(|| Ok(c.redirect_to(format!("{}#{}", c.path_to(&post)?, comment.dom_id()))))
                 .finish(),
+            Err(Error::RecordInvalid(errors)) => c.render_status(422, "form", context! { post, comment, errors }),
             Err(e) => Err(e),
         }
     }
 
-    /// PATCH/PUT /comments/:id
-    async fn update(c: Context) -> noolara::Result<Response> {
-        let db = c.db()?;
-        let mut comment = Comment::find(db, c.id()?).await?;
-        match comment.update(db, &comment_params(&c)?).await {
-            Ok(()) => {
-                let id = comment.to_param();
-                c.respond_to()
-                    .html(|| Ok(c.redirect_to(c.path_for("comment", &[&id])?).notice("Comment was successfully updated.")))
-                    .json(|| c.json(&comment))
-                    .finish()
-            }
-            Err(Error::RecordInvalid(errors)) => c
-                .respond_to()
-                .html(|| c.render_status(422, "comments/edit", context! { comment => &comment, errors => errors.to_json() }))
-                .json(|| Ok(c.json(&errors)?.with_status(422)))
-                .finish(),
-            Err(e) => Err(e),
+    /// DELETE /posts/1-hello-world/comments/2
+    async fn destroy(c: Context) -> Result<Response> {
+        let comment = Comment::query().includes("post").find(c.db()?, c.id()?).await?;
+        if !comment.is_deletable_by(&current_user(&c)?)? {
+            return Err(Error::Forbidden);
         }
-    }
-
-    /// DELETE /comments/:id
-    async fn destroy(c: Context) -> noolara::Result<Response> {
-        let db = c.db()?;
-        let comment = Comment::find(db, c.id()?).await?;
-        comment.destroy(db).await?;
+        comment.destroy(c.db()?).await?;
         c.respond_to()
-            .html(|| Ok(c.redirect_to(c.path_for("comments", &[])?).notice("Comment was successfully destroyed.")))
-            .json(|| Ok(Response::no_content()))
+            .turbo_stream(|| Ok(TurboStream::new().remove(&comment.dom_id()).into_response()))
+            .html(|| Ok(c.redirect_to(c.path_to(comment.post.required()?)?)))
             .finish()
     }
 }

@@ -1,8 +1,15 @@
+//! Live updates over WebSockets. `cargo run -- generate channel` adds more.
+
+mod connection;
+mod readers_channel;
+
+pub use connection::Connection;
+pub use readers_channel::ReadersChannel;
+
 use noolara::prelude::*;
 
-/// Register ActionCable channels.
+/// All channels that pages can subscribe to.
 pub fn register(app: Application) -> Application {
-    app.channel::<chat_channel::ChatChannel>()
+    app.cable_connection::<Connection>().channel::<ReadersChannel>()
     // noolara:channels
 }
-pub mod chat_channel;

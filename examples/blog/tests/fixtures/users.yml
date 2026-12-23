@@ -1,0 +1,10 @@
+# Those who sign in during tests. All of them have the same password.
+ada:
+  name: Ada
+  email_address: ada@example.com
+  password: password
+
+grace:
+  name: Grace
+  email_address: grace@example.com
+  password: password

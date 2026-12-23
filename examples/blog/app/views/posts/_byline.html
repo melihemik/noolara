@@ -1,0 +1,10 @@
+<p class="byline">
+  {{ post.user.name }} ·
+  {% if post.published_at %}
+    {{ time_tag(post.published_at, data_controller="time") }} ·
+  {% else %}
+    <strong>{{ t(".draft") }}</strong> ·
+  {% endif %}
+  {{ t(".comments", count=post.comments_count) }}
+  {% for tag in post.tags %}{{ link_to("#" ~ tag.name, posts_path(tag=tag.name)) }} {% endfor %}
+</p>

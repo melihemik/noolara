@@ -1,4 +1,5 @@
-#[tokio::main]
-async fn main() -> noolara::Result<()> {
-    blog::application()?.run().await
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    noolara::run(blog::application)
 }
