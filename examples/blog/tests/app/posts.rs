@@ -69,3 +69,21 @@ async fn changing() {
     client.get(&format!("/posts/{}/edit", other.to_param())).await.assert_status(404);
     client.delete(&format!("/posts/{}", other.to_param())).await.assert_status(404);
 }
+
+#[tokio::test]
+async fn times_are_those_of_the_reader() {
+    let client = signed_in("ada").await;
+    client.set_cookie("time_zone", "America/New_York");
+    client.travel_to("2026-12-24T10:00:00Z".parse().unwrap());
+    client.get("/posts/new").await.assert_contains("Time zone: America/New_York");
+    let form = [("post[title]", "Soon"), ("post[body]", "Text"), ("post[published_at]", "2026-12-24T05:30")];
+    client.post_form("/posts", &form).await.assert_redirect();
+
+    let post = Post::last(client.db()).await.unwrap().unwrap();
+    let path = format!("/posts/{}", post.to_param());
+    client.get(&format!("{path}/edit")).await.assert_contains("value=\"2026-12-24T05:30\"");
+    let reader = client.new_session();
+    reader.get(&path).await.assert_status(404);
+    client.travel(30.minutes());
+    reader.get(&path).await.assert_contains("December 24, 2026 13:30");
+}

@@ -25,7 +25,7 @@ tr:
       comments: Yorumlar
       sign_in: Yorum yazmak için giriş yapın
     form:
-      draft: Tarih yoksa taslak olarak kalır. Saatler UTC'dir.
+      draft: "Tarih yoksa taslak olarak kalır. Saat dilimi: %{zone}"
     new:
       title: Yeni yazı
     edit:

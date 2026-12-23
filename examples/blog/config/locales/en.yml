@@ -25,7 +25,7 @@ en:
       comments: Comments
       sign_in: Sign in to say something
     form:
-      draft: Without a date it stays a draft. Times are in UTC.
+      draft: "Without a date it stays a draft. Time zone: %{zone}"
     new:
       title: New post
     edit:

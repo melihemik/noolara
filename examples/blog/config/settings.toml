@@ -1,6 +1,8 @@
 # What goes for all environments. The files in config/environments have more to say, and an
 # environment variable such as NOOLARA__SERVER__PORT takes precedence over both.
 app_name = "Noolara Blog"
+# What clocks show, until a browser has told its own zone (see app/javascript/application.js).
+time_zone = "Europe/Istanbul"
 
 [server]
 port = 3000

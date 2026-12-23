@@ -21,7 +21,7 @@ async fn posts_are_announced_when_they_are_due() {
     let job = || AnnouncePostJob { post_id };
     job().perform(app.clone()).await.unwrap();
     assert!(app.cable().broadcasts(("posts", "tr")).is_empty(), "it isn't due yet");
-    post.update_column(db, "published_at", Utc::now()).await.unwrap();
+    client.travel_to(tomorrow);
     job().perform(app.clone()).await.unwrap();
     let html = |locale| app.cable().broadcasts(("posts", locale))[0].to_string();
     assert!(html("en").contains("Not finished yet") && html("en").contains("no comments"));

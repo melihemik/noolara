@@ -6,6 +6,9 @@ pub struct ApplicationController;
 impl Controller for ApplicationController {
     async fn before_action(c: &mut Context) -> Result<()> {
         choose_language(c);
+        if let Some(zone) = c.cookie("time_zone") {
+            c.set_time_zone(&zone);
+        }
         super::authentication::authenticate(c).await
     }
 }

@@ -24,7 +24,7 @@
   <div>
     {{ f.label("published_at") }}
     {{ f.datetime_field("published_at") }}
-    <small>{{ t(".draft") }}</small>
+    <small>{{ t(".draft", zone=time_zone) }}</small>
   </div>
 
   <div>

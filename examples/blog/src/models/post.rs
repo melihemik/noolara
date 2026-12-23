@@ -58,11 +58,11 @@ impl Model for Post {
 
 impl Post {
     pub fn is_published(&self) -> bool {
-        self.published_at.is_some_and(|at| at <= Utc::now())
+        self.published_at.is_some_and(|at| at <= now())
     }
 
     pub fn published() -> Query<Post> {
-        Post::query().where_lte("published_at", Utc::now())
+        Post::query().where_lte("published_at", now())
     }
 
     /// What someone may read: all that is published, and their own drafts.
