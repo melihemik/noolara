@@ -276,7 +276,8 @@ impl Db {
                 transaction.hooks().push(Box::new(move |db| Box::pin(f(db))));
                 Ok(())
             }
-            _ => f(self.clone()).await,
+            // In a box like all that apps do in callbacks, see `Db::run`.
+            _ => Box::pin(f(self.clone())).await,
         }
     }
 

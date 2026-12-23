@@ -16,7 +16,7 @@ impl Resource for SessionsController {
     /// POST /session
     async fn create(c: Context) -> Result<Response> {
         let page = c.path_for("new_session", &[])?;
-        if c.rate_limit(10, 3.minutes()).is_err() {
+        if c.rate_limit(10, 3.minutes()).await.is_err() {
             return Ok(c.redirect_to(page).alert(c.t("sessions.too_many")));
         }
         let email = c.param("email_address").unwrap_or_default();

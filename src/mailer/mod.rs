@@ -54,7 +54,7 @@
 //! | `log` | only writes them to the log |
 //! | `file` | adds them to `tmp/mails/ada@example.com` |
 //! | `test` | keeps them for [`Mailer::deliveries`] |
-//! | `custom` | gives them to [`Application::deliver_mail_with`](crate::Application::deliver_mail_with), for services with an API of their own |
+//! | `custom` | gives them to [`Application::deliver_mail_with`](crate::app::Application::deliver_mail_with), for services with an API of their own |
 //!
 //! [`Mail::deliver_later`] is a job in the queue `mailers`. If the server can't be reached, it's
 //! tried again up to ten times, over some hours. Mails that nobody will ever take aren't.

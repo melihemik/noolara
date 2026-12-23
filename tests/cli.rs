@@ -306,6 +306,12 @@ fn commands_of_the_application() {
     site.write("tmp/mine", "x");
     assert_eq!((site.ok("tmp:clear"), site.ok("tmp:clear")), ("Deleted tmp/mails".into(), "There is nothing to delete.".into()));
     assert!(site.path("tmp/mine").exists());
+    assert!(site.ok("cache:clear").contains("in the memory of the server"));
+    site.write("config/environments/staging.toml", "[cache]\nstore = \"file\"\n");
+    let kept = format!("tmp/cache/{}/{}", "ab", "0".repeat(62));
+    site.write(&kept, "\nx");
+    assert_eq!(site.ok("cache:clear -e staging"), "The cache is empty now (file).");
+    assert!(!site.path(&kept).exists());
     assert!(site.fails("generate job Report").contains("there is no Cargo.toml"));
     site.write("Cargo.toml", "[package]\nname = \"blog\"\n");
     assert!(site.fails("generate job Report").contains("there is no src/routes.rs"));

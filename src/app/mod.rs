@@ -20,12 +20,12 @@
 //!    has to be HTTPS (`security.force_ssl`).
 //! 2. Questions of browsers about other sites are answered (`[cors]`), and so are requests for
 //!    files in `public/` and assets.
-//! 3. The parameters are read, the route is looked up, and the session is unlocked.
-//! 4. [Middleware](Middleware), the check against forged requests, the filters of the
+//! 3. The parameters are read, the route is looked up, and the session is read.
+//! 4. [`Middleware`], the check against forged requests, the filters of the
 //!    controllers and the action run.
 //! 5. If something went wrong there is an error page: `app/views/errors/404.html` (in the
 //!    layout), `public/404.html` or a built-in one, and JSON for those who want that.
-//! 6. The session is locked again, and headers are added. If the client has the page already it
+//! 6. The session is written, and headers are added. If the client has the page already it
 //!    only gets "304 Not Modified".
 
 mod assets;
@@ -42,7 +42,7 @@ pub use assets::Assets;
 pub use builder::Application;
 pub(crate) use importmap::ImportMap;
 
-use crate::cache::{Cache, RateLimiter};
+use crate::cache::Cache;
 use crate::config::Config;
 use crate::controller::Context;
 use crate::error::{Error, Result};
@@ -89,7 +89,10 @@ pub(crate) struct AppInner {
     assets: Arc<Assets>,
     i18n: Arc<I18n>,
     cache: Cache,
-    rate_limiter: RateLimiter,
+    /// Counts for rate limits.
+    limits: Cache,
+    /// Unless they are in cookies.
+    sessions: Option<Cache>,
     keys: KeyGenerator,
     cookie_encryptor: MessageEncryptor,
     allowed_hosts: AllowedHosts,
@@ -152,12 +155,17 @@ impl App {
         &self.0.i18n
     }
 
+    /// The [cache](crate::cache).
     pub fn cache(&self) -> &Cache {
         &self.0.cache
     }
 
-    pub fn rate_limiter(&self) -> &RateLimiter {
-        &self.0.rate_limiter
+    pub(crate) fn limits(&self) -> &Cache {
+        &self.0.limits
+    }
+
+    fn sessions(&self) -> Option<&Cache> {
+        self.0.sessions.as_ref()
     }
 
     pub fn jobs(&self) -> &crate::jobs::JobSystem {
@@ -329,7 +337,7 @@ impl App {
 
 /// The migrations of an app and those of the framework.
 fn migrator<'a>(db: &'a Db, own: &'a [Box<dyn Migration>]) -> Migrator<'a> {
-    let of_framework = [crate::storage::migrations(), crate::jobs::migrations(), crate::cable::migrations()];
+    let of_framework = [crate::storage::migrations(), crate::jobs::migrations(), crate::cable::migrations(), crate::cache::migrations()];
     let all = own.iter().map(|migration| migration.as_ref()).chain(of_framework.into_iter().flatten().copied());
     Migrator::from_refs(db, all.collect())
 }

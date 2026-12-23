@@ -174,6 +174,12 @@ pub(super) async fn insert_rows(
     .await
 }
 
+/// Insert rows into a table without a model, or update those that have the same key.
+pub(crate) async fn upsert_rows(db: &Db, table: &str, key: &str, columns: &[&str], rows: &[Vec<Value>]) -> Result<()> {
+    let others: Vec<&str> = columns.iter().copied().filter(|column| *column != key).collect();
+    insert_rows(db, table, columns, rows, "NULL", |sql| write_updates(sql, key, &[key], &others)).await
+}
+
 fn write_conflict<M: ModelSchema>(sql: &mut Sql, names: &[&'static str], conflict: Conflict<'_>) {
     let key = [M::primary_key()];
     let (unique, updated): (&[&str], Vec<&str>) = match conflict {
@@ -189,11 +195,17 @@ fn write_conflict<M: ModelSchema>(sql: &mut Sql, names: &[&'static str], conflic
             (unique, names.iter().filter(|name| !fixed(name)).copied().collect())
         }
     };
+    write_updates(sql, key[0], unique, &updated);
+}
+
+/// If there is a row with the same `unique` values already, it takes over the new values of the
+/// `updated` columns.
+fn write_updates(sql: &mut Sql, key: &str, unique: &[&str], updated: &[&str]) {
     if sql.dialect == Dialect::MySql {
         // MySQL finds the unique index itself. Setting the key to itself changes nothing.
         sql.push(" ON DUPLICATE KEY UPDATE ");
         if updated.is_empty() {
-            sql.name(key[0]).push(" = ").name(key[0]);
+            sql.name(key).push(" = ").name(key);
         } else {
             sql.list(updated, ", ", |sql, column| {
                 sql.name(column).push(" = VALUES(").name(column).push(")");

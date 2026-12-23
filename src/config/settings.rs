@@ -200,10 +200,27 @@ impl Default for SecurityConfig {
     }
 }
 
+/// Where sessions are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionStore {
+    /// In an encrypted cookie. It has room for 4 KB.
+    #[default]
+    Cookie,
+    /// In the [cache](crate::cache), or in the memory if that keeps nothing.
+    Cache,
+    /// In the table `noolara_sessions`.
+    Database,
+}
+
 /// `[session]`
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionConfig {
+    /// `cookie`, `cache` or `database`. With the last two, browsers only have a key to the session.
+    /// There is room for more in it, and when it ends with `reset_session`, copies of the cookie
+    /// are worthless too.
+    pub store: SessionStore,
     /// Cookie name; defaults to `_<app>_session`.
     pub key: String,
     /// For how many seconds a session is kept after it was last used (`None` = until the browser
@@ -218,7 +235,14 @@ pub struct SessionConfig {
 
 impl Default for SessionConfig {
     fn default() -> Self {
-        SessionConfig { key: String::new(), max_age: None, secure: false, domain: None, same_site: SameSite::Lax }
+        SessionConfig {
+            store: SessionStore::Cookie,
+            key: String::new(),
+            max_age: None,
+            secure: false,
+            domain: None,
+            same_site: SameSite::Lax,
+        }
     }
 }
 
@@ -379,18 +403,23 @@ impl Default for CableConfig {
     }
 }
 
-/// `[cache]`
+/// `[cache]`, see [stores](crate::cache#stores).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CacheConfig {
-    /// `memory` or `null`.
+    /// `memory`, `file`, `database`, `null`, or one from
+    /// [`Application::cache_store`](crate::Application::cache_store).
     pub store: String,
-    pub max_entries: usize,
+    /// The directory for `file`.
+    pub path: String,
+    /// When the oldest entries have to go. Without a number it's 64 for `memory`, 256 for
+    /// `database`, and 1024 for `file`.
+    pub max_megabytes: Option<u64>,
 }
 
 impl Default for CacheConfig {
     fn default() -> Self {
-        CacheConfig { store: "memory".into(), max_entries: 10_000 }
+        CacheConfig { store: "memory".into(), path: "tmp/cache".into(), max_megabytes: None }
     }
 }
 

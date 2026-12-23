@@ -51,7 +51,17 @@ pub(crate) fn accept(app: &App, http: &HttpRequest, payload: web::Payload, reque
     }
     log::info!("Started GET \"{}\" [WebSocket] for {ip} at {}", request.path, chrono::Local::now().format("%Y-%m-%d %H:%M:%S %z"));
     let messages = messages.max_frame_size(MAX_MESSAGE).aggregate_continuations().max_continuation_size(MAX_MESSAGE);
-    actix_web::rt::spawn(carry(open(app.context_for_cable(request)), session, messages, app.ending()));
+    let (app, ending) = (app.clone(), app.ending());
+    actix_web::rt::spawn(async move {
+        match app.context_for_cable(request).await {
+            Ok(c) => carry(open(c), session, messages, ending).await,
+            // The client is going to try again.
+            Err(error) => {
+                log::error!("[ActionCable] can't read the session of a new connection: {error}");
+                let _ = session.close(None).await;
+            }
+        }
+    });
     Ok(response)
 }
 

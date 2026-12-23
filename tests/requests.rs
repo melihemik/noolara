@@ -836,7 +836,7 @@ async fn limits() {
         |_| {},
         |r| {
             r.get("/search", |c: Context| async move {
-                c.rate_limit(2, 1.minutes())?;
+                c.rate_limit(2, 1.minutes()).await?;
                 Ok(Response::text("found"))
             });
         },

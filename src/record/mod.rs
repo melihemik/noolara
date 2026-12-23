@@ -55,7 +55,7 @@ pub mod db;
 mod dirty;
 pub mod encryption;
 pub mod errors;
-mod insert;
+pub(crate) mod insert;
 pub mod key;
 pub mod migration;
 pub mod model;

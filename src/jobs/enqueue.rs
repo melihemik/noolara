@@ -115,7 +115,7 @@ impl Enqueue<'_> {
             Ok(new)
         };
         let new = jobs.into_iter().map(new).collect::<Result<Vec<NewJob>>>()?;
-        if new.is_empty() { Ok(()) } else { self.jobs.push(new).await }
+        if new.is_empty() { Ok(()) } else { Box::pin(self.jobs.push(new)).await }
     }
 
     /// Within a transaction, wait for its end like the other adapters.

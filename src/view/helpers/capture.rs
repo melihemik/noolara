@@ -5,9 +5,9 @@ use super::super::tags::{block, class_names, error, html_of, is_nothing, json, s
 use super::super::value::{Struct, Unloaded, merge};
 use crate::security::sha256_hex;
 use crate::support::escape_html;
+use chrono::Duration;
 use minijinja::value::{Kwargs, Rest, Value, ValueKind, from_args};
 use minijinja::{Environment, Error, ErrorKind, State};
-use std::time::Duration;
 
 pub(super) fn register(env: &mut Environment<'static>) {
     env.add_function("content_for", content_for);
@@ -183,12 +183,12 @@ fn cached(
     expires_in: Option<Duration>,
     make: impl FnOnce() -> Result<String, Error>,
 ) -> Result<String, Error> {
-    let Some(key) = key else { return make() };
-    if let Some(html) = page.services.cache.read::<String>(&key) {
-        return Ok(html);
+    let (Some(key), Some(fragments)) = (key, &page.services.fragments) else { return make() };
+    if let Some(html) = fragments.get(&key) {
+        return Ok(html.to_string());
     }
     let html = make()?;
-    page.services.cache.write(&key, &html, expires_in);
+    fragments.put(key, html.as_str(), expires_in);
     Ok(html)
 }
 
@@ -200,7 +200,7 @@ fn fragment_key(page: &RenderState, template: &str, keys: &[Value]) -> Result<St
         key.push('/');
         key.push_str(&key_of(part)?);
     }
-    // Long keys are hard on some stores.
+    // Long ones would take more room than most fragments.
     Ok(if key.len() > 250 { format!("views/{template}:{}", sha256_hex(key)) } else { key })
 }
 
@@ -229,7 +229,7 @@ fn cache(state: &State, is_on: bool, args: &[Value]) -> Result<Value, Error> {
     let (keys, kwargs): (&[Value], Kwargs) = from_args(args)?;
     let page = RenderState::of(state)?;
     let key = is_on.then(|| fragment_key(&page, state.name(), keys)).transpose()?;
-    let expires_in = kwargs.get::<Option<f64>>("expires_in")?.map(|seconds| Duration::from_secs_f64(seconds.max(0.0)));
+    let expires_in = kwargs.get::<Option<f64>>("expires_in")?.map(|seconds| Duration::milliseconds((seconds * 1000.0) as i64));
     let make = || block(state, &kwargs, &[])?.ok_or_else(|| error("cache needs a block: {% call cache(post) %}...{% endcall %}"));
     cached(&page, key, expires_in, make).map(safe)
 }

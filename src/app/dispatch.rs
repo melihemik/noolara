@@ -128,12 +128,20 @@ impl App {
             log::log!(level, "  Parameters: {}", c.params().filtered(filters));
         }
 
-        self.load_session(&c);
-        let result = match self.check_migrations(&c).await {
+        let result = match self.begin(&c).await {
             Ok(()) => self.run_action(&c, action).await,
             Err(e) => Err(e),
         };
         self.conclude(&c, result).await
+    }
+
+    /// Do what comes before every action.
+    async fn begin(&self, c: &Context) -> Result<()> {
+        self.check_migrations(c).await?;
+        let session = self.load_session(c).await;
+        // The migrations that are going to run may create the table for it.
+        let is_migrating = c.path() == MIGRATE_PATH && self.config().env.is_development();
+        if is_migrating { Ok(()) } else { session }
     }
 
     /// The action for a request, whose path may have more parameters. If there is none, an action
@@ -199,21 +207,27 @@ impl App {
             Err(Error::Halt(response)) => Ok(*response),
             result => result,
         };
-        let error = match result.and_then(|response| self.deliver(c, response)) {
+        let result = match result {
+            Ok(response) => self.deliver(c, response).await,
+            failed => failed,
+        };
+        let error = match result {
             Ok(response) => return response,
             Err(error) => error,
         };
         c.discard_changes();
-        self.load_session(c);
+        if let Err(problem) = self.load_session(c).await {
+            log::debug!("the page about the error has no session: {problem}");
+        }
         let page = self.error_response(c, error);
-        self.deliver(c, page).unwrap_or_else(|error| {
+        self.deliver(c, page).await.unwrap_or_else(|error| {
             log::error!("the error page could not be sent: {error}");
             Response::text(status_text(500)).with_status(500)
         })
     }
 
     /// Add the session, cookies and headers of the context to a response.
-    fn deliver(&self, c: &Context, mut response: Response) -> Result<Response> {
+    async fn deliver(&self, c: &Context, mut response: Response) -> Result<Response> {
         let security = &self.config().security;
         if let Some(location) = response.location()
             && response.local_redirect
@@ -221,7 +235,7 @@ impl App {
         {
             return Err(Error::UnsafeRedirect(location.to_string()));
         }
-        self.store_session(c, &mut response)?;
+        self.store_session(c, &mut response).await?;
         let (cookies, headers) = {
             let mut state = c.state();
             (std::mem::take(&mut state.cookies_out), std::mem::take(&mut state.headers_out))

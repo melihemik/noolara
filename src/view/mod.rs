@@ -86,7 +86,7 @@ mod tests {
             i18n: Arc::new(I18n::new("en")),
             assets: Arc::new(crate::app::Assets::new(&config)),
             import_map: crate::app::ImportMap::new(&config).unwrap(),
-            cache: crate::cache::Cache::memory(100),
+            fragments: Some(Arc::default()),
             stream_signer: crate::security::MessageVerifier::new("secret"),
             cable_path: "/cable".into(),
             mark_errors: true,

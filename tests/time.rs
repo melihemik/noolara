@@ -246,11 +246,11 @@ async fn travelling() {
             let count = c.session_get::<u32>("count").unwrap_or_default() + 1;
             c.session_set("count", count);
             c.set_cookie(SetCookie::new("seen", "yes").with_options(CookieOptions::new().expires_in(2.weeks())));
-            let made = c.cache().fetch("made", Some(1.hour().to_std_duration()), async || Ok(now())).await?;
+            let made = c.cache().fetch("made", 1.hour(), async || Ok(now())).await?;
             Ok(Response::text(format!("{count} {} {}", c.cookie("seen").unwrap_or_default(), (now() - made).num_minutes())))
         });
         r.get("/try", |c: Context| async move {
-            c.rate_limit(1, 3.minutes())?;
+            c.rate_limit(1, 3.minutes()).await?;
             Ok(Response::text("ok"))
         });
     });

@@ -5,7 +5,7 @@ use super::tags::error;
 use super::value::{Unloaded, merge};
 use super::{helpers, to_value};
 use crate::app::{Assets, ImportMap};
-use crate::cache::Cache;
+use crate::cache::MemoryStore;
 use crate::config::Config;
 use crate::controller::Context;
 use crate::error::{Error, Result};
@@ -182,7 +182,8 @@ pub(crate) struct Services {
     pub i18n: Arc<I18n>,
     pub assets: Arc<Assets>,
     pub import_map: ImportMap,
-    pub cache: Cache,
+    /// Kept parts of pages.
+    pub fragments: Option<Arc<MemoryStore>>,
     /// Signs the names of streams for `turbo_stream_from`.
     pub stream_signer: MessageVerifier,
     /// Where pages connect to for them.

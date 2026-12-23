@@ -192,7 +192,7 @@ impl Cable {
     /// In a transaction the message waits until everybody can see what it's about: it is sent when
     /// the transaction is committed, and never if it's rolled back.
     pub async fn broadcast<T: Serialize + ?Sized>(&self, stream: impl Streamable, message: &T) -> Result<()> {
-        self.broadcast_json(stream.stream_name(), serde_json::to_string(message)?).await
+        Box::pin(self.broadcast_json(stream.stream_name(), serde_json::to_string(message)?)).await
     }
 
     pub(crate) async fn broadcast_json(&self, stream: String, message: String) -> Result<()> {

@@ -91,7 +91,6 @@ pub(super) fn destroy(config: &Config, args: &Args) -> Result<()> {
     crate::generators::destroy(&config.root, &args.all)
 }
 
-/// Only what noolara has put there: others may keep something in `tmp`, too.
 pub(super) fn time_zones(_: &Config, args: &Args) -> Result<()> {
     let wanted = args.plain.first().map(|name| name.to_lowercase().replace('_', " ")).unwrap_or_default();
     let found: Vec<_> = zones().into_iter().filter(|(_, text)| text.to_lowercase().contains(&wanted)).collect();
@@ -104,6 +103,7 @@ pub(super) fn time_zones(_: &Config, args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// Only what noolara has put there: others may keep something in `tmp`, too.
 pub(super) fn clear_tmp(config: &Config, _: &Args) -> Result<()> {
     let dirs = ["cache", "mails", "screenshots", "storage"].map(|name| Path::new("tmp").join(name));
     let dirs: Vec<_> = dirs.iter().filter(|dir| config.path(dir).is_dir()).collect();
@@ -113,6 +113,18 @@ pub(super) fn clear_tmp(config: &Config, _: &Args) -> Result<()> {
     }
     if dirs.is_empty() {
         println!("There is nothing to delete.");
+    }
+    Ok(())
+}
+
+pub(super) async fn clear_cache(app: App) -> Result<()> {
+    match app.config().cache.store.as_str() {
+        "null" => println!("There is no cache: cache.store is \"null\"."),
+        "memory" => println!("The cache is in the memory of the server. It's empty when the server starts again."),
+        store => {
+            app.cache().clear().await?;
+            println!("The cache is empty now ({store}).");
+        }
     }
     Ok(())
 }

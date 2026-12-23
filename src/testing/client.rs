@@ -279,7 +279,8 @@ impl TestClient {
     /// The same, or why the connection was refused: `"unauthorized"`.
     pub async fn try_cable(&self) -> std::result::Result<TestCable, String> {
         let request = Request::new("GET", &self.app.config().cable.path);
-        TestCable::open(self.app.context_for_cable(self.prepare(request))).await
+        let c = self.app.context_for_cable(self.prepare(request)).await.map_err(|error| error.to_string())?;
+        TestCable::open(c).await
     }
 
     /// GET a page and return the CSRF token from its form or `csrf_meta_tags`.

@@ -15,14 +15,17 @@ enable_hsts = true
 # The names of the site: ["example.com", ".example.com"]. Any, as long as there are none.
 allowed_hosts = []
 
-# Jobs and live updates go through the database, so that nothing gets lost when the server
-# restarts, and there can be several of them. The server does the jobs too; with `in_server = false`
-# that is up to `cargo run -- jobs:work`.
+# Jobs, live updates and the cache go through the database, so that nothing gets lost when the
+# server restarts, and there can be several of them. The server does the jobs too; with
+# `in_server = false` that is up to `cargo run -- jobs:work`.
 [jobs]
 adapter = "database"
 
 [cable]
 adapter = "database"
+
+[cache]
+store = "database"
 
 [mailer]
 default_url_host = "https://example.com"

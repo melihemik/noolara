@@ -83,7 +83,7 @@ pub struct Destination {
 /// A place for files (`ActiveStorage::Service`).
 ///
 /// noolara has [some](crate::storage#services). For another one implement this, and give it a name
-/// with [`Application::storage_service`](crate::Application::storage_service):
+/// with [`Application::storage_service`](crate::app::Application::storage_service):
 ///
 /// ```no_run
 /// use noolara::http::Body;

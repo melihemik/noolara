@@ -488,7 +488,7 @@ pub trait Record: Model {
     /// ```
     ///
     /// It's only good for one purpose, until `expires_in` is over (`None`: forever), and as long as
-    /// [`Model::token_state`] stays the same. Needs an app, see [`App::current`](crate::App::current).
+    /// [`Model::token_state`] stays the same. Needs an app, see [`App::current`](crate::app::App::current).
     fn signed_id(&self, purpose: &str, expires_in: impl Into<Option<Duration>>) -> Result<String> {
         tokens::generate(self, purpose, &self.token_state(purpose), expires_in.into())
     }

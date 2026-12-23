@@ -21,6 +21,10 @@ pub(crate) struct RequestState {
     pub session: Map<String, Value>,
     /// Whether the session must be written.
     pub session_changed: bool,
+    /// The key to the session, if it's in a store.
+    pub session_id: Option<String>,
+    /// Whether the session is a new one from now on.
+    pub session_reset: bool,
     /// Flash messages set by the previous request.
     pub flash_in: Map<String, Value>,
     /// `flash.now` messages for this request only.
@@ -126,7 +130,7 @@ impl Context {
         for map in [&mut s.session, &mut s.flash_in, &mut s.flash_now, &mut s.flash_next] {
             map.clear();
         }
-        (s.session_changed, s.flash_read) = (false, false);
+        (s.session_changed, s.session_id, s.session_reset, s.flash_read) = (false, None, false, false);
         s.cookies_out.clear();
         s.headers_out.clear();
     }
@@ -263,6 +267,7 @@ impl Context {
         self.app.db()
     }
 
+    /// The [cache](crate::cache) of the app.
     pub fn cache(&self) -> &crate::cache::Cache {
         self.app.cache()
     }
@@ -291,11 +296,12 @@ impl Context {
         removed
     }
 
-    /// `reset_session` – drop all session data (call on login/logout to prevent fixation).
+    /// Begin a new session without anything in it (`reset_session`). That belongs to logging in and
+    /// out, so that nobody else can use the old one.
     pub fn reset_session(&self) {
         let mut s = self.state();
         s.session.clear();
-        s.session_changed = true;
+        (s.session_changed, s.session_reset) = (true, true);
     }
 
     /// The whole session as JSON.
@@ -509,19 +515,39 @@ impl Context {
 
     // ----- limits ---------------------------------------------------------
 
-    /// Rails 8 `rate_limit to: limit, within: period` keyed by client IP and action.
-    pub fn rate_limit(&self, limit: u64, within: chrono::Duration) -> Result<()> {
-        let key = format!("rate-limit:{}#{}:{}", self.controller_name(), self.action_name(), self.remote_ip());
-        self.rate_limit_by(&key, limit, within)
+    /// Answer with 429 if the same address asks for this action more often than that
+    /// (`rate_limit to: 10, within: 3.minutes`):
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// async fn create(c: Context) -> Result<Response> {
+    ///     c.rate_limit(10, 3.minutes()).await?;
+    /// #   Ok(Response::no_content())
+    ///     // ...
+    /// }
+    /// ```
+    ///
+    /// The [cache](crate::cache) counts. If its store is one for all servers, so is the limit.
+    pub async fn rate_limit(&self, limit: u64, within: chrono::Duration) -> Result<()> {
+        let key = format!("{}#{}:{}", self.controller_name(), self.action_name(), self.remote_ip());
+        self.rate_limit_by(&key, limit, within).await
     }
 
-    /// Rate limit with a custom key (e.g. per user).
-    pub fn rate_limit_by(&self, key: &str, limit: u64, within: chrono::Duration) -> Result<()> {
-        let (count, time_left) = self.app.rate_limiter().hit_with_reset(key, within);
-        if count <= limit {
+    /// The same for whatever the key stands for, such as a user:
+    /// `c.rate_limit_by(&format!("exports of {user_id}"), 5, 1.hours()).await?`.
+    pub async fn rate_limit_by(&self, key: &str, limit: u64, within: chrono::Duration) -> Result<()> {
+        let count = match self.app.limits().count(key, 1, Some(within)).await {
+            Ok(count) => count,
+            // The cache must not be able to stop the app.
+            Err(error) => {
+                log::error!("[Cache] can't count for a rate limit: {error}");
+                return Ok(());
+            }
+        };
+        if count.value.max(0) as u64 <= limit {
             return Ok(());
         }
-        self.state().retry_after = Some(time_left.as_secs() + 1);
+        self.state().retry_after = Some(count.expires_in.unwrap_or(within).num_seconds().max(0) as u64 + 1);
         Err(Error::TooManyRequests)
     }
 

@@ -2,7 +2,7 @@
 
 use super::hosts::AllowedHosts;
 use super::{App, AppInner, Assets, ImportMap, Middleware, Next, SeedFn};
-use crate::cache::{Cache, RateLimiter};
+use crate::cache::{Cache, CacheStore};
 use crate::config::Config;
 use crate::controller::Context;
 use crate::error::{Error, Result};
@@ -40,6 +40,7 @@ pub struct Application {
     cable: crate::cable::Registry,
     mail: crate::mailer::Hooks,
     storage: crate::storage::Registered,
+    caches: HashMap<String, Cache>,
     tasks: Vec<Task>,
     db: Option<Db>,
 }
@@ -75,6 +76,7 @@ impl Application {
             cable: crate::cable::Registry::new(),
             mail: Default::default(),
             storage: Default::default(),
+            caches: HashMap::new(),
             tasks: Vec::new(),
             db: None,
         }
@@ -275,6 +277,20 @@ impl Application {
         self
     }
 
+    /// Add a store for the [cache](crate::cache), which `cache.store` can name:
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # use noolara::cache::MemoryStore;
+    /// # fn f(app: Application) -> Application {
+    /// app.cache_store("small", MemoryStore::new(1024 * 1024))
+    /// # }
+    /// ```
+    pub fn cache_store(mut self, name: &str, store: impl CacheStore) -> Self {
+        self.caches.insert(name.into(), Cache::new(store));
+        self
+    }
+
     /// Let a function add to the application, so that every part of it can say what it needs.
     ///
     /// ```
@@ -387,18 +403,16 @@ impl Application {
         let i18n = Arc::new(i18n);
 
         let assets = Arc::new(Assets::new(&config));
-        let cache = match config.cache.store.as_str() {
-            "null" => Cache::null(),
-            "memory" => Cache::memory(config.cache.max_entries),
-            other => return Err(Error::Config(format!("cache.store: there is no {other:?}, only \"memory\" and \"null\""))),
-        };
+        let cache = Cache::configured(&config, db.as_ref(), &self.caches)?;
+        let kept = cache.or_memory();
+        let sessions = super::session::open_store(config.session.store, &kept, db.as_ref())?;
         let keys = KeyGenerator::new(&config.secret_key_base);
         let services = Services {
             routes: routes.clone(),
             i18n: i18n.clone(),
             assets: assets.clone(),
             import_map: ImportMap::new(&config)?,
-            cache: cache.clone(),
+            fragments: cache.fragments(),
             stream_signer: MessageVerifier::new(keys.generate_key("turbo-stream")),
             cable_path: config.cable.path.clone(),
             mark_errors: config.views.field_with_errors,
@@ -417,7 +431,8 @@ impl Application {
             assets,
             i18n,
             cache,
-            rate_limiter: RateLimiter::default(),
+            limits: kept.with_namespace("rate-limit"),
+            sessions,
             cookie_encryptor: MessageEncryptor::new(keys.generate_key("authenticated encrypted cookie")),
             keys,
             allowed_hosts,

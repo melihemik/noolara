@@ -35,7 +35,7 @@ mod streaming;
 
 pub use caching::CacheKey;
 pub use context::Context;
-pub(crate) use context::{Target, request_id};
+pub(crate) use context::{RequestState, Target, request_id};
 pub use respond::RespondTo;
 pub use streaming::Event;
 

@@ -173,8 +173,13 @@ impl Db {
         }
     }
 
-    /// The one way to the database: every statement passes through here.
+    /// The one way to the database: every statement passes through here. In a box, because the
+    /// compiler gives up on futures that are nested too deeply, and those of apps start here.
     async fn run(&self, command: Command, sql: &str, params: &[Value]) -> Result<Reply> {
+        Box::pin(self.run_unboxed(command, sql, params)).await
+    }
+
+    async fn run_unboxed(&self, command: Command, sql: &str, params: &[Value]) -> Result<Reply> {
         let encrypted = match params.iter().any(|value| matches!(value, Value::Secret(_))) {
             true => Cow::Owned(self.encryption_or_err()?.encrypt_all(params)?),
             false => Cow::Borrowed(params),

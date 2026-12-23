@@ -15,7 +15,7 @@ impl Resource for PasswordsController {
 
     /// POST /passwords. The answer doesn't tell whether there is such a user.
     async fn create(c: Context) -> Result<Response> {
-        if c.rate_limit(10, 3.minutes()).is_err() {
+        if c.rate_limit(10, 3.minutes()).await.is_err() {
             return Ok(c.redirect_to(c.path_for("new_password", &[])?).alert(c.t("sessions.too_many")));
         }
         let email = c.param("email_address").unwrap_or_default();

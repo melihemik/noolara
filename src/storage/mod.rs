@@ -250,7 +250,7 @@ pub struct Storage {
     app: Weak<AppInner>,
 }
 
-/// Any [`Service`], for [`Application::storage_service`](crate::Application::storage_service).
+/// Any [`Service`], for [`Application::storage_service`](crate::app::Application::storage_service).
 pub(crate) fn shared(service: impl Service) -> SharedService {
     Arc::new(service)
 }

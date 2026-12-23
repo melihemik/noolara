@@ -47,7 +47,7 @@ pub use cli::main as run;
 pub use error::{Error, Result};
 pub use noolara_macros::Model;
 
-/// The template engine, for [helpers of your own](Application::helpers).
+/// The template engine, for [helpers of your own](app::Application::helpers).
 pub use minijinja;
 #[doc(hidden)]
 pub use {chrono, log, regex, serde, serde_json, tokio};

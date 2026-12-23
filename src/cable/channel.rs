@@ -54,7 +54,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at};
 /// }
 /// ```
 ///
-/// It has to be registered with [`Application::channel`](crate::Application::channel).
+/// It has to be registered with [`Application::channel`](crate::app::Application::channel).
 pub trait Channel: Default + Send + 'static {
     /// The name that pages use: `ChatChannel`.
     fn channel_name() -> String {
