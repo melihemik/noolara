@@ -400,10 +400,11 @@ fn run(root: &Path, args: &[String], undoes: bool) -> Result<()> {
         println!("{}", generator.help());
         return Ok(());
     }
-    if !root.join("src/routes.rs").exists() || !root.join("Cargo.toml").exists() {
-        return Err(Error::msg(
-            "this isn't the directory of a noolara application: there is no src/routes.rs. `noolara new blog` makes one",
-        ));
+    if let Some(missing) = ["Cargo.toml", "src/routes.rs"].iter().find(|path| !root.join(path).exists()) {
+        let dir = root.display();
+        return Err(Error::msg(format!(
+            "{dir} isn't the directory of a noolara application: there is no {missing}. `noolara new blog` makes one"
+        )));
     }
     let run = parse(root, generator, args, undoes)?;
     (generator.run)(&run)?;

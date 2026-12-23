@@ -1,0 +1,371 @@
+//! The commands of an application, each in a process of its own.
+
+mod support;
+
+use noolara::prelude::*;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
+
+mod m20260101000001_create_posts {
+    use noolara::prelude::*;
+
+    pub struct CreatePosts;
+
+    impl Migration for CreatePosts {
+        fn change(&self, s: &mut Schema) {
+            s.create_table("posts", |t| {
+                t.string("title").not_null();
+            });
+        }
+    }
+}
+
+mod m20260101000002_create_comments {
+    use noolara::prelude::*;
+
+    pub struct CreateComments;
+
+    impl Migration for CreateComments {
+        fn change(&self, s: &mut Schema) {
+            s.create_table("comments", |t| {
+                t.references("post").not_null();
+            });
+            s.add_index("posts", &["title"], false);
+        }
+    }
+}
+
+#[derive(Model, Debug, Clone, Default, Serialize)]
+struct Post {
+    id: Id,
+    title: String,
+}
+impl Model for Post {}
+
+#[derive(Serialize, Deserialize)]
+struct Broken {
+    text: String,
+}
+
+impl Job for Broken {
+    fn max_attempts() -> u32 {
+        1
+    }
+
+    async fn perform(self, _: App) -> Result<()> {
+        Err(Error::msg("it's broken"))
+    }
+}
+
+struct PostsController;
+impl Controller for PostsController {}
+
+impl PostsController {
+    async fn index(_: Context) -> Result<Response> {
+        Ok(Response::text("posts"))
+    }
+}
+
+async fn seeds(app: App) -> Result<()> {
+    let db = app.db()?;
+    let post = Post::create(db, Post { title: "Seeded".into(), ..Default::default() }).await?;
+    Query::<()>::table("comments").insert(db, &[("post_id", post.id.to_value())]).await
+}
+
+async fn count(app: App, args: Vec<String>) -> Result<()> {
+    println!("{}{}", args.iter().map(|arg| format!("{arg} ")).collect::<String>(), Post::count(app.db()?).await?);
+    Ok(())
+}
+
+async fn fail(app: App, _: Vec<String>) -> Result<()> {
+    Broken { text: "x".repeat(300) }.perform_later().await?;
+    app.jobs().work_off().await.map(|_| ())
+}
+
+fn application(config: Config) -> Application {
+    Application::with_config(config)
+        .migrations(vec![Box::new(m20260101000001_create_posts::CreatePosts), Box::new(m20260101000002_create_comments::CreateComments)])
+        .seeds(seeds)
+        .job::<Broken>()
+        .task("posts:count", "Count the posts", count)
+        .task("jobs:fail", "Do a job that fails", fail)
+        .routes(|r| {
+            r.controller::<PostsController>(|r| {
+                r.get("/posts", PostsController::index).name("posts");
+            });
+            r.get("/about", |_c: Context| async { Ok(Response::text("about")) });
+        })
+}
+
+/// This one is no test, but the application: the others start the program of the tests again and
+/// tell it what to do.
+#[test]
+fn program() -> ExitCode {
+    let Ok(args) = std::env::var("PROGRAM_ARGS") else { return ExitCode::SUCCESS };
+    println!("{START}");
+    let code = noolara::cli::start(application, args.lines().map(String::from).collect());
+    println!("{END}");
+    code
+}
+
+const START: &str = "== output";
+const END: &str = "== end of the output";
+
+/// A directory with an application, and a database for it.
+struct Site {
+    dir: tempfile::TempDir,
+    url: String,
+}
+
+impl Site {
+    fn new(test: &str) -> Site {
+        let url = match std::env::var("TEST_DATABASE_URL") {
+            Ok(server) if support::is_server() => format!("{}/noolara_test_cli_{test}", server.trim_end_matches('/')),
+            _ => "sqlite://storage/blog.sqlite3".to_string(),
+        };
+        let site = Site { dir: tempfile::tempdir().unwrap(), url };
+        let secret = "0123456789abcdef".repeat(4);
+        site.write(
+            "config/settings.toml",
+            &format!("app_name = \"Blog\"\nsecret_key_base = \"{secret}\"\n[jobs]\nadapter = \"database\"\n"),
+        );
+        site.write("tests/fixtures/posts.yml", "one:\n  title: One\ntwo:\n  title: Two\n");
+        site.write("src/models/post.rs", "// TODO: a body\npub struct Post;\n");
+        if support::is_server() {
+            site.run(&["db:drop"]);
+        }
+        site
+    }
+
+    fn write(&self, path: &str, content: &str) {
+        let path = self.path(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        self.dir.path().join(path)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["program", "--exact", "--nocapture"]).current_dir(self.path("src/models"));
+        command.env("PROGRAM_ARGS", args.join("\n")).env("DATABASE_URL", &self.url).env("NOOLARA_ENV", "development");
+        for name in ["RUST_LOG", "VERSION", "STEP", "NOOLARA_ROOT", "NOOLARA_MASTER_KEY", "SECRET_KEY_BASE"] {
+            command.env_remove(name);
+        }
+        command
+    }
+
+    /// Whether it worked, and what it had to say.
+    fn run(&self, args: &[&str]) -> (bool, String) {
+        outcome(&mut self.command(args))
+    }
+
+    fn ok(&self, line: &str) -> String {
+        let (is_ok, text) = self.run(&line.split_whitespace().collect::<Vec<_>>());
+        assert!(is_ok, "{line}: {text}");
+        text
+    }
+
+    fn fails(&self, line: &str) -> String {
+        let (is_ok, text) = self.run(&line.split_whitespace().collect::<Vec<_>>());
+        assert!(!is_ok, "{line}: {text}");
+        text
+    }
+
+    /// The posts in the database.
+    fn posts(&self) -> String {
+        self.ok("posts:count")
+    }
+}
+
+fn outcome(command: &mut Command) -> (bool, String) {
+    let output = command.output().unwrap();
+    let (text, errors) = (String::from_utf8(output.stdout).unwrap(), String::from_utf8(output.stderr).unwrap());
+    let text = text.split_once(&format!("{START}\n")).unwrap_or_else(|| panic!("{text}{errors}")).1;
+    let text = text.split_once(END).unwrap_or_else(|| panic!("{text}{errors}")).0;
+    (output.status.success(), format!("{text}{errors}").trim().to_string())
+}
+
+/// The names of the migrations that did something, and what.
+fn steps(output: &str) -> Vec<String> {
+    let lines = output.lines().filter_map(|line| line.strip_prefix("== ")?.split_once(' '));
+    lines.filter(|(_, line)| line.ends_with(')')).map(|(_, line)| line.split(" (").next().unwrap().to_string()).collect()
+}
+
+#[test]
+fn preparing_a_database() {
+    let site = Site::new("prepare");
+    if support::is_server() {
+        assert!(site.fails("db:migrate").contains("`cargo run -- db:create` creates it"));
+    }
+    let output = site.ok("db:prepare");
+    assert!(output.starts_with("Created database '"), "{output}");
+    let own = ["CreatePosts: migrated", "CreateComments: migrated"];
+    assert!(steps(&output).ends_with(&own.map(String::from)), "{output}");
+    assert!(output.contains("   create table comments (0.") && output.contains("   add index index_posts_on_title (0."), "{output}");
+    assert_eq!(site.posts(), "1", "a new database gets the seeds");
+    assert_eq!((site.ok("db:prepare"), site.posts()), (String::new(), "1".into()), "and an old one stays as it is");
+    assert!(site.ok("db:create").starts_with("There is already a database '"));
+
+    site.ok("db:seed");
+    assert_eq!(site.posts(), "2");
+    assert!(site.fails("db:fixtures:load").contains("`cargo run -- db:truncate_all` empties all of them"));
+    assert_eq!(site.posts(), "2");
+    site.ok("db:truncate_all");
+    assert!(site.ok("db:fixtures:load").ends_with("2  posts"));
+    site.ok("db:seed:replant");
+    assert_eq!(site.posts(), "1");
+    site.ok("db:truncate_all");
+    assert_eq!((site.posts(), site.ok("db:version")), ("0".into(), "20260101000002".into()));
+    site.ok("db:reset");
+    assert_eq!(site.posts(), "1");
+    site.ok("db:migrate:reset");
+    assert_eq!(site.posts(), "0");
+    site.ok("db:setup");
+    assert_eq!(site.posts(), "1");
+
+    for command in ["db:drop", "db:reset", "db:migrate:reset", "db:truncate_all", "db:seed:replant", "db:fixtures:load"] {
+        let error = site.fails(&format!("{command} -e production"));
+        assert!(error.starts_with(&format!("error: {command} would destroy the production database '")), "{error}");
+    }
+    assert_eq!(site.posts(), "1");
+    assert!(site.ok("db:drop").starts_with("Dropped database '"));
+}
+
+#[test]
+fn migrating_step_by_step() {
+    let site = Site::new("migrate");
+    site.ok("db:create");
+    let pending = site.fails("db:abort_if_pending_migrations");
+    assert!(pending.contains("20260101000002 CreateComments. To resolve this issue, run `cargo run -- db:migrate`"), "{pending}");
+    assert_eq!(steps(&site.ok("db:migrate VERSION=20260101000001")).last().unwrap(), "CreatePosts: migrated");
+    assert_eq!(steps(&site.ok("db:forward STEP=5")), ["CreateComments: migrated"]);
+    site.ok("db:abort_if_pending_migrations");
+    assert_eq!(site.ok("db:migrate"), "There is nothing to migrate.");
+    assert_eq!(site.ok("db:forward"), "There is nothing to migrate.");
+
+    let output = site.ok("db:rollback");
+    assert_eq!(steps(&output), ["CreateComments: reverted"]);
+    assert!(output.contains("   remove index index_posts_on_title (") && output.contains("   drop table comments ("), "{output}");
+    let status = site.ok("db:migrate:status");
+    assert!(status.contains("up      20260101000001  CreatePosts\ndown    20260101000002  CreateComments"), "{status}");
+    assert_eq!(site.ok("db:version"), "20260101000001");
+    assert_eq!(site.ok("db:migrate:down VERSION=20260101000002"), "It hasn't run yet.");
+    assert_eq!(steps(&site.ok("db:migrate:up VERSION=20260101000002")), ["CreateComments: migrated"]);
+    assert_eq!(site.ok("db:migrate:up VERSION=20260101000002"), "It has run already.");
+    assert_eq!(steps(&site.ok("db:migrate:redo")), ["CreateComments: reverted", "CreateComments: migrated"]);
+    assert_eq!(steps(&site.ok("db:migrate:down VERSION=20260101000002")), ["CreateComments: reverted"]);
+    assert_eq!(steps(&site.ok("db:migrate:redo VERSION=20260101000001")), ["CreatePosts: reverted", "CreatePosts: migrated"]);
+
+    assert!(site.fails("db:migrate:up").contains("which migration? Say VERSION=x"));
+    assert!(site.fails("db:migrate:up VERSION=7").contains("there is no migration with version 7"));
+    assert!(site.fails("db:rollback STEP=many").contains("STEP: \"many\" is no number"));
+    assert!(steps(&site.ok("db:migrate VERSION=0")).contains(&"CreatePosts: reverted".to_string()));
+    assert_eq!((site.ok("db:version"), site.ok("db:rollback")), ("0".into(), "There is nothing to revert.".into()));
+    site.ok("db:drop");
+}
+
+#[test]
+fn commands_of_the_application() {
+    let site = Site::new("commands");
+    site.ok("db:prepare");
+    assert_eq!(site.ok("posts:count there are"), "there are 1", "tasks get their arguments");
+    let help = site.ok("help");
+    assert!(help.contains("\n  posts:count ") && help.contains("Count the posts") && help.contains("\n  db:migrate "), "{help}");
+    assert_eq!((site.ok("--help"), site.ok("-h")), (help.clone(), help));
+    let help = site.ok("help routes");
+    assert!(help.starts_with("Usage: cargo run -- routes [options]") && help.contains("-g, --grep PATTERN"), "{help}");
+    assert_eq!(site.ok("routes --help"), help);
+    assert!(site.ok("help posts:count").contains("Count the posts"));
+    assert!(site.ok("generate --help").contains("scaffold"));
+    assert!(site.fails("help nothing").contains("there is no command `nothing`"));
+
+    let error = site.fails("post:count");
+    assert_eq!(error, "error: there is no command `post:count`: did you mean `posts:count`? `cargo run -- help` lists them all");
+    assert!(site.fails("db:migrate now").contains("db:migrate doesn't know what to do with \"now\""));
+    assert!(site.fails("routes -e").contains("-e needs the name of an environment"));
+
+    let routes = site.ok("routes");
+    assert!(routes.contains("posts GET  /posts      posts#index") && routes.contains("/about"), "{routes}");
+    assert!(!site.ok("routes -c PostsController").contains("/about") && !site.ok("routes -g ABOUT").contains("/posts"));
+    assert!(site.ok("routes -g posts -E").contains("URI Pattern       | /posts\nController#Action | posts#index"));
+    assert_eq!(site.ok("routes -g nothing"), "There are no such routes.");
+
+    let about = site.ok("about -e production");
+    assert!(about.contains("Environment      production") && about.contains("Last migration   20260101000002"), "{about}");
+    assert!(site.ok("notes").contains("src/models/post.rs:\n  1  [TODO] a body"));
+    assert!(site.ok("stats").contains("Models                1"));
+    assert_eq!(site.ok("secret").len(), 128);
+
+    site.write("tmp/mails/ada@example.com", "Hi");
+    site.write("tmp/mine", "x");
+    assert_eq!((site.ok("tmp:clear"), site.ok("tmp:clear")), ("Deleted tmp/mails".into(), "There is nothing to delete.".into()));
+    assert!(site.path("tmp/mine").exists());
+    assert!(site.fails("generate job Report").contains("there is no Cargo.toml"));
+    site.write("Cargo.toml", "[package]\nname = \"blog\"\n");
+    assert!(site.fails("generate job Report").contains("there is no src/routes.rs"));
+    site.write("src/routes.rs", "// the routes\n");
+    site.ok("generate job Report");
+    assert!(site.path("src/jobs/report_job.rs").exists());
+    site.ok("db:drop");
+}
+
+#[test]
+fn failed_jobs() {
+    let site = Site::new("jobs");
+    site.ok("db:prepare");
+    assert_eq!(site.ok("jobs:failed"), "There are no failed jobs.");
+    site.ok("jobs:fail");
+    assert!(site.ok("jobs:stats").contains("failed:    1"));
+    let failed = site.ok("jobs:failed");
+    assert!(
+        failed.starts_with("#1 Broken {\"text\":\"xxx") && failed.contains("xxx...\n") && failed.ends_with("1 attempts: it's broken"),
+        "{failed}"
+    );
+    assert!(site.ok("jobs:failed --full").contains(&"x".repeat(300)));
+    assert!(site.fails("jobs:retry one").contains("\"one\" is not the id of a job"));
+    assert_eq!(site.ok("jobs:retry 1"), "Job #1 will be tried again");
+    assert!(site.ok("jobs:stats").contains("ready:     1"));
+    assert_eq!(site.ok("jobs:discard"), "Failed jobs that are forgotten: 0");
+    site.ok("db:drop");
+}
+
+#[cfg(unix)]
+#[test]
+fn credentials() {
+    use std::os::unix::fs::PermissionsExt;
+    let site = Site::new("credentials");
+    let editor = site.path("editor.sh");
+    let edit = |content: &str, args: &[&str]| {
+        site.write(
+            "editor.sh",
+            &format!("#!/bin/sh\ncp \"$2\" \"{}\"\ncat > \"$2\" <<'END'\n{content}\nEND\n", site.path("before").display()),
+        );
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut command = site.command(args);
+        command.env_remove("VISUAL").env("EDITOR", format!("{} --wait", editor.display())).stdin(std::process::Stdio::null());
+        outcome(command.env("TMPDIR", site.path("private")))
+    };
+    std::fs::create_dir(site.path("private")).unwrap();
+    assert!(site.fails("credentials:show").contains("`cargo run -- credentials:edit` makes one"));
+    let (is_ok, output) = edit("[aws]\nkey = \"abc\"", &["credentials:edit"]);
+    assert!(is_ok && output.contains("config/credentials.toml.enc is encrypted and saved.\nIts key is in config/master.key"), "{output}");
+    let read = |path: &str| std::fs::read_to_string(site.path(path)).unwrap();
+    assert!(read("before").contains("secret_key_base = \"") && !read("config/credentials.toml.enc").contains("abc"));
+    assert_eq!((site.ok("credentials:show"), site.ok("credentials:fetch aws.key")), ("[aws]\nkey = \"abc\"".into(), "abc".into()));
+    assert!(site.fails("credentials:fetch aws.secret").contains("the credentials have no aws.secret"));
+
+    let (is_ok, output) = edit("[aws", &["credentials:edit"]);
+    assert!(!is_ok && output.contains("invalid TOML"), "{output}");
+    assert_eq!(read("before"), "[aws]\nkey = \"abc\"\n");
+    assert_eq!(edit("[aws]\nkey = \"abc\"", &["credentials:edit"]).1, "Nothing has changed.");
+
+    // Of an environment, once someone asks for them.
+    let (is_ok, output) = edit("key = \"live\"", &["credentials:edit", "-e", "production"]);
+    assert!(is_ok && output.contains("config/credentials/production.toml.enc"), "{output}");
+    assert_eq!((site.ok("credentials:fetch key -e production"), site.ok("credentials:fetch aws.key")), ("live".into(), "abc".into()));
+    assert!(site.fails("credentials:show -e staging").contains("there is no "));
+    assert_eq!(std::fs::read_dir(site.path("private")).unwrap().count(), 0, "nothing readable is left");
+}

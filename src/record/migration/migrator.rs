@@ -48,7 +48,7 @@ impl<'a> Migrator<'a> {
     /// Tell this function what happens, line by line, instead of the log.
     ///
     /// ```no_run
-    /// # async fn f(app: noolara::App) -> noolara::Result<()> {
+    /// # async fn f(app: noolara::app::App) -> noolara::Result<()> {
     /// app.migrator()?.reporting_to(|line| println!("{line}")).migrate().await?;
     /// # Ok(())
     /// # }
@@ -299,7 +299,7 @@ impl<'a> Migrator<'a> {
             })
         };
         if rebuilds && !self.db.in_transaction() {
-            return without_foreign_keys(self.db, |db| async move { db.transaction(body).await }).await;
+            return self.db.without_foreign_keys(|db| async move { db.transaction(body).await }).await;
         }
         if migration.transactional() && self.db.dialect().supports_ddl_transactions() {
             self.db.transaction(body).await
@@ -307,23 +307,6 @@ impl<'a> Migrator<'a> {
             body(self.db.clone()).await
         }
     }
-}
-
-/// Run `work` with a SQLite connection that doesn't check foreign keys. That can't be turned off
-/// inside a transaction.
-async fn without_foreign_keys<T, Fut: Future<Output = Result<T>>>(db: &Db, work: impl FnOnce(Db) -> Fut) -> Result<T> {
-    if crate::record::db::sqlite_path(db.url()).is_some() {
-        let options = PoolOptions { max_connections: 1, foreign_keys: false, ..Default::default() };
-        let unchecked = Db::connect_with(db.url(), options).await?;
-        let result = work(unchecked.clone()).await;
-        unchecked.close().await;
-        return result;
-    }
-    // A database in memory lives in its only connection.
-    db.execute_batch("PRAGMA foreign_keys = OFF").await?;
-    let result = work(db.clone()).await;
-    db.execute_batch("PRAGMA foreign_keys = ON").await?;
-    result
 }
 
 async fn check_foreign_keys(db: &Db) -> Result<()> {

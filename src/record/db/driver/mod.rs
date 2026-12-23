@@ -235,20 +235,15 @@ fn pool_options<DB: sqlx::Database>(options: &PoolOptions) -> sqlx::pool::PoolOp
         .idle_timeout(options.idle_timeout)
 }
 
-/// Open the pool of a database server. The pool keeps trying until its timeout and then only
-/// says that it timed out; connect once directly to report what is actually wrong.
+/// Open the pool of a database server. A pool keeps trying until its timeout, and then only says
+/// that it timed out. A single connection finds out at once what is wrong.
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 async fn connect_server<DB: sqlx::Database>(
     options: &PoolOptions,
     connect: <DB::Connection as sqlx::Connection>::Options,
 ) -> Result<sqlx::Pool<DB>> {
-    use sqlx::ConnectOptions;
-    match pool_options::<DB>(options).connect_with(connect.clone()).await {
-        Ok(pool) => Ok(pool),
-        Err(sqlx::Error::PoolTimedOut) => match tokio::time::timeout(options.acquire_timeout, connect.connect()).await {
-            Ok(Err(reason)) => Err(reason.into()),
-            _ => Err(sqlx::Error::PoolTimedOut.into()),
-        },
-        Err(e) => Err(e.into()),
-    }
+    use sqlx::{ConnectOptions, Connection};
+    let first = tokio::time::timeout(options.acquire_timeout, connect.connect()).await;
+    first.map_err(|_| sqlx::Error::PoolTimedOut)??.close().await?;
+    Ok(pool_options::<DB>(options).connect_lazy_with(connect))
 }

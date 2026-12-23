@@ -64,6 +64,18 @@ fn is_sqlite_memory(url: &str) -> bool {
     url.contains(":memory:") || url.contains("mode=memory")
 }
 
+/// Say which database it's about, and what helps if there is none.
+fn not_connected(error: Error, url: &str) -> Error {
+    let Error::Database(source) = error else { return error };
+    let (message, code) = match source.as_database_error() {
+        Some(error) => (error.message().to_string(), error.code().unwrap_or_default().into_owned()),
+        None => (source.to_string(), String::new()),
+    };
+    let is_missing = code == "3D000" || message.starts_with("Unknown database");
+    let hint = if is_missing { "; `cargo run -- db:create` creates it" } else { "" };
+    Error::NotConnected(format!("{}: {message}{hint}", redact_url(url)))
+}
+
 /// Path of the database file for a SQLite URL (None for other databases / in-memory).
 pub fn sqlite_path(url: &str) -> Option<std::path::PathBuf> {
     if !url.starts_with("sqlite:") || is_sqlite_memory(url) {
@@ -82,7 +94,7 @@ impl Db {
     /// Connect with explicit pool settings.
     pub async fn connect_with(url: &str, options: PoolOptions) -> Result<Db> {
         let dialect = Dialect::from_url(url)?;
-        let pool = Pool::connect(dialect, url, &options).await?;
+        let pool = Pool::connect(dialect, url, &options).await.map_err(|error| not_connected(error, url))?;
         Ok(Db { pool, transaction: None, dialect, url: url.into(), log_queries: false, app: OwnApp::default() })
     }
 

@@ -119,9 +119,14 @@ pub enum Error {
     #[error("Database error: {source}\n  in: {sql}")]
     StatementInvalid { sql: String, source: sqlx::Error },
 
-    /// Connecting to the database or any other driver problem -> 500
+    /// Something went wrong between the application and the database -> 500
     #[error("Database error: {0}")]
     Database(sqlx::Error),
+
+    /// There is no connection to the database
+    /// (`ActiveRecord::ConnectionNotEstablished`, `ActiveRecord::NoDatabaseError`) -> 500
+    #[error("Can't connect to {0}")]
+    NotConnected(String),
 
     /// A mail that can't be sent, now or later: something is wrong with it, or the server of the
     /// recipient doesn't take it -> 500
@@ -231,6 +236,7 @@ impl Error {
             Error::AfterCommit(_) => "after_commit",
             Error::StatementInvalid { .. } => "statement_invalid",
             Error::Database(_) => "database_error",
+            Error::NotConnected(_) => "not_connected",
             Error::Undeliverable(_) => "undeliverable",
             Error::Migration(_) => "migration_error",
             Error::Template(_) => "template_error",

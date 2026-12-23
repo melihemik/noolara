@@ -40,6 +40,7 @@ pub use crate::http::url::with_query;
 pub use resources::ResourceOptions;
 pub use router::{RouteRef, Router, ScopeOptions};
 pub use table::{PathArgs, Route, RouteMatch, RouteTable};
+pub(crate) use table::{describe, describe_expanded};
 
 use crate::controller::Context;
 use crate::error::Result;

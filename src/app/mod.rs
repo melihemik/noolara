@@ -29,7 +29,7 @@
 //!    only gets "304 Not Modified".
 
 mod assets;
-mod builder;
+pub(crate) mod builder;
 mod cors;
 mod dispatch;
 mod errors;
@@ -232,6 +232,10 @@ impl App {
 
     pub(crate) fn end(&self) {
         self.0.ending.send_replace(true);
+    }
+
+    pub(crate) fn has_seeds(&self) -> bool {
+        self.0.seeds.is_some()
     }
 
     /// Run `db/seeds`.

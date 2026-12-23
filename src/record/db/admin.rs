@@ -1,7 +1,8 @@
 //! Creating and dropping whole databases.
 
-use super::{Db, Dialect, sqlite_path};
+use super::{Db, Dialect, PoolOptions, sqlite_path};
 use crate::error::{Error, Result};
+use std::future::Future;
 
 /// The server and the name in `scheme://user:password@host:port/name?options`.
 fn split(url: &str) -> Option<(String, String)> {
@@ -30,6 +31,52 @@ async fn on_server(url: &str, sql: impl FnOnce(&str) -> String) -> Result<()> {
 }
 
 impl Db {
+    /// Remove the rows of all tables, but remember which migrations have run (`db:truncate_all`).
+    pub(crate) async fn truncate_all(&self) -> Result<()> {
+        let dialect = self.dialect();
+        let tables = self.tables().await?.into_iter().filter(|table| table != "schema_migrations");
+        let tables: Vec<String> = tables.map(|table| dialect.quote_ident(&table)).collect();
+        if tables.is_empty() {
+            return Ok(());
+        }
+        match dialect {
+            Dialect::Postgres => self.execute_batch(&format!("TRUNCATE {} RESTART IDENTITY CASCADE", tables.join(", "))).await,
+            Dialect::MySql => {
+                // The setting belongs to a connection, which nobody else should get afterwards.
+                let db = Db::connect_with(self.url(), PoolOptions { max_connections: 1, ..Default::default() }).await?;
+                let statements: Vec<String> = tables.iter().map(|table| format!("TRUNCATE TABLE {table}")).collect();
+                let result = db.execute_batch(&format!("SET FOREIGN_KEY_CHECKS = 0; {}", statements.join("; "))).await;
+                db.close().await;
+                result
+            }
+            Dialect::Sqlite => {
+                let mut statements: Vec<String> = tables.iter().map(|table| format!("DELETE FROM {table}")).collect();
+                if self.scalar::<i64>("SELECT COUNT(*) FROM sqlite_master WHERE name = 'sqlite_sequence'", &[]).await? > 0 {
+                    statements.push("DELETE FROM sqlite_sequence".into());
+                }
+                let sql = statements.join("; ");
+                self.without_foreign_keys(async |db| db.transaction(async |db| db.execute_batch(&sql).await).await).await
+            }
+        }
+    }
+
+    /// Run `work` with a SQLite connection that doesn't check foreign keys. That can't be turned
+    /// off inside a transaction.
+    pub(crate) async fn without_foreign_keys<T, Fut: Future<Output = Result<T>>>(&self, work: impl FnOnce(Db) -> Fut) -> Result<T> {
+        if sqlite_path(self.url()).is_some() {
+            let options = PoolOptions { max_connections: 1, foreign_keys: false, ..Default::default() };
+            let unchecked = Db::connect_with(self.url(), options).await?;
+            let result = work(unchecked.clone()).await;
+            unchecked.close().await;
+            return result;
+        }
+        // A database in memory lives in its only connection.
+        self.execute_batch("PRAGMA foreign_keys = OFF").await?;
+        let result = work(self.clone()).await;
+        self.execute_batch("PRAGMA foreign_keys = ON").await?;
+        result
+    }
+
     /// Create the database that a URL names (`db:create`). Tells whether there was none.
     pub async fn create_database(url: &str) -> Result<bool> {
         let dialect = Dialect::from_url(url)?;

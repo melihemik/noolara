@@ -59,7 +59,7 @@ impl Route {
     }
 
     /// `posts#show {id: /\d+/}`
-    fn target(&self) -> String {
+    pub(crate) fn target(&self) -> String {
         let mut target = format!("{}#{}", self.controller, self.action);
         let constraints = self.constraints.iter().map(|(name, pattern)| format!("{name}: /{pattern}/"));
         let limits: Vec<String> = constraints.chain(self.conditions.iter().filter_map(|c| c.label.clone())).collect();
@@ -179,14 +179,37 @@ impl RouteTable {
 
     /// A human-readable table like `rails routes`.
     pub fn describe(&self) -> String {
-        let mut rows = vec![["Prefix".to_string(), "Verb".into(), "URI Pattern".into(), "Controller#Action".into()]];
-        rows.extend(self.routes.iter().map(|r| [r.name.clone().unwrap_or_default(), r.method.clone(), r.path.clone(), r.target()]));
-        let width = |column: usize| rows.iter().map(|row| row[column].chars().count()).max().unwrap_or(0);
-        let (name_width, method_width, path_width) = (width(0), width(1), width(2));
-        rows.iter()
-            .map(|[name, method, path, target]| format!("{name:>name_width$} {method:<method_width$} {path:<path_width$} {target}\n"))
-            .collect()
+        describe(&self.routes.iter().collect::<Vec<_>>())
     }
+}
+
+const COLUMNS: [&str; 4] = ["Prefix", "Verb", "URI Pattern", "Controller#Action"];
+
+fn cells(route: &Route) -> [String; 4] {
+    [route.name.clone().unwrap_or_default(), route.method.clone(), route.path.clone(), route.target()]
+}
+
+pub(crate) fn describe(routes: &[&Route]) -> String {
+    let mut rows = vec![COLUMNS.map(String::from)];
+    rows.extend(routes.iter().map(|route| cells(route)));
+    let width = |column: usize| rows.iter().map(|row| row[column].chars().count()).max().unwrap_or(0);
+    let (name_width, method_width, path_width) = (width(0), width(1), width(2));
+    let line =
+        |[name, method, path, target]: &[String; 4]| format!("{name:>name_width$} {method:<method_width$} {path:<path_width$} {target}\n");
+    rows.iter().map(line).collect()
+}
+
+/// One below the other (`rails routes --expanded`).
+pub(crate) fn describe_expanded(routes: &[&Route]) -> String {
+    let mut text = String::new();
+    for (at, route) in routes.iter().enumerate() {
+        text.push_str(&format!("--[ Route {} ]{}\n", at + 1, "-".repeat(40)));
+        for (column, cell) in COLUMNS.iter().zip(cells(route)) {
+            text.push_str(format!("{column:<18}| {cell}").trim_end());
+            text.push('\n');
+        }
+    }
+    text
 }
 
 impl Route {
