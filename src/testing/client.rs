@@ -22,7 +22,7 @@ struct Cookie {
 pub struct TestClient {
     app: App,
     fixtures: Arc<Fixtures>,
-    _place: Option<Arc<Place>>,
+    _places: Arc<Vec<Place>>,
     cookies: Mutex<BTreeMap<String, Cookie>>,
     headers: Mutex<Vec<(String, String)>>,
 }
@@ -31,20 +31,20 @@ impl TestClient {
     /// A browser for this app, which is the [current one](App::current) for the test from now on.
     pub fn new(app: App) -> Self {
         current::set_app_of_test(&app);
-        TestClient { app, fixtures: Arc::default(), _place: None, cookies: Mutex::default(), headers: Mutex::default() }
+        TestClient { app, fixtures: Arc::default(), _places: Arc::default(), cookies: Mutex::default(), headers: Mutex::default() }
     }
 
     /// Build the application, run its migrations, and load the [`Fixtures`] in `tests/fixtures`.
     ///
     /// Each test has the [database for itself](super#the-database).
     pub async fn build(application: Application) -> Result<Self> {
-        let (app, fixtures, place) = Box::pin(database::prepare(application)).await?;
-        Ok(TestClient { fixtures, _place: place.map(Arc::new), ..TestClient::new(app) })
+        let (app, fixtures, places) = Box::pin(database::prepare(application)).await?;
+        Ok(TestClient { fixtures: fixtures.into(), _places: places.into(), ..TestClient::new(app) })
     }
 
     /// Another browser on the same app, without the cookies of this one (`open_session`).
     pub fn new_session(&self) -> Self {
-        TestClient { fixtures: self.fixtures.clone(), _place: self._place.clone(), ..TestClient::new(self.app.clone()) }
+        TestClient { fixtures: self.fixtures.clone(), _places: self._places.clone(), ..TestClient::new(self.app.clone()) }
     }
 
     pub fn app(&self) -> &App {
@@ -74,7 +74,8 @@ impl TestClient {
     /// # }
     /// ```
     pub async fn fixture<M: Model>(&self, label: &str) -> M {
-        self.fixtures.find(self.db(), label).await.unwrap_or_else(|e| panic!("{e}"))
+        let find = async || self.fixtures.find(self.app.db_of(self.fixtures.database_of::<M>()?)?, label).await;
+        find().await.unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Send this header with every request.

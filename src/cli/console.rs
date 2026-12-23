@@ -1,7 +1,9 @@
 //! `dbconsole`: the program that comes with the database, connected to the one of the application.
-//! What comes after the name is for that program: `dbconsole -- -c "SELECT 1"`.
+//! What comes after the name is for that program: `dbconsole -- -c "SELECT 1"`, except for
+//! `--database animals` at the start, which is for another database than the main one.
 
 use super::args::Args;
+use crate::app::databases::PRIMARY;
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::http::url::decode;
@@ -9,14 +11,26 @@ use crate::record::db::{Dialect, sqlite_path};
 use std::process::Command;
 
 pub(super) fn open(config: &Config, args: &Args) -> Result<()> {
-    let mut command = command(&config.database.url)?;
-    command.args(args.all.iter().skip_while(|arg| *arg == "--"));
+    let (database, rest) = split(&args.all);
+    let mut command = command(&config.database_of(database)?.url)?;
+    command.args(rest);
     let program = command.get_program().to_string_lossy().into_owned();
     let error = start(command);
     match error.kind() {
         std::io::ErrorKind::NotFound => Err(Error::msg(format!("the program {program} is not installed"))),
         _ => Err(Error::msg(format!("can't start {program}: {error}"))),
     }
+}
+
+/// The name of the database, and what is for the program.
+fn split(args: &[String]) -> (&str, &[String]) {
+    const OPTION: &str = "--database";
+    let (name, rest) = match args {
+        [option, name, rest @ ..] if option == OPTION => (name.as_str(), rest),
+        [first, rest @ ..] if first.starts_with(OPTION) && first[OPTION.len()..].starts_with('=') => (&first[OPTION.len() + 1..], rest),
+        rest => (PRIMARY, rest),
+    };
+    (name, if rest.first().is_some_and(|arg| arg == "--") { &rest[1..] } else { rest })
 }
 
 /// It takes the place of this process, so that Ctrl-C is for the console alone.
@@ -35,8 +49,7 @@ fn start(mut command: Command) -> std::io::Error {
 
 /// Others on this computer can read the arguments of a program, so the password is not among them.
 fn command(url: &str) -> Result<Command> {
-    let missing = || Error::Config("database.url is not set".into());
-    let dialect = if url.is_empty() { return Err(missing()) } else { Dialect::from_url(url)? };
+    let dialect = Dialect::from_url(url)?;
     if dialect == Dialect::Sqlite {
         let path = sqlite_path(url).ok_or_else(|| Error::msg("a database in memory belongs to one process only"))?;
         let mut command = Command::new("sqlite3");
@@ -114,7 +127,21 @@ mod tests {
         assert_eq!(line("postgres://ada:se%40cret@db.example.com:5433/blog?sslmode=require"), expected);
         assert_eq!(line("postgresql://localhost/blog"), "psql -h localhost blog");
         assert_eq!(line("mysql://root@[::1]:3306/blog"), "mysql -h ::1 -P 3306 -u root blog");
-        assert!(command("").unwrap_err().to_string().contains("database.url is not set"));
         assert!(command("sqlite::memory:").is_err() && command("postgres://localhost").is_err());
+    }
+
+    #[test]
+    fn whose_arguments() {
+        for (line, name, rest) in [
+            ("", PRIMARY, ""),
+            ("-- -c x", PRIMARY, "-c x"),
+            ("-c x", PRIMARY, "-c x"),
+            ("--database animals", "animals", ""),
+            ("--database=animals -- -c --database", "animals", "-c --database"),
+        ] {
+            let args: Vec<String> = line.split_whitespace().map(String::from).collect();
+            let (database, others) = split(&args);
+            assert_eq!((database, others.join(" ").as_str()), (name, rest), "{line}");
+        }
     }
 }

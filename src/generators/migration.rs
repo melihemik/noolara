@@ -4,10 +4,18 @@ use super::Run;
 use super::field::{Field, parse_all};
 use super::name::checked;
 use crate::error::{Error, Result};
-use crate::support::{camelize, pluralize, singularize};
+use crate::support::{camelize, pluralize, singularize, underscore};
 use minijinja::context;
 
-const DIR: &str = "src/db/migrate";
+/// The directory for the migrations: `src/db/migrate`, or `src/db/animals_migrate` for the
+/// database `animals`.
+fn dir(run: &Run) -> String {
+    format!("src/db/{}", module_of(run.database()))
+}
+
+fn module_of(database: Option<&str>) -> String {
+    database.map_or("migrate".into(), |name| format!("{}_migrate", underscore(name)))
+}
 
 pub(super) fn migration(run: &Run) -> Result<()> {
     let name = run.plain_name()?.given;
@@ -15,7 +23,7 @@ pub(super) fn migration(run: &Run) -> Result<()> {
         return write(run, &name, Vec::new());
     }
     if let Some(existing) = find(run, &name) {
-        return Err(Error::msg(format!("there is a migration with this name already: {DIR}/{existing}.rs")));
+        return Err(Error::msg(format!("there is a migration with this name already: {}/{existing}.rs", dir(run))));
     }
     if let Some(tables) = name.strip_prefix("create_join_table") {
         let given = if run.rest().is_empty() {
@@ -90,15 +98,45 @@ fn write(run: &Run, name: &str, lines: Vec<String>) -> Result<()> {
 fn save(run: &Run, name: &str, template: &str, values: minijinja::Value) -> Result<()> {
     let class = camelize(name);
     let module = find(run, name).unwrap_or_else(|| format!("m{}_{name}", next_version(run)));
-    run.create(&format!("{DIR}/{module}.rs"), template, context! { class, ..values })?;
-    let list = format!("{DIR}/mod.rs");
+    let dir = dir(run);
+    let list = format!("{dir}/mod.rs");
+    if !run.files.exists(&list) && !run.files.is_undoing() {
+        declare_database(run, &list)?;
+    }
+    run.create(&format!("{dir}/{module}.rs"), template, context! { class, ..values })?;
     run.files.declare(&list, &[&format!("mod {module};")])?;
-    run.files.insert(&list, "// noolara:migrations", &format!("Box::new({module}::{class}),"))
+    run.files.insert(&list, "// noolara:migrations", &format!("Box::new({module}::{class}),"))?;
+    let is_last = run.files.is_undoing() && !run.files.names_in(&dir).iter().any(|file| version_of(file).is_some());
+    if is_last { declare_database(run, &list) } else { Ok(()) }
+}
+
+/// Make a place for the migrations of another database, or remove it with the last one.
+fn declare_database(run: &Run, list: &str) -> Result<()> {
+    let Some(name) = run.database() else { return Ok(()) };
+    let module = module_of(Some(name));
+    run.create(list, "app/src/db/migrate/mod.rs", context! {})?;
+    run.files.declare("src/db/mod.rs", &[&format!("pub mod {module};")])?;
+    let (own, main) = (format!("db::{module}::all()"), ".migrations(db::migrate::all())");
+    let registration = format!(".migrations_of(\"{name}\", {own})");
+    if run.files.is_undoing() {
+        return run.files.insert("src/lib.rs", "", &registration);
+    }
+    if !run.files.read("src/lib.rs").contains(&own) {
+        run.files.replace("src/lib.rs", main, &format!("{main}\n        {registration}"))?;
+    }
+    let settings: Option<toml::Table> = run.files.read("config/settings.toml").parse().ok();
+    let is_known = settings.is_some_and(|settings| settings.get("databases").is_some_and(|databases| databases.get(name).is_some()));
+    if !is_known {
+        run.hint(format!(
+            "The database needs a section [databases.{name}] in config/settings.toml. It can be empty: then it's next to the main one."
+        ));
+    }
+    Ok(())
 }
 
 /// The module of a migration: `m20260102030405_create_posts`.
 fn find(run: &Run, name: &str) -> Option<String> {
-    let modules = run.files.names_in(DIR).into_iter().filter_map(|file| file.strip_suffix(".rs").map(String::from));
+    let modules = run.files.names_in(&dir(run)).into_iter().filter_map(|file| file.strip_suffix(".rs").map(String::from));
     modules.into_iter().find(|module| version_of(module).is_some_and(|(_, rest)| rest == name))
 }
 
@@ -111,6 +149,6 @@ fn version_of(module: &str) -> Option<(u64, &str)> {
 fn next_version(run: &Run) -> u64 {
     let now = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string().parse().unwrap_or_default();
     let versions =
-        run.files.names_in(DIR).into_iter().filter_map(|file| version_of(file.trim_end_matches(".rs")).map(|(version, _)| version));
+        run.files.names_in(&dir(run)).into_iter().filter_map(|file| version_of(file.trim_end_matches(".rs")).map(|(version, _)| version));
     versions.max().map_or(now, |last| now.max(last + 1))
 }

@@ -116,6 +116,17 @@ pub(crate) fn numbered(url: &str, number: usize) -> String {
     if number == 1 { url.to_string() } else { format!("{base}_{number}{options}") }
 }
 
+/// The database next to this one for something else: `blog_production_animals`.
+pub(crate) fn sibling(url: &str, name: &str) -> String {
+    if url.is_empty() || super::is_sqlite_memory(url) {
+        return url.to_string();
+    }
+    let (base, options) = url.split_at(url.find('?').unwrap_or(url.len()));
+    let file = base.rfind('/').map_or(0, |slash| slash + 1);
+    let extension = base[file..].rfind('.').filter(|_| url.starts_with("sqlite")).map_or(base.len(), |dot| file + dot);
+    format!("{}_{name}{}{options}", &base[..extension], &base[extension..])
+}
+
 /// What a URL calls the database: a name on a server, or a file.
 pub(crate) fn name_of(url: &str) -> String {
     let path = sqlite_path(url).map(|path| path.display().to_string());
@@ -137,6 +148,13 @@ mod tests {
         assert_eq!(name_of("sqlite::memory:"), "sqlite::memory:");
         assert_eq!(numbered("mysql://root@localhost/app?ssl-mode=disabled", 12), "mysql://root@localhost/app_12?ssl-mode=disabled");
         assert_eq!(numbered("postgres://localhost/blog_test", 1), "postgres://localhost/blog_test");
+        assert_eq!(sibling("mysql://root@db.example.com/blog?ssl-mode=disabled", "cache"), {
+            "mysql://root@db.example.com/blog_cache?ssl-mode=disabled"
+        });
+        assert_eq!(sibling("sqlite://db/v1.0/dev.sqlite3?mode=rwc", "animals"), "sqlite://db/v1.0/dev_animals.sqlite3?mode=rwc");
+        assert_eq!(sibling("sqlite:dev.sqlite3", "animals"), "sqlite:dev_animals.sqlite3");
+        assert_eq!(sibling("sqlite://db.d/dev", "animals"), "sqlite://db.d/dev_animals");
+        assert_eq!(sibling("sqlite::memory:", "animals"), "sqlite::memory:");
     }
 
     #[cfg(feature = "sqlite")]

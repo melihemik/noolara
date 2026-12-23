@@ -60,6 +60,11 @@ const fn opt(short: &'static str, long: &'static str, value: &'static str, about
     Opt { short, long, value, about }
 }
 
+/// For commands that are about all databases otherwise.
+static ONLY: &[Opt] = &[opt("-d", "--database", "NAME", "Only this one of several databases")];
+/// For commands that are about one of them.
+static ANOTHER: &[Opt] = &[opt("-d", "--database", "NAME", "Another database than the main one")];
+
 static COMMANDS: &[(&str, &[Command])] = &[
     (
         "Application",
@@ -124,52 +129,70 @@ static COMMANDS: &[(&str, &[Command])] = &[
         "Database",
         &[
             Command::new("db:prepare", "", "Get it ready: create it if there is none, migrate, and seed a new one", {
-                Run::Application(|app, _| Box::pin(database::prepare(app)))
-            }),
+                Run::Application(|app, args| Box::pin(database::prepare(app, args)))
+            })
+            .options(ONLY),
             Command::new("db:migrate", "[VERSION=x]", "Run the migrations that wait, or go to this version", {
                 Run::App(|app, args| Box::pin(database::migrate(app, args)))
-            }),
-            Command::new("db:migrate:status", "", "List the migrations", Run::App(|app, _| Box::pin(database::status(app)))),
-            Command::new("db:migrate:up", "VERSION=x", "Run this migration", Run::App(|app, args| Box::pin(database::up(app, args)))),
-            Command::new(
-                "db:migrate:down",
-                "VERSION=x",
-                "Revert this migration",
-                Run::App(|app, args| Box::pin(database::down(app, args))),
-            ),
+            })
+            .options(ONLY),
+            Command::new("db:migrate:status", "", "List the migrations", Run::App(|app, args| Box::pin(database::status(app, args))))
+                .options(ONLY),
+            Command::new("db:migrate:up", "VERSION=x", "Run this migration", Run::App(|app, args| Box::pin(database::up(app, args))))
+                .options(ANOTHER),
+            Command::new("db:migrate:down", "VERSION=x", "Revert this migration", {
+                Run::App(|app, args| Box::pin(database::down(app, args)))
+            })
+            .options(ANOTHER),
             Command::new("db:migrate:redo", "[STEP=n] [VERSION=x]", "Revert the last migration, or this one, and run it again", {
                 Run::App(|app, args| Box::pin(database::redo(app, args)))
-            }),
-            Command::new(
-                "db:migrate:reset",
-                "",
-                "Drop, create and migrate",
-                Run::Application(|app, _| Box::pin(database::reset(app, false))),
-            ),
+            })
+            .options(ANOTHER),
+            Command::new("db:migrate:reset", "", "Drop, create and migrate", {
+                Run::Application(|app, args| Box::pin(database::reset(app, args, false)))
+            })
+            .options(ONLY),
             Command::new("db:rollback", "[STEP=n]", "Revert the last migration, or the last n", {
                 Run::App(|app, args| Box::pin(database::rollback(app, args)))
-            }),
+            })
+            .options(ANOTHER),
             Command::new("db:forward", "[STEP=n]", "Run the next migration, or the next n", {
                 Run::App(|app, args| Box::pin(database::forward(app, args)))
-            }),
-            Command::new("db:version", "", "Show the version of the last migration", Run::App(|app, _| Box::pin(database::version(app)))),
+            })
+            .options(ANOTHER),
+            Command::new("db:version", "", "Show the version of the last migration", {
+                Run::App(|app, args| Box::pin(database::version(app, args)))
+            })
+            .options(ANOTHER),
             Command::new("db:abort_if_pending_migrations", "", "Fail if there are migrations that wait", {
                 Run::App(|app, _| Box::pin(database::abort_if_pending(app)))
             }),
-            Command::new("db:create", "", "Create the database", Run::Application(|app, _| Box::pin(database::create(app)))),
-            Command::new("db:drop", "", "Drop the database", Run::Application(|app, _| Box::pin(database::drop(app)))),
-            Command::new("db:setup", "", "Create, migrate and seed", Run::Application(|app, _| Box::pin(database::setup(app)))),
-            Command::new("db:reset", "", "Drop, create, migrate and seed", Run::Application(|app, _| Box::pin(database::reset(app, true)))),
+            Command::new("db:create", "", "Create the database", Run::Application(|app, args| Box::pin(database::create(app, args))))
+                .options(ONLY),
+            Command::new("db:drop", "", "Drop the database", Run::Application(|app, args| Box::pin(database::drop(app, args))))
+                .options(ONLY),
+            Command::new("db:setup", "", "Create, migrate and seed", Run::Application(|app, args| Box::pin(database::setup(app, args))))
+                .options(ONLY),
+            Command::new("db:reset", "", "Drop, create, migrate and seed", {
+                Run::Application(|app, args| Box::pin(database::reset(app, args, true)))
+            })
+            .options(ONLY),
             Command::new("db:seed", "", "Run the seeds", Run::App(|app, _| Box::pin(database::seed(app)))),
-            Command::new("db:seed:replant", "", "Empty the tables and run the seeds", Run::App(|app, _| Box::pin(database::replant(app)))),
-            Command::new("db:truncate_all", "", "Empty the tables", Run::App(|app, _| Box::pin(database::truncate_all(app)))),
+            Command::new("db:seed:replant", "", "Empty the tables and run the seeds", {
+                Run::App(|app, args| Box::pin(database::replant(app, args)))
+            })
+            .options(ONLY),
+            Command::new("db:truncate_all", "", "Empty the tables", Run::App(|app, args| Box::pin(database::truncate_all(app, args))))
+                .options(ONLY),
             Command::new("db:fixtures:load", "", "Fill the tables with the records in tests/fixtures", {
                 Run::App(|app, _| Box::pin(database::load_fixtures(app)))
             }),
             Command::new("db:encryption:init", "", "Make up a key for encrypted attributes", Run::Settings(credentials::encryption)),
-            Command::new("dbconsole", "[-- ARGUMENTS...]", "Open the database with sqlite3, psql or mysql", Run::Settings(console::open))
-                .short("db")
-                .raw(),
+            Command::new("dbconsole", "[-- ARGUMENTS...]", "Open the database (--database NAME: another) in sqlite3, psql or mysql", {
+                Run::Settings(console::open)
+            })
+            .short("db")
+            .raw(),
         ],
     ),
     (

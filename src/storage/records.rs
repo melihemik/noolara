@@ -12,6 +12,7 @@ use crate::record::{BoxFuture, Db, Errors, Id, Model, ModelSchema, Query, Record
 use chrono::{DateTime, Utc};
 use futures_util::stream::{self, StreamExt};
 use noolara_macros::Model;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -52,6 +53,12 @@ struct Link {
 
 impl Model for Link {}
 
+/// The database with the tables for files. That's the main one, also if the record is in another.
+pub(super) fn home(db: &Db) -> Cow<'_, Db> {
+    let main = db.app().and_then(|app| app.database().cloned());
+    main.filter(|main| !main.is_same(db)).map_or(Cow::Borrowed(db), Cow::Owned)
+}
+
 /// The key of a stored record, as text.
 fn key_of<M: ModelSchema>(record: &M) -> String {
     record.id_value().to_string()
@@ -70,7 +77,7 @@ async fn find<M: ModelSchema>(db: &Db, options: &'static AttachmentOptions, keys
         .where_eq(&format!("{ATTACHMENTS}.name"), options.name)
         .where_in(&format!("{ATTACHMENTS}.record_id"), keys)
         .order(&format!("{ATTACHMENTS}.id"));
-    let rows = query.rows(db).await?.into_iter().map(|row| {
+    let rows = query.rows(&home(db)).await?.into_iter().map(|row| {
         let (id, key) = (row.get_as("attachment_id")?, row.get_as("record_id")?);
         Ok((key, Attachment { id, file: Blob::from_row(row)?.into(), options: Some(options) }))
     });
@@ -209,7 +216,7 @@ pub(crate) fn save<'a, M: ModelSchema>(record: &'a mut M, db: &'a Db, is_new: bo
             let state = field.state_mut();
             if state.has_changes() {
                 state.settle();
-                let links = if is_new { Vec::new() } else { links.clone().where_eq("name", options.name).all(db).await? };
+                let links = if is_new { Vec::new() } else { links.clone().where_eq("name", options.name).all(&home(db)).await? };
                 let new =
                     Link { name: options.name.into(), record_type: M::model_name().into(), record_id: key.clone(), ..Default::default() };
                 write(db, state, options, links, new).await?;
@@ -229,22 +236,27 @@ async fn write(db: &Db, state: &mut State, options: &'static AttachmentOptions, 
         id => !others_go || state.items.iter().any(|item| item.id == id || *item.blob().id == Some(link.blob_id)),
     };
     let gone: Vec<&Link> = links.iter().filter(|link| !stays(link)).collect();
-    detach(db, &gone.iter().filter_map(|link| *link.id).collect::<Vec<_>>()).await?;
-    purge(db, options.dependent, gone.iter().map(|link| link.blob_id).collect()).await?;
+    remove(db, options.dependent, &gone).await?;
 
+    let home = home(db);
     for item in state.items.iter_mut().filter(|item| item.id.is_none()) {
         item.options = Some(options);
         item.id = match link_to(item.blob()).filter(|link| stays_linked(&gone, link)) {
             Some(link) => *link.id,
             None => {
                 let app = App::of(db)?;
-                app.storage().keep(db, &mut item.file).await?;
+                app.storage().keep(&home, &mut item.file).await?;
                 let blob_id = item.blob().id.unwrap_or_default();
                 if cfg!(feature = "images") && item.blob().is_variable() {
                     let early = options.variants.iter().filter(|variant| variant.is_preprocessed);
                     app.jobs().perform_all_later(early.map(|variant| TransformJob { blob_id, variation: variant.variation })).await?;
                 }
-                *Link::create(db, Link { blob_id, ..new.clone() }).await?.id
+                let link = Link::create(&home, Link { blob_id, ..new.clone() }).await?;
+                if !home.is_same(db) {
+                    let (id, home) = (link.id.required()?, home.clone().into_owned());
+                    db.after_rollback(async move |_| detach(&home, &[id]).await);
+                }
+                *link.id
             }
         };
     }
@@ -267,9 +279,25 @@ fn stays_linked(gone: &[&Link], link: &Link) -> bool {
 /// Remove files from their records, but don't delete them.
 pub(super) async fn detach(db: &Db, ids: &[i64]) -> Result<()> {
     if !ids.is_empty() {
-        Link::unscoped().where_in("id", ids).delete_all(db).await?;
+        Link::unscoped().where_in("id", ids).delete_all(&home(db)).await?;
     }
     Ok(())
+}
+
+/// Remove files from a record that is being saved or destroyed.
+async fn remove(db: &Db, dependent: Dependent, links: &[&Link]) -> Result<()> {
+    let ids: Vec<i64> = links.iter().filter_map(|link| *link.id).collect();
+    let blobs = links.iter().map(|link| link.blob_id).collect();
+    if home(db).is_same(db) {
+        detach(db, &ids).await?;
+        return purge(db, dependent, blobs).await;
+    }
+    // The links are in another database, which can't take part in the transaction.
+    let work = async move |db: Db| {
+        detach(&db, &ids).await?;
+        purge(&db, dependent, blobs).await
+    };
+    db.after_commit(work).await
 }
 
 /// Delete files that no longer belong to a record, unless another one has them.
@@ -299,15 +327,14 @@ async fn purge(db: &Db, dependent: Dependent, blobs: Vec<i64>) -> Result<()> {
 pub(crate) fn destroy<'a, M: ModelSchema>(record: &'a M, db: &'a Db) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
         for options in M::attachments() {
-            let links = links_of(record).where_eq("name", options.name).all(db).await?;
-            detach(db, &links.iter().filter_map(|link| *link.id).collect::<Vec<_>>()).await?;
-            purge(db, options.dependent, links.into_iter().map(|link| link.blob_id).collect()).await?;
+            let links = links_of(record).where_eq("name", options.name).all(&home(db)).await?;
+            remove(db, options.dependent, &links.iter().collect::<Vec<_>>()).await?;
         }
         Ok(())
     })
 }
 
-/// Whether any record has a file.
+/// Whether any record has a file. The database is the one for files.
 pub(super) async fn is_attached(db: &Db, blob_id: i64) -> Result<bool> {
     Link::where_eq("blob_id", blob_id).exists(db).await
 }

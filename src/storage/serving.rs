@@ -3,6 +3,7 @@
 use super::Storage;
 use super::attachable::new_key;
 use super::blob::{Blob, tidy_filename};
+use super::records::home;
 use super::service::{Access, Destination, FileInfo};
 use super::variants::{Variant, supported};
 use super::variation::Variation;
@@ -111,7 +112,7 @@ impl Storage {
             None => self.verifier()?.for_purpose("expiring variant").verify_expiring(token),
         };
         let Some((id, variation)) = found else { return Ok(None) };
-        Ok(Blob::find_by(db, "id", id).await?.map(|blob| (Variant { blob, variation }, is_permanent)))
+        Ok(Blob::find_by(&home(db), "id", id).await?.map(|blob| (Variant { blob, variation }, is_permanent)))
     }
 
     /// A URL that only works for a while. If the service has some of its own, as S3 does, it's one
@@ -136,7 +137,7 @@ impl Storage {
             return Ok(Some((blob, true)));
         }
         match self.verifier()?.for_purpose("expiring").verify_expiring::<i64>(signed_id) {
-            Some(id) => Ok(Blob::find_by(db, "id", id).await?.map(|blob| (blob, false))),
+            Some(id) => Ok(Blob::find_by(&home(db), "id", id).await?.map(|blob| (blob, false))),
             None => Ok(None),
         }
     }
@@ -204,7 +205,7 @@ impl Storage {
             ..Default::default()
         };
         blob.expect_arrival();
-        blob.save(db).await?;
+        blob.save(&home(db)).await?;
 
         let (info, expires_in) = (blob.info(), Duration::seconds(self.config.urls_expire_in.into()));
         let destination = match self.service(service_name)?.destination(&info, expires_in)? {

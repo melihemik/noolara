@@ -235,6 +235,7 @@ use attachable::Source;
 use bytes::Bytes;
 use chrono::Duration;
 use identify::HEAD;
+use records::home;
 use service::{Mirror, SharedService};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -336,7 +337,7 @@ impl Storage {
     /// Keep a file that doesn't belong to a record. It's deleted by
     /// [`purge_unattached`](Self::purge_unattached), unless it's attached to one until then.
     pub async fn upload(&self, db: &Db, file: impl Into<Attachable>) -> Result<Blob> {
-        let mut file = file.into();
+        let (db, mut file) = (&*home(db), file.into());
         if let Source::SignedId(id) = &file.source {
             return self.find_sent(db, id).await?.ok_or_else(|| Error::RecordNotFound("the file".into()));
         }
@@ -360,7 +361,7 @@ impl Storage {
         if !file.source.is_here() {
             return Ok(());
         }
-        if !file.blob.key.is_empty() && Blob::where_eq("key", &file.blob.key).exists(db).await? {
+        if !file.blob.key.is_empty() && Blob::where_eq("key", &file.blob.key).exists(&home(db)).await? {
             return Err(Error::msg(format!("there is a file with the key {} already", file.blob.key)));
         }
         if file.blob.service_name.is_empty() {
@@ -411,7 +412,7 @@ impl Storage {
     /// The file with a [`signed_id`](Self::signed_id), if there is one.
     pub async fn find_signed(&self, db: &Db, signed_id: &str) -> Result<Option<Blob>> {
         match self.verifier()?.verify::<i64>(signed_id) {
-            Some(id) => Blob::find_by(db, "id", id).await,
+            Some(id) => Blob::find_by(&home(db), "id", id).await,
             None => Ok(None),
         }
     }
@@ -427,13 +428,14 @@ impl Storage {
                 Err(e) => return Err(e),
             };
             blob.arrived(&head);
-            blob.save(db).await?;
+            blob.save(&home(db)).await?;
         }
         Ok(Some(blob))
     }
 
     /// Delete a file, unless it's attached to a record.
     pub async fn purge(&self, db: &Db, blob: &Blob) -> Result<()> {
+        let db = &*home(db);
         let Some(id) = *blob.id else { return Ok(()) };
         let variants = Query::<()>::table(migrations::VARIANTS).where_eq("blob_id", id);
         let work = async move |tx: Db| {
@@ -468,7 +470,7 @@ impl Storage {
         let old = Blob::unattached().filter("created_at < ?", [now() - older_than]).order("id").limit(100);
         let (mut purged, mut last) = (0, 0);
         loop {
-            let blobs = old.clone().filter("id > ?", [last]).all(db).await?;
+            let blobs = old.clone().filter("id > ?", [last]).all(&home(db)).await?;
             let Some(id) = blobs.last().and_then(|blob| *blob.id) else { return Ok(purged) };
             last = id;
             for blob in &blobs {

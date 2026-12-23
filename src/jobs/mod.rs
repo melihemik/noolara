@@ -302,7 +302,9 @@ impl JobSystem {
         if self.adapter() != Adapter::Database {
             return Ok(Store::Memory(self.memory.clone()));
         }
-        let db = self.app()?.db().cloned().map_err(|_| Error::Config("jobs.adapter = \"database\" needs a database".into()))?;
+        let app = self.app()?;
+        let missing = |_| Error::Config("jobs.adapter = \"database\" needs a database".into());
+        let db = app.databases().get(self.settings.database.as_deref()).map_err(missing)?.clone();
         Ok(Store::Database(Database { db, keep_finished: Duration::hours(self.settings.keep_finished_hours.into()) }))
     }
 
@@ -321,22 +323,22 @@ impl JobSystem {
             let later = if job.run_at > now() { format!(" for {}", job.run_at.format("%Y-%m-%d %H:%M:%S UTC")) } else { String::new() };
             log::info!("Enqueued {} in the queue {}{later}", job.name, job.queue);
         }
-        let memory = match self.store()? {
-            Store::Memory(memory) => memory,
-            Store::Database(database) => {
-                database.push(jobs).await?;
-                let wake_up = async move {
-                    wake.notify_one();
-                    Ok(())
-                };
-                return database.db.after_commit(|_| wake_up).await;
-            }
-        };
+        let (store, mut jobs) = (self.store()?, Some(jobs));
+        if let Store::Database(database) = &store
+            && app.databases().other(self.settings.database.as_deref()).is_none()
+        {
+            // They belong to the transaction, if there is one.
+            database.push(jobs.take().unwrap_or_default()).await?;
+        }
         if self.adapter() == Adapter::Async {
             self.start();
         }
         let push = async move {
-            memory.push(jobs);
+            match (store, jobs) {
+                (Store::Memory(memory), Some(jobs)) => memory.push(jobs),
+                (Store::Database(database), Some(jobs)) => database.push(jobs).await?,
+                (_, None) => {}
+            }
             wake.notify_one();
             Ok(())
         };
@@ -374,7 +376,7 @@ impl JobSystem {
     pub(crate) fn start_in_server(&self) {
         let is_needed = match self.adapter() {
             Adapter::Async => true,
-            Adapter::Database => self.settings.in_server && self.app().is_ok_and(|app| app.database().is_some()),
+            Adapter::Database => self.settings.in_server && self.store().is_ok(),
             Adapter::Inline | Adapter::Test => false,
         };
         if is_needed {

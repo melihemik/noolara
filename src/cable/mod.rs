@@ -79,6 +79,7 @@ pub use stream::Streamable;
 use crate::app::{App, AppInner};
 use crate::config::Config;
 use crate::error::{Error, Result};
+use crate::record::Db;
 use channel::{NewChannel, StreamsChannel, new_channel};
 use connection::{Anybody, Connect, connect};
 use database::Reader;
@@ -198,18 +199,24 @@ impl Cable {
     pub(crate) async fn broadcast_json(&self, stream: String, message: String) -> Result<()> {
         let app = self.app()?;
         match app.database().cloned() {
-            Some(db) => db.after_commit(move |db| async move { app.cable().publish(Some(&db), &stream, &message).await }).await,
-            None => self.publish(None, &stream, &message).await,
+            Some(db) => db.after_commit(move |_| async move { app.cable().publish(&stream, &message).await }).await,
+            None => self.publish(&stream, &message).await,
         }
     }
 
-    async fn publish(&self, db: Option<&crate::record::Db>, stream: &str, message: &str) -> Result<()> {
+    /// The database for the messages.
+    fn database(&self) -> Result<Db> {
+        let app = self.app()?;
+        app.databases().get(app.config().cable.database.as_deref()).cloned()
+    }
+
+    async fn publish(&self, stream: &str, message: &str) -> Result<()> {
         let start: String = message.chars().take(300).collect();
         log::debug!("[ActionCable] Broadcasting to {stream}: {start}{}", if start.len() < message.len() { "..." } else { "" });
-        match (self.adapter, db) {
-            (Adapter::Database, Some(db)) => return self.reader.publish(db, stream, message).await,
-            (Adapter::Test, _) => lock(&self.broadcasts).push((stream.to_string(), serde_json::from_str(message)?)),
-            _ => {}
+        match self.adapter {
+            Adapter::Database => return self.reader.publish(&self.database()?, stream, message).await,
+            Adapter::Test => lock(&self.broadcasts).push((stream.to_string(), serde_json::from_str(message)?)),
+            Adapter::Async => {}
         }
         self.hub.deliver(stream, message);
         Ok(())
@@ -258,10 +265,7 @@ impl Cable {
 
     /// Make sure that the listeners of this process get what other processes send.
     async fn listen_to_others(&self) -> Result<()> {
-        match self.app()?.database() {
-            Some(db) if self.adapter == Adapter::Database => self.reader.start(db).await,
-            _ => Ok(()),
-        }
+        if self.adapter == Adapter::Database { self.reader.start(&self.database()?).await } else { Ok(()) }
     }
 
     /// Do the reading in the current runtime.

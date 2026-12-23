@@ -294,11 +294,26 @@ impl History {
         self.refused.clear();
     }
 
+    /// The transaction that is over now has created the record, and then saved it again.
+    pub(crate) fn set_created(&mut self) {
+        self.created = true;
+    }
+
+    /// Only what was done by [`overwrite`](Self::overwrite) since the row looked like this counts
+    /// as the last save.
+    pub(crate) fn touched(&mut self, before: Option<Row>) {
+        self.created = false;
+        self.before = before.map(Arc::new);
+    }
+
     /// The stored row now has this value, without a save having taken place.
     pub(crate) fn overwrite(&mut self, column: &str, value: Value) {
-        if let Some(row) = &mut self.stored {
-            Arc::make_mut(row).set(column, value);
+        let Some(stored) = &mut self.stored else { return };
+        // It's nothing that the last save has changed.
+        if let Some(before) = self.before.as_mut().filter(|before| before.get(column) == stored.get(column)) {
+            Arc::make_mut(before).set(column, value.clone());
         }
+        Arc::make_mut(stored).set(column, value);
     }
 
     pub(crate) fn set_param(&mut self, param: Option<String>) {

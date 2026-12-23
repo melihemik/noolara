@@ -40,13 +40,17 @@ fn write_controller(run: &Run, blueprint: &Blueprint) -> Result<()> {
     let (name, class) = controller_of(blueprint);
     let (one, many) = (blueprint.name.one(), blueprint.name.many());
     let is_api = run.has("api");
+    let (db, test_db) = match run.database() {
+        None => ("c.db()?".to_string(), "client.db()".to_string()),
+        Some(name) => (format!("c.db_of(\"{name}\")?"), format!("client.app().db_of(\"{name}\").unwrap()")),
+    };
     let files: Vec<&str> = blueprint.fields.iter().filter(|field| field.is_file()).map(|field| field.name.as_str()).collect();
     let human = blueprint.name.human();
     let humans = blueprint.name.humans();
     let values = context! {
         controller => class,
         class => blueprint.name.class(),
-        one, many, human, humans,
+        one, many, human, humans, db, test_db,
         lower => lowercase(&human),
         lowers => lowercase(&humans),
         namespace => blueprint.name.namespace,

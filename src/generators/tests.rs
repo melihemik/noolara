@@ -78,6 +78,7 @@ fn everything_can_be_taken_back() {
         "scaffold admin/product name:string! price:decimal{10,2}",
         "resource Category name:string!:uniq",
         "model Tag name:string",
+        "scaffold Dog name:string! --database=animals",
         "migration AddViewsToPosts views:integer",
         "controller Pages about contact",
         "controller admin/dashboard index",
@@ -176,6 +177,35 @@ fn models_and_migrations() {
     let listed: Vec<&str> = list.lines().filter_map(|line| line.trim().strip_prefix("Box::new(")?.split("::").next()).collect();
     assert_eq!(listed.len(), 4, "{list}");
     assert!(listed.is_sorted() && listed.windows(2).all(|pair| pair[0] != pair[1]), "{listed:?}");
+}
+
+#[test]
+fn other_databases() {
+    let app = App::new("");
+    let before = app.files();
+    app.generate("scaffold Dog name:string! --database animals");
+    app.generate("migration AddAgeToDogs age:integer --database=animals");
+    app.generate("model Post title:string --database=primary");
+    app.contains("src/controllers/dogs_controller.rs", &["dog.save(c.db_of(\"animals\")?)", "Dog::find(c.db_of(\"animals\")?, c.id()?)"]);
+    app.contains("tests/app/dogs_controller.rs", &["Dog::count(client.app().db_of(\"animals\").unwrap())"]);
+    app.contains("tests/fixtures/animals/dogs.yml", &["one:"]);
+    app.contains("src/db/mod.rs", &["pub mod animals_migrate;\npub mod migrate;"]);
+    app.contains("src/db/animals_migrate/mod.rs", &["_create_dogs::CreateDogs),", "_add_age_to_dogs::AddAgeToDogs),"]);
+    app.generate("model Rose --database=plants");
+    let all = ".migrations(db::migrate::all())
+        .migrations_of(\"plants\", db::plants_migrate::all())
+        .migrations_of(\"animals\", db::animals_migrate::all())
+";
+    app.contains("src/lib.rs", &[all]);
+    assert!(app.migration("create_posts").contains("posts"));
+
+    app.destroy("scaffold Dog --database=animals");
+    app.contains("src/lib.rs", &["animals_migrate"]);
+    app.destroy("migration AddAgeToDogs --database=animals");
+    assert!(!app.read("src/lib.rs").contains("animals") && !app.root().join("src/db/animals_migrate").exists());
+    app.destroy("model Rose --database=plants");
+    app.destroy("model Post");
+    assert_eq!(app.files(), before);
 }
 
 #[test]

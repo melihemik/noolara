@@ -35,6 +35,20 @@ mod m20260101000002_create_comments {
     }
 }
 
+mod m20260101000003_create_dogs {
+    use noolara::prelude::*;
+
+    pub struct CreateDogs;
+
+    impl Migration for CreateDogs {
+        fn change(&self, s: &mut Schema) {
+            s.create_table("dogs", |t| {
+                t.string("name").not_null();
+            });
+        }
+    }
+}
+
 #[derive(Model, Debug, Clone, Default, Serialize)]
 struct Post {
     id: Id,
@@ -83,7 +97,8 @@ async fn fail(app: App, _: Vec<String>) -> Result<()> {
 }
 
 fn application(config: Config) -> Application {
-    Application::with_config(config)
+    let has_animals = config.databases.contains_key("animals");
+    let application = Application::with_config(config)
         .migrations(vec![Box::new(m20260101000001_create_posts::CreatePosts), Box::new(m20260101000002_create_comments::CreateComments)])
         .seeds(seeds)
         .job::<Broken>()
@@ -94,7 +109,8 @@ fn application(config: Config) -> Application {
                 r.get("/posts", PostsController::index).name("posts");
             });
             r.get("/about", |_c: Context| async { Ok(Response::text("about")) });
-        })
+        });
+    if has_animals { application.migrations_of("animals", vec![Box::new(m20260101000003_create_dogs::CreateDogs)]) } else { application }
 }
 
 /// This one is no test, but the application: the others start the program of the tests again and
@@ -232,6 +248,41 @@ fn preparing_a_database() {
     }
     assert_eq!(site.posts(), "1");
     assert!(site.ok("db:drop").starts_with("Dropped database '"));
+}
+
+#[test]
+fn several_databases() {
+    let site = Site::new("several");
+    let settings = std::fs::read_to_string(site.path("config/settings.toml")).unwrap();
+    site.write("config/settings.toml", &format!("{settings}\n[databases.animals]\npool = 2\n"));
+    site.write("tests/fixtures/animals/dogs.yml", "rex:\n  name: Rex\n");
+    if support::is_server() {
+        site.ok("db:drop --database animals");
+    }
+    let output = site.ok("db:prepare");
+    assert_eq!(output.matches("Created database '").count(), 2, "{output}");
+    assert!(output.contains("[animals] == 20260101000003 CreateDogs: migrated (") && output.contains("[animals]    create table dogs (0."));
+    assert!(output.contains("\n== 20260101000002 CreateComments: migrated ("), "{output}");
+    assert_eq!(site.ok("db:version --database animals"), "20260101000003");
+    let status = site.ok("db:migrate:status");
+    assert_eq!((status.matches("Database: ").count(), status.matches("20260101000003  CreateDogs").count()), (2, 1), "{status}");
+    let status = site.ok("db:migrate:status -d animals");
+    assert!(status.ends_with("up      20260101000003  CreateDogs") && !status.contains("CreatePosts"), "{status}");
+    site.ok("db:truncate_all");
+    assert!(site.ok("db:fixtures:load").ends_with("1  animals/dogs\n     2  posts"));
+
+    assert!(site.ok("db:rollback -d animals").contains("[animals] == 20260101000003 CreateDogs: reverted ("));
+    let pending = site.fails("db:abort_if_pending_migrations");
+    assert!(pending.contains("20260101000003 CreateDogs (animals)") && !pending.contains("CreatePosts"), "{pending}");
+    assert_eq!(site.ok("db:migrate -d primary"), "There is nothing to migrate.");
+    assert!(site.ok("db:migrate").contains("CreateDogs: migrated ("));
+    let about = site.ok("about");
+    assert!(about.contains("Other databases") && about.contains("animals"), "{about}");
+
+    assert!(site.fails("db:migrate --database=plants").contains("there is no database `plants`"));
+    assert!(site.fails("db:drop -e production").contains("db:drop would destroy the production databases '"));
+    assert!(site.fails("db:drop -e production --database animals").contains("db:drop would destroy the production database '"));
+    assert_eq!(site.ok("db:drop").matches("Dropped database '").count(), 2);
 }
 
 #[test]

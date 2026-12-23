@@ -54,7 +54,8 @@ impl Blueprint {
                 .into_iter()
                 .map(|label| context! { label, lines => self.fields.iter().flat_map(|field| field.fixture(label)).collect::<Vec<_>>() })
                 .collect();
-            run.create(&format!("tests/fixtures/{table}.yml"), "model/fixtures.yml", context! { class, table, fixtures })?;
+            let place = run.database().map(|name| format!("{name}/")).unwrap_or_default();
+            run.create(&format!("tests/fixtures/{place}{table}.yml"), "model/fixtures.yml", context! { class, table, fixtures })?;
         }
         for other in run.files.names_in("src/models").iter().filter_map(|name| name.strip_suffix(".rs")).filter(|other| **other != file) {
             let path = format!("src/models/{other}.rs");

@@ -39,6 +39,7 @@ mod templates;
 
 pub use app::new_app;
 
+use crate::app::databases::PRIMARY;
 use crate::error::{Error, Result};
 use crate::support::similar;
 use files::{Files, OnConflict};
@@ -64,7 +65,7 @@ const GENERATORS: &[Generator] = &[
         name: "scaffold",
         arguments: "NAME [field:type ...]",
         about: "All it takes to manage records: model, controller, views, routes, tests",
-        options: &["api", "migration", "timestamps", "primary-key-type", "routes", "fixture", "test"],
+        options: &["api", "migration", "timestamps", "primary-key-type", "database", "routes", "fixture", "test"],
         details: SCAFFOLD_HELP,
         run: scaffold::scaffold,
     },
@@ -72,7 +73,7 @@ const GENERATORS: &[Generator] = &[
         name: "scaffold_controller",
         arguments: "NAME [field:type ...]",
         about: "The same for a model that exists already",
-        options: &["api", "primary-key-type", "routes", "test"],
+        options: &["api", "primary-key-type", "database", "routes", "test"],
         details: SCAFFOLD_HELP,
         run: scaffold::scaffold_controller,
     },
@@ -80,7 +81,7 @@ const GENERATORS: &[Generator] = &[
         name: "resource",
         arguments: "NAME [field:type ...]",
         about: "Model, routes, and a controller with nothing in it",
-        options: &["migration", "timestamps", "primary-key-type", "routes", "fixture"],
+        options: &["migration", "timestamps", "primary-key-type", "database", "routes", "fixture"],
         details: FIELD_HELP,
         run: scaffold::resource,
     },
@@ -88,7 +89,7 @@ const GENERATORS: &[Generator] = &[
         name: "model",
         arguments: "NAME [field:type ...]",
         about: "A model with its migration and fixtures",
-        options: &["migration", "timestamps", "primary-key-type", "fixture"],
+        options: &["migration", "timestamps", "primary-key-type", "database", "fixture"],
         details: FIELD_HELP,
         run: model::model,
     },
@@ -96,7 +97,7 @@ const GENERATORS: &[Generator] = &[
         name: "migration",
         arguments: "NAME [field:type ...]",
         about: "A change to the database",
-        options: &["timestamps", "primary-key-type"],
+        options: &["timestamps", "primary-key-type", "database"],
         details: MIGRATION_HELP,
         run: migration::migration,
     },
@@ -251,6 +252,7 @@ const OPTIONS: &[Opt] = &[
     Opt { name: "migration", usage: "--no-migration", about: "The table is there already", default: "true" },
     Opt { name: "timestamps", usage: "--no-timestamps", about: "Without created_at and updated_at", default: "true" },
     Opt { name: "primary-key-type", usage: "--primary-key-type=uuid", about: "UUIDs instead of numbers", default: "bigint" },
+    Opt { name: "database", usage: "--database=NAME", about: "In another database than the main one", default: PRIMARY },
     Opt { name: "routes", usage: "--no-routes", about: "Without routes", default: "true" },
     Opt { name: "fixture", usage: "--no-fixture", about: "Without records for tests", default: "true" },
     Opt { name: "test", usage: "--no-test", about: "Without tests", default: "true" },
@@ -281,6 +283,11 @@ impl Run {
     fn option(&self, option: &str) -> &str {
         let default = || OPTIONS.iter().find(|known| known.name == option).map_or("", |option| option.default);
         self.options.get(option).map_or_else(default, String::as_str)
+    }
+
+    /// The name of the database, unless it's the main one.
+    fn database(&self) -> Option<&str> {
+        Some(self.option("database")).filter(|name| *name != PRIMARY)
     }
 
     /// The first argument.

@@ -8,7 +8,8 @@
 //! 4. the encrypted [`Credentials`], where a `password` in the section `[mailer.smtp]` is that of
 //!    the settings,
 //! 5. environment variables: `DATABASE_URL`, `SECRET_KEY_BASE`, `HOST`, `PORT`, `WEB_CONCURRENCY`,
-//!    and `NOOLARA__MAILER__SMTP__PASSWORD` for `mailer.smtp.password`, as for all others.
+//!    `ANIMALS_DATABASE_URL` for `databases.animals.url`, and `NOOLARA__MAILER__SMTP__PASSWORD` for
+//!    `mailer.smtp.password`, as for all others.
 //!
 //! Sections that noolara doesn't know are yours, see [`Config::get`] and [`Config::credential`].
 
@@ -20,12 +21,15 @@ pub use credentials::Credentials;
 pub use environment::Environment;
 pub use settings::*;
 
+use crate::app::databases::PRIMARY;
 use crate::error::{Error, Result};
 use crate::mailer::DeliveryMethod;
+use crate::record::db::sibling;
 use crate::support::similar;
 use crate::support::time::{Tz, find_zone};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Default settings file, kept for backwards compatibility with earlier noolara versions.
@@ -40,6 +44,7 @@ struct FileConfig {
     secret_key_base: Option<String>,
     server: ServerConfig,
     database: DatabaseConfig,
+    databases: BTreeMap<String, DatabaseConfig>,
     encryption: EncryptionConfig,
     cors: CorsConfig,
     security: SecurityConfig,
@@ -68,6 +73,8 @@ pub struct Config {
     pub secret_key_base: String,
     pub server: ServerConfig,
     pub database: DatabaseConfig,
+    /// `[databases.<name>]`, see [several databases](crate::record::db#several-databases).
+    pub databases: BTreeMap<String, DatabaseConfig>,
     pub encryption: EncryptionConfig,
     pub cors: CorsConfig,
     pub security: SecurityConfig,
@@ -231,7 +238,7 @@ impl Config {
         if let Some(settings) = credentials.as_ref().and_then(|credentials| settings_in(credentials, &known)) {
             merge_toml(&mut doc, settings);
         }
-        Self::apply_env_vars(&mut doc);
+        apply_env_vars(&mut doc, |name| std::env::var(name).ok());
         apply_overrides(
             &mut doc,
             &known,
@@ -265,26 +272,10 @@ impl Config {
         Self::load_from(root.as_ref(), Environment::Test)
     }
 
-    fn apply_env_vars(doc: &mut toml::Value) {
-        let vars: [(&str, &[&str], fn(String) -> toml::Value); 6] = [
-            ("DATABASE_URL", &["database", "url"], toml::Value::String),
-            ("SECRET_KEY_BASE", &["secret_key_base"], toml::Value::String),
-            ("HOST", &["server", "host"], toml::Value::String),
-            ("PORT", &["server", "port"], |s| s.parse::<i64>().map(toml::Value::Integer).unwrap_or(toml::Value::String(s))),
-            ("WEB_CONCURRENCY", &["server", "workers"], |s| s.parse::<i64>().map(toml::Value::Integer).unwrap_or(toml::Value::String(s))),
-            ("NOOLARA_LOG_QUERIES", &["database", "log_queries"], |s| toml::Value::Boolean(s == "1" || s == "true")),
-        ];
-        for (var, path, conv) in vars {
-            if let Ok(v) = std::env::var(var)
-                && !v.is_empty()
-            {
-                set_path(doc, path, conv(v));
-            }
-        }
-    }
-
     fn from_toml(root: &Path, env: Environment, doc: toml::Value, credentials: toml::Value) -> Result<Config> {
-        let file: FileConfig = doc.clone().try_into().map_err(|e: toml::de::Error| Error::Config(e.to_string()))?;
+        let mut complete = doc.clone();
+        complete_databases(&mut complete);
+        let file: FileConfig = complete.try_into().map_err(|e: toml::de::Error| Error::Config(e.to_string()))?;
         let app_name = file.app_name.clone().unwrap_or_else(|| {
             std::fs::canonicalize(root)
                 .ok()
@@ -319,6 +310,7 @@ impl Config {
             secret_key_base,
             server: file.server,
             database: file.database,
+            databases: file.databases,
             encryption: file.encryption,
             cors: file.cors,
             security: file.security,
@@ -352,6 +344,9 @@ impl Config {
                 "cors.allow_credentials would let every site act for its visitors: name the origins in cors.allow_origin".into(),
             ));
         }
+        if self.databases.contains_key(PRIMARY) {
+            return Err(Error::Config("[databases.primary] needs another name, because that's the one of [database]".into()));
+        }
         if !self.cable.path.is_empty() && !self.cable.path.starts_with('/') {
             return Err(Error::Config(format!("cable.path starts with a slash: \"/{}\"", self.cable.path)));
         }
@@ -369,6 +364,29 @@ impl Config {
     /// Read a credential by dotted path: `config.credential::<String>("aws.secret_key")`.
     pub fn credential<T: DeserializeOwned>(&self, path: &str) -> Option<T> {
         lookup(&self.credentials, path).and_then(|v| v.clone().try_into().ok())
+    }
+
+    /// The names of all databases, the primary one first.
+    pub(crate) fn database_names(&self) -> impl Iterator<Item = &str> {
+        let primary = (!self.database.url.is_empty()).then_some(PRIMARY);
+        primary.into_iter().chain(self.databases.keys().map(String::as_str))
+    }
+
+    /// The settings of the database with this name. If they don't say where it is, it's next to
+    /// the primary one: `blog_production_animals`.
+    pub(crate) fn database_of(&self, name: &str) -> Result<DatabaseConfig> {
+        let is_primary = name == PRIMARY;
+        let settings = if is_primary { Some(&self.database) } else { self.databases.get(name) };
+        let missing = || Error::Config(format!("there is no database `{name}`: add [databases.{name}] to the settings"));
+        let mut settings = settings.cloned().ok_or_else(missing)?;
+        if settings.url.is_empty() && !is_primary {
+            settings.url = sibling(&self.database.url, name);
+        }
+        match settings.url.is_empty() {
+            true if is_primary => Err(Error::Config("database.url is not set".into())),
+            true => Err(Error::Config(format!("databases.{name}.url is not set"))),
+            false => Ok(settings),
+        }
     }
 
     /// Resolve a path relative to the application root.
@@ -401,12 +419,55 @@ fn settings_in(credentials: &toml::Value, known: &serde_json::Value) -> Option<t
     Some(toml::Value::Table(known.collect())).filter(|settings| settings.as_table().is_some_and(|table| !table.is_empty()))
 }
 
+/// What `[databases.animals]` doesn't say is as in `[database]`, except for where it is.
+fn complete_databases(doc: &mut toml::Value) {
+    let mut primary = doc.get("database").cloned().unwrap_or_else(|| toml::Value::Table(Default::default()));
+    if let Some(primary) = primary.as_table_mut() {
+        primary.remove("url");
+        primary.remove("replicas");
+    }
+    for (_, settings) in doc.get_mut("databases").and_then(toml::Value::as_table_mut).into_iter().flatten() {
+        let mut complete = primary.clone();
+        merge_toml(&mut complete, settings.clone());
+        *settings = complete;
+    }
+}
+
+/// The variables that others know as well.
+fn apply_env_vars(doc: &mut toml::Value, variable: impl Fn(&str) -> Option<String>) {
+    let number = |s: String| s.parse::<i64>().map(toml::Value::Integer).unwrap_or(toml::Value::String(s));
+    let vars: [(&str, &[&str], fn(String) -> toml::Value); 6] = [
+        ("DATABASE_URL", &["database", "url"], toml::Value::String),
+        ("SECRET_KEY_BASE", &["secret_key_base"], toml::Value::String),
+        ("HOST", &["server", "host"], toml::Value::String),
+        ("PORT", &["server", "port"], number),
+        ("WEB_CONCURRENCY", &["server", "workers"], number),
+        ("NOOLARA_LOG_QUERIES", &["database", "log_queries"], |s| toml::Value::Boolean(s == "1" || s == "true")),
+    ];
+    let variable = |name: &str| variable(name).filter(|value| !value.is_empty());
+    for (name, path, convert) in vars {
+        if let Some(value) = variable(name) {
+            set_path(doc, path, convert(value));
+        }
+    }
+    let databases: Vec<String> =
+        doc.get("databases").and_then(toml::Value::as_table).into_iter().flat_map(|table| table.keys().cloned()).collect();
+    for name in databases {
+        if let Some(url) = variable(&format!("{}_DATABASE_URL", name.replace('-', "_").to_uppercase())) {
+            set_path(doc, &["databases", &name, "url"], url.into());
+        }
+    }
+}
+
 /// `NOOLARA__MAILER__SMTP__PASSWORD` is the setting `mailer.smtp.password`.
 fn apply_overrides(doc: &mut toml::Value, known: &serde_json::Value, variables: impl Iterator<Item = (String, String)>) {
     for (name, text) in variables {
         let Some(path) = name.strip_prefix("NOOLARA__").map(str::to_lowercase) else { continue };
         let path: Vec<&str> = path.split("__").collect();
-        let default = path.iter().try_fold(known, |known, key| known.get(key));
+        let default = match path[..] {
+            ["databases", _, ref setting @ ..] => setting.iter().try_fold(&known["database"], |known, key| known.get(key)),
+            _ => path.iter().try_fold(known, |known, key| known.get(key)),
+        };
         let value = match default {
             Some(serde_json::Value::Bool(_)) => match text.as_str() {
                 "true" | "1" => Some(true.into()),
@@ -446,6 +507,14 @@ fn unknown_settings(doc: &toml::Value) -> Vec<String> {
     let (Some(doc), Some(known)) = (doc.as_table(), known.as_object()) else { return Vec::new() };
     let mut warnings = Vec::new();
     for (section, settings) in doc {
+        if section == "databases" {
+            for (name, settings) in settings.as_table().into_iter().flatten() {
+                if let (Some(settings), Some(known)) = (settings.as_table(), known["database"].as_object()) {
+                    check_section(&format!("databases.{name}"), settings, known, &mut warnings);
+                }
+            }
+            continue;
+        }
         match (known.get(section), settings.as_table()) {
             (Some(serde_json::Value::Object(known)), Some(settings)) => check_section(section, settings, known, &mut warnings),
             (Some(_), _) => {}
@@ -547,6 +616,54 @@ mod tests {
         apply_overrides(&mut doc, &known, [("NOOLARA__SERVER__PORT".to_string(), "x".to_string())].into_iter());
         let error = Config::from_toml(dir.path(), Environment::Test, doc, toml::Value::Table(Default::default())).unwrap_err();
         assert!(error.to_string().contains("port"), "{error}");
+    }
+
+    #[test]
+    fn several_databases() {
+        let read = |settings: &str, variables: &[(&str, &str)]| {
+            let mut doc: toml::Value = toml::from_str(settings).unwrap();
+            apply_env_vars(&mut doc, |name| variables.iter().find(|(known, _)| *known == name).map(|(_, value)| value.to_string()));
+            let known = serde_json::to_value(FileConfig::default()).unwrap();
+            apply_overrides(&mut doc, &known, variables.iter().map(|(name, value)| (name.to_string(), value.to_string())));
+            Config::from_toml(Path::new("."), Environment::Production, doc, toml::Value::Table(Default::default())).unwrap()
+        };
+        let settings = "
+            [database]
+            url = \"postgres://localhost/blog\"
+            pool = 7
+            replicas = [\"postgres://copy/blog\"]
+            replica_delay = 5
+            [databases.animals]
+            [databases.big-ones]
+            url = \"mysql://localhost/whales\"
+            pool = 3
+        ";
+        let config = read(settings, &[]);
+        assert_eq!(config.database_names().collect::<Vec<_>>(), ["primary", "animals", "big-ones"]);
+        let what = |config: &Config, name: &str| {
+            let DatabaseConfig { url, pool, replicas, replica_delay, .. } = config.database_of(name).unwrap();
+            (url, pool, replicas.len(), replica_delay)
+        };
+        assert_eq!(what(&config, "primary"), ("postgres://localhost/blog".into(), 7, 1, 5.0));
+        assert_eq!(what(&config, "animals"), ("postgres://localhost/blog_animals".into(), 7, 0, 5.0));
+        assert_eq!(what(&config, "big-ones"), ("mysql://localhost/whales".into(), 3, 0, 5.0));
+        assert!(config.database_of("plants").unwrap_err().to_string().contains("add [databases.plants]"));
+
+        let variables = [
+            ("DATABASE_URL", "postgres://db/blog"),
+            ("BIG_ONES_DATABASE_URL", "postgres://db/whales"),
+            ("NOOLARA__DATABASES__ANIMALS__POOL", "9"),
+            ("NOOLARA__DATABASES__ANIMALS__REPLICAS", "postgres://a/b, postgres://c/d"),
+        ];
+        let config = read(settings, &variables);
+        assert_eq!(what(&config, "animals"), ("postgres://db/blog_animals".into(), 9, 2, 5.0));
+        assert_eq!(what(&config, "big-ones").0, "postgres://db/whales");
+        let unknown = unknown_settings(&toml::from_str("[databases.animals]\npol = 3").unwrap());
+        assert_eq!(unknown, ["there is no setting `databases.animals.pol`; did you mean `pool`?"]);
+        let secrets = "url = \"postgres://u:secret@localhost/a\"\nreplicas = [\"postgres://u:secret@copy/a\"]\n";
+        let config = read(&format!("[databases.a]\n{secrets}[mongodb]\nuri = \"mongodb://u:secret@localhost\"\ndb = \"a\""), &[]);
+        let shown = format!("{config:?} {:?} {:?}", config.databases, config.mongodb);
+        assert!(shown.contains("postgres://u:[FILTERED]@copy/a") && !shown.contains("secret"), "{shown}");
     }
 
     #[test]

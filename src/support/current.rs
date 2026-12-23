@@ -56,13 +56,24 @@ impl Default for Surroundings {
 struct Current {
     surroundings: Surroundings,
     statistics: Statistics,
+    /// Whether questions may go to replicas of the database.
+    may_ask_replicas: bool,
+    /// Whether it has changed something in a database that has replicas.
+    has_written: bool,
     panicked_at: Option<(String, usize)>,
     values: HashMap<TypeId, Box<dyn Any + Send>>,
 }
 
 impl Current {
     fn new(surroundings: Surroundings) -> Self {
-        Current { surroundings, statistics: Statistics::default(), panicked_at: None, values: HashMap::new() }
+        Current {
+            surroundings,
+            statistics: Statistics::default(),
+            may_ask_replicas: false,
+            has_written: false,
+            panicked_at: None,
+            values: HashMap::new(),
+        }
     }
 }
 
@@ -165,6 +176,24 @@ pub(crate) fn count_query(time: Duration) {
         c.statistics.queries += 1;
         c.statistics.query_time += time;
     });
+}
+
+/// Let replicas of the database answer questions from now on.
+pub(crate) fn allow_replicas() {
+    with(|c| c.may_ask_replicas = true);
+}
+
+/// Whether they may. Not after a change: they don't know about it yet.
+pub(crate) fn may_ask_replicas() -> bool {
+    with(|c| c.may_ask_replicas && !c.has_written).unwrap_or_default()
+}
+
+pub(crate) fn note_change() {
+    with(|c| c.has_written = true);
+}
+
+pub(crate) fn has_written() -> bool {
+    with(|c| c.has_written).unwrap_or_default()
 }
 
 pub(crate) fn count_view(time: Duration) {

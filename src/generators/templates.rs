@@ -15,6 +15,7 @@ pub(super) use templates;
 
 /// Where each one is, without the extension `.tt`, and what it says.
 pub(super) const TEMPLATES: &[(&str, &str)] = templates![
+    "app/src/db/migrate/mod.rs",
     "authentication/authentication.rs",
     "authentication/connection.rs",
     "authentication/passwords_controller.rs",

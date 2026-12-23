@@ -1,8 +1,10 @@
 //! A database for each test.
 
 use super::Fixtures;
+use super::fixtures::Tables;
+use crate::app::databases::PRIMARY;
 use crate::app::{App, Application};
-use crate::config::Config;
+use crate::config::DatabaseConfig;
 use crate::error::{Error, Result};
 use crate::record::db::{Db, Dialect, PoolOptions, numbered};
 use crate::security::password;
@@ -11,34 +13,38 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-pub(super) async fn prepare(mut application: Application) -> Result<(App, Arc<Fixtures>, Option<Place>)> {
-    let config = application.config();
-    if config.env.is_test() {
-        password::set_min_cost(true);
-        if !application.has_database() && is_on_server(&config.database.url) {
-            let (db, fixtures, place) = on_server(&application).await?;
-            application = application.configure(|config| config.database.url = db.url().to_string());
-            let app = application.database(db).build().await?;
-            return Ok((app, fixtures, Some(place)));
+pub(super) async fn prepare(mut application: Application) -> Result<(App, Fixtures, Vec<Place>)> {
+    let (mut fixtures, mut places) = (Fixtures::default(), Vec::new());
+    if !application.config().env.is_test() {
+        let app = application.build().await?;
+        app.migrate().await?;
+        return Ok((app, fixtures, places));
+    }
+    password::set_min_cost(true);
+    let names = application.config().database_names().filter(|name| !application.has_database(name));
+    let mut are_ready = Vec::new();
+    for name in names.map(String::from).collect::<Vec<_>>() {
+        let settings = application.config().database_of(&name)?;
+        if is_on_server(&settings.url) {
+            let (db, tables, place) = on_server(&application, &name, &settings).await?;
+            application = application.configure(|config| match name.as_str() {
+                PRIMARY => config.database.url = db.url().to_string(),
+                _ => drop(config.databases.insert(name.clone(), DatabaseConfig { url: db.url().to_string(), ..settings })),
+            });
+            application = application.database_of(&name, db);
+            fixtures.insert(&name, tables);
+            places.push(place);
+            are_ready.push(name);
         }
     }
     let app = application.build().await?;
-    let fixtures = match app.database() {
-        Some(db) => {
-            app.migrate().await?;
-            load_fixtures(app.config(), db).await?
+    for (name, db) in app.databases().all() {
+        if !are_ready.iter().any(|ready| ready == name) {
+            app.migrator_of(name)?.migrate().await?;
+            fixtures.insert(name, Fixtures::load_for(app.config(), name, db).await?);
         }
-        None => Arc::default(),
-    };
-    Ok((app, fixtures, None))
-}
-
-async fn load_fixtures(config: &Config, db: &Db) -> Result<Arc<Fixtures>> {
-    let dir = config.path("tests/fixtures");
-    if !config.env.is_test() || !dir.is_dir() {
-        return Ok(Arc::default());
     }
-    Fixtures::load(db, dir).await.map(Arc::new)
+    Ok((app, fixtures, places))
 }
 
 fn is_on_server(url: &str) -> bool {
@@ -49,7 +55,7 @@ fn is_on_server(url: &str) -> bool {
 #[derive(Default)]
 struct Places {
     taken: HashSet<String>,
-    ready: HashMap<(String, PathBuf), Arc<Fixtures>>,
+    ready: HashMap<(String, PathBuf), Arc<Tables>>,
 }
 
 static PLACES: Mutex<Option<Places>> = Mutex::new(None);
@@ -77,11 +83,10 @@ impl Drop for Place {
 
 /// `blog_test`, or `blog_test_2` if another test is using that one, or `blog_test_3`...: with all
 /// tables and fixtures, and what the test does with them is never committed.
-async fn on_server(application: &Application) -> Result<(Db, Arc<Fixtures>, Place)> {
+async fn on_server(application: &Application, name: &str, settings: &DatabaseConfig) -> Result<(Db, Arc<Tables>, Place)> {
     let config = application.config();
-    let url = &config.database.url;
     for number in 1.. {
-        let url = numbered(url, number);
+        let url = numbered(&settings.url, number);
         let Some(place) = Place::take(&url) else { continue };
         let key = (url.clone(), config.root.clone());
         let ready = places(|places| places.ready.get(&key).cloned());
@@ -91,8 +96,8 @@ async fn on_server(application: &Application) -> Result<(Db, Arc<Fixtures>, Plac
             let refused = |e| if number == 1 { e } else { Error::Config(format!("{e} ({hint})")) };
             Db::create_database(&url).await.map_err(refused)?;
         }
-        let options = PoolOptions { max_connections: 1, ..config.database.pool_options() };
-        let db = Db::connect_with(&url, options).await?.with_query_logging(config.database.log_queries);
+        let options = PoolOptions { max_connections: 1, ..settings.pool_options() };
+        let db = Db::connect_with(&url, options).await?.with_query_logging(settings.log_queries);
         let db = db.for_rehearsals().await?;
         // If this process has used it before, its last user is about to go.
         let patience = if ready.is_some() { Duration::from_secs(5) } else { Duration::ZERO };
@@ -102,9 +107,9 @@ async fn on_server(application: &Application) -> Result<(Db, Arc<Fixtures>, Plac
         let fixtures = match ready {
             Some(fixtures) => fixtures,
             None => {
-                let db = Db::connect_with(&url, PoolOptions { max_connections: 2, ..config.database.pool_options() }).await?;
-                application.migrator(&db).migrate().await?;
-                let fixtures = load_fixtures(config, &db).await?;
+                let db = Db::connect_with(&url, PoolOptions { max_connections: 2, ..settings.pool_options() }).await?;
+                application.migrator_of(name, &db).migrate().await?;
+                let fixtures = Fixtures::load_for(config, name, &db).await?;
                 db.close().await;
                 places(|places| places.ready.insert(key, fixtures.clone()));
                 fixtures

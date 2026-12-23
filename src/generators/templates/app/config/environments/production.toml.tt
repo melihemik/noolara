@@ -7,6 +7,10 @@ host = "0.0.0.0"
 [database]
 # DATABASE_URL takes precedence.
 url = "<%= urls.production %>"
+<% if database != "sqlite" %>
+# Copies of it that answer the questions of those who don't change anything.
+# replicas = ["<%= urls.production|replace("localhost", "copy.example.com") %>"]
+<% endif %>
 
 [security]
 # Send everyone to HTTPS. A proxy in front of the app takes care of the certificate.

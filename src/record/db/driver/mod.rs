@@ -155,6 +155,15 @@ macro_rules! with_driver {
     };
 }
 
+#[allow(dead_code)]
+fn not_compiled(dialect: Dialect) -> crate::Error {
+    crate::Error::Config(format!(
+        "{0} support is not compiled in; add the `{0}` feature: noolara = {{ version = \"{1}\", features = [\"{0}\"] }}",
+        dialect.as_str(),
+        env!("CARGO_PKG_VERSION"),
+    ))
+}
+
 #[allow(unused_variables)]
 impl Pool {
     pub(super) async fn connect(dialect: Dialect, url: &str, options: &PoolOptions) -> Result<Pool> {
@@ -166,11 +175,21 @@ impl Pool {
             #[cfg(feature = "mysql")]
             Dialect::MySql => Ok(Pool::MySql(mysql::connect(url, options).await?)),
             #[allow(unreachable_patterns)]
-            other => Err(crate::Error::Config(format!(
-                "{0} support is not compiled in; add the `{0}` feature: noolara = {{ version = \"{1}\", features = [\"{0}\"] }}",
-                other.as_str(),
-                env!("CARGO_PKG_VERSION"),
-            ))),
+            other => Err(not_compiled(other)),
+        }
+    }
+
+    /// The same, but it connects when there is something to do.
+    pub(super) fn prepare(dialect: Dialect, url: &str, options: &PoolOptions) -> Result<Pool> {
+        match dialect {
+            #[cfg(feature = "sqlite")]
+            Dialect::Sqlite => Ok(Pool::Sqlite(sqlite::prepare(url, options)?)),
+            #[cfg(feature = "postgres")]
+            Dialect::Postgres => Ok(Pool::Postgres(postgres::prepare(url, options)?)),
+            #[cfg(feature = "mysql")]
+            Dialect::MySql => Ok(Pool::MySql(mysql::prepare(url, options)?)),
+            #[allow(unreachable_patterns)]
+            other => Err(not_compiled(other)),
         }
     }
 

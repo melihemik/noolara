@@ -2,7 +2,7 @@
 
 use super::BoxFuture;
 use super::associations::{count_associated, preload_all, update_parents};
-use super::db::Db;
+use super::db::{Db, RecordEvent};
 use super::dirty::{self, LOCK_VERSION, overwrite};
 use super::encryption::conceal;
 use super::errors::Errors;
@@ -294,7 +294,8 @@ pub trait Record: Model {
         }
     }
 
-    /// Set `updated_at` to the current time, without validations or saving other changes.
+    /// Set `updated_at` to the current time, without validations or saving other changes. The
+    /// callbacks for it are `after_touch`, `after_update_commit` and `after_commit`.
     fn touch(&mut self, db: &Db) -> impl Future<Output = Result<()>> + Send {
         async move { touch(self, db, &[]).await }
     }
@@ -352,6 +353,33 @@ pub trait Record: Model {
             *self = row_of(self, "lock")?.lock().first(db).await?.ok_or_else(|| gone(self))?;
             Ok(())
         }
+    }
+
+    /// Do something with the locked record in a transaction (`with_lock`). What it gets is the
+    /// record as it is now, whatever others have changed in the meantime:
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # #[derive(Model, Clone, Default)] struct Account { id: Id, balance: i64 }
+    /// # impl Model for Account {}
+    /// # async fn demo(db: &Db, account: Account) -> noolara::Result<()> {
+    /// let account = account.with_lock(db, |mut account, tx| async move {
+    ///     account.balance -= 10;
+    ///     account.save(&tx).await?;
+    ///     Ok(account)
+    /// }).await?;
+    /// # Ok(()) }
+    /// ```
+    fn with_lock<F, Fut, T>(mut self, db: &Db, f: F) -> impl Future<Output = Result<T>> + Send
+    where
+        F: FnOnce(Self, Db) -> Fut + Send,
+        Fut: Future<Output = Result<T>> + Send,
+        T: Send,
+    {
+        db.transaction(|tx| async move {
+            self.lock(&tx).await?;
+            f(self, tx).await
+        })
     }
 
     /// Load associations of this record, as [`Query::includes`] does for many:
@@ -675,39 +703,39 @@ fn taken<M: Model>(record: &M, creating: bool, error: Error) -> Error {
     if errors.is_empty() { error } else { Error::RecordInvalid(errors) }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Event {
-    Create,
-    Update,
-    Destroy,
-}
-
 async fn save<M: Model>(record: &mut M, db: &Db, creating: bool) -> Result<()> {
+    if !creating && record.is_destroyed() {
+        return Err(gone(record));
+    }
     let before = record.clone();
-    let (target, mut uploads) = (&mut *record, storage::Uploads::default());
+    let (target, mut uploads, mut is_written) = (&mut *record, storage::Uploads::default(), false);
+    let is_written_now = &mut is_written;
     let work = async {
         // Before the transaction, which would have to wait for it.
         if storage::has_changes(target) {
             storage::upload(target, db, &mut uploads).await?;
         }
-        db.join_transaction(|tx| async move { write(target, &tx, creating).await }).await
+        db.join_transaction(|tx| async move { write(target, &tx, creating, is_written_now).await }).await
     };
     let result = work.await;
     match result {
         Ok(()) | Err(Error::AfterCommit(_)) => {
-            let own = committed(record, db, if creating { Event::Create } else { Event::Update }).await;
+            let own = committed(record, db, if creating { RecordEvent::Create } else { RecordEvent::Update }).await;
             result.and(own)
         }
         Err(error) => {
             uploads.discard().await;
-            *record = before;
+            let after = std::mem::replace(record, before);
+            if is_written {
+                undone(after, db).await;
+            }
             Err(taken(record, creating, error))
         }
     }
 }
 
 /// The part of saving that happens in a transaction.
-async fn write<M: Model>(record: &mut M, db: &Db, creating: bool) -> Result<()> {
+async fn write<M: Model>(record: &mut M, db: &Db, creating: bool, is_written: &mut bool) -> Result<()> {
     record.save_parents(db).await?;
     boxed(record.before_save(db)).await?;
     let (parents, written);
@@ -722,6 +750,7 @@ async fn write<M: Model>(record: &mut M, db: &Db, creating: bool) -> Result<()> 
         written = update(record, db).await?;
     }
     dirty::mark_saved(record, creating);
+    *is_written = true;
     update_parents::<M>(db, &parents, &parent_keys(record), written).await?;
     if record.has_unsaved_associations() {
         record.save_children(db).await?;
@@ -797,6 +826,8 @@ async fn stored_parent_keys<M: Model>(record: &M, db: &Db) -> Result<Option<Vec<
 
 async fn destroy<M: Model>(record: &M, db: &Db) -> Result<()> {
     let row = row_of(record, "destroy")?;
+    let mut is_deleted = false;
+    let is_deleted_now = &mut is_deleted;
     let result = db
         .join_transaction(|tx| async move {
             boxed(record.before_destroy(&tx)).await.map_err(|error| match error {
@@ -815,6 +846,7 @@ async fn destroy<M: Model>(record: &M, db: &Db) -> Result<()> {
             let parents = stored_parent_keys(record, &tx).await?;
             // Somebody else may have deleted it already, and then has taken care of the counters.
             let deleted = row.delete_all(&tx).await? > 0;
+            *is_deleted_now = deleted;
             set_destroyed(record, true);
             if version.is_some() && !deleted {
                 return Err(Error::StaleObject("destroy", M::model_name().to_string()));
@@ -826,9 +858,12 @@ async fn destroy<M: Model>(record: &M, db: &Db) -> Result<()> {
         })
         .await;
     match result {
-        Ok(()) | Err(Error::AfterCommit(_)) => result.and(committed(record, db, Event::Destroy).await),
+        Ok(()) | Err(Error::AfterCommit(_)) => result.and(committed(record, db, RecordEvent::Destroy).await),
         failed => {
             set_destroyed(record, false);
+            if is_deleted {
+                undone(record.clone(), db).await;
+            }
             failed
         }
     }
@@ -849,32 +884,57 @@ async fn touch<M: Model>(record: &mut M, db: &Db, columns: &[&str]) -> Result<()
     let now = now().to_value();
     let changes = own.chain(columns).map(|column| Ok((*column, M::cast(column, now.clone(), false)?)));
     let changes = changes.collect::<Result<Vec<(&str, Value)>>>()?;
-    db.join_transaction(|tx| async move {
-        row.update_all(&tx, &changes).await?;
-        for (column, value) in changes {
-            overwrite(record, column, value)?;
+    let target = &mut *record;
+    let result = db
+        .join_transaction(|tx| async move {
+            row.update_all(&tx, &changes).await?;
+            let before = dirty::stored(target).cloned();
+            for (column, value) in changes {
+                overwrite(target, column, value)?;
+            }
+            if let Some(history) = target.history_mut() {
+                history.touched(before);
+            }
+            boxed(target.after_touch(&tx)).await?;
+            let parents = parent_keys(target);
+            update_parents::<M>(&tx, &parents, &parents, true).await
+        })
+        .await;
+    match result {
+        Ok(()) | Err(Error::AfterCommit(_)) => result.and(committed(record, db, RecordEvent::Update).await),
+        failed => failed,
+    }
+}
+
+/// Run the callbacks for a change that is committed, now or when the surrounding transaction is.
+async fn committed<M: Model>(record: &M, db: &Db, event: RecordEvent) -> Result<()> {
+    if !db.in_transaction() {
+        return after_commit(record, db, event).await.map_err(|error| Error::AfterCommit(Box::new(error)));
+    }
+    db.after_change(record, event, async move |mut record: M, db, event| {
+        let Some(event) = event else { return boxed(record.after_rollback(&db)).await };
+        if let (RecordEvent::Create, Some(history)) = (event, record.history_mut()) {
+            history.set_created();
         }
-        boxed(record.after_touch(&tx)).await?;
-        let parents = parent_keys(record);
-        update_parents::<M>(&tx, &parents, &parents, true).await
+        after_commit(&record, &db, event).await
     })
     .await
 }
 
-/// Run the callbacks for a change that is committed, now or when the surrounding transaction is.
-async fn committed<M: Model>(record: &M, db: &Db, event: Event) -> Result<()> {
-    if db.in_transaction() {
-        let record = record.clone();
-        return db.after_commit(move |db| async move { after_commit(&record, &db, event).await }).await;
-    }
-    after_commit(record, db, event).await.map_err(|error| Error::AfterCommit(Box::new(error)))
-}
-
-async fn after_commit<M: Model>(record: &M, db: &Db, event: Event) -> Result<()> {
+async fn after_commit<M: Model>(record: &M, db: &Db, event: RecordEvent) -> Result<()> {
     match event {
-        Event::Create => boxed(record.after_create_commit(db)).await?,
-        Event::Update => boxed(record.after_update_commit(db)).await?,
-        Event::Destroy => boxed(record.after_destroy_commit(db)).await?,
+        RecordEvent::Create => boxed(record.after_create_commit(db)).await?,
+        RecordEvent::Update => boxed(record.after_update_commit(db)).await?,
+        RecordEvent::Destroy => boxed(record.after_destroy_commit(db)).await?,
     }
     boxed(record.after_commit(db)).await
+}
+
+/// The same for a change that was undone, because something else has failed after it.
+async fn undone<M: Model>(record: M, db: &Db) {
+    if db.in_transaction() {
+        db.after_rollback(async move |db| boxed(record.after_rollback(&db)).await);
+    } else if let Err(e) = boxed(record.after_rollback(db)).await {
+        log::error!("after_rollback of a {} failed: {e}", M::model_name());
+    }
 }

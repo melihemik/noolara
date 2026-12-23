@@ -25,6 +25,8 @@ pub(crate) struct RequestState {
     pub session_id: Option<String>,
     /// Whether the session is a new one from now on.
     pub session_reset: bool,
+    /// When a request of the session has last changed something in a database that has replicas.
+    pub wrote_at: Option<i64>,
     /// Flash messages set by the previous request.
     pub flash_in: Map<String, Value>,
     /// `flash.now` messages for this request only.
@@ -130,7 +132,7 @@ impl Context {
         for map in [&mut s.session, &mut s.flash_in, &mut s.flash_now, &mut s.flash_next] {
             map.clear();
         }
-        (s.session_changed, s.session_id, s.session_reset, s.flash_read) = (false, None, false, false);
+        (s.session_changed, s.session_id, s.session_reset, s.wrote_at, s.flash_read) = (false, None, false, None, false);
         s.cookies_out.clear();
         s.headers_out.clear();
     }
@@ -265,6 +267,11 @@ impl Context {
     /// The database, or an error if the app has none.
     pub fn db(&self) -> Result<&Db> {
         self.app.db()
+    }
+
+    /// Another database than the main one, see [`App::db_of`].
+    pub fn db_of(&self, name: &str) -> Result<&Db> {
+        self.app.db_of(name)
     }
 
     /// The [cache](crate::cache) of the app.

@@ -1,25 +1,108 @@
 //! Database connections for SQLite, PostgreSQL and MySQL: queries with `?` placeholders on
 //! every database, native column types, transactions with savepoints and after-commit hooks.
+//!
+//! # Replicas
+//!
+//! PostgreSQL and MySQL can keep copies of a database on other servers, which follow it with a
+//! little delay. They can answer questions, so that the database itself has less to do:
+//!
+//! ```toml
+//! [database]
+//! url = "postgres://db1.example.com/blog"
+//! replicas = ["postgres://db2.example.com/blog", "postgres://db3.example.com/blog"]
+//! ```
+//!
+//! GET requests ask them. As soon as a request changes something, it asks the database itself, and
+//! so do all requests of the same browser for the next `replica_delay` seconds, which are 2 unless
+//! you change it: whoever has written something wants to see it. Other requests, jobs and
+//! everything in a transaction only use the database itself, which also takes over if no replica
+//! answers.
+//!
+//! [`Db::on_replica`] and [`Db::on_primary`] choose where to ask, for example for a report that
+//! doesn't have to be up to date: `Order::query().sum::<Decimal>(&db.on_replica(), "total")`.
+//!
+//! # Several databases
+//!
+//! An application can have more databases than the one of `[database]`. They have names:
+//!
+//! ```toml
+//! [databases.animals]
+//! url = "postgres://db4.example.com/animals"
+//! pool = 10
+//! ```
+//!
+//! The settings are the same, and those that aren't given are as in `[database]`. Even `url` can be
+//! missing: for `blog_production` it's `blog_production_animals` on the same server, and for
+//! `db/development.sqlite3` the file `db/development_animals.sqlite3`. The environment variable
+//! `ANIMALS_DATABASE_URL` comes before all.
+//!
+//! [`App::db_of`](crate::app::App::db_of) and [`Context::db_of`](crate::controller::Context::db_of)
+//! know the databases by their names. Models work with all of them:
+//!
+//! ```no_run
+//! # use noolara::prelude::*;
+//! # #[derive(Model, Clone, Debug, Default, Serialize)] struct Dog { id: Id, name: String }
+//! # impl Model for Dog {}
+//! # struct CreateDogs;
+//! # impl Migration for CreateDogs { fn version(&self) -> &'static str { "1" } }
+//! async fn index(c: Context) -> Result<Response> {
+//!     let dogs = Dog::query().order("name").all(c.db_of("animals")?).await?;
+//!     c.render("index", context! { dogs })
+//! }
+//!
+//! # fn f(app: Application) -> Application {
+//! app.migrations_of("animals", vec![Box::new(CreateDogs)])
+//! # }
+//! ```
+//!
+//! `cargo run -- generate migration CreateDogs name:string --database=animals` writes such a
+//! migration. The `db:*` commands are about all databases, or only about one with `--database
+//! animals`, and in tests everyone has all of them for themselves. A query, and what it includes,
+//! is about one database only, and so is a transaction. What is known about the files of records
+//! is in the main one, also if the records themselves aren't.
+//!
+//! That's also the way to shards, which have the same tables with the rows of different customers:
+//! `c.db_of(&customer.shard)?`.
+//!
+//! What the framework itself writes can have a database of its own, so that it isn't in the way of
+//! everything else:
+//!
+//! ```toml
+//! [databases.cache]
+//! [databases.queue]
+//!
+//! [cache]
+//! store = "database"
+//! database = "cache"
+//!
+//! [jobs]
+//! adapter = "database"
+//! database = "queue"
+//! ```
 
 mod admin;
 mod dialect;
 mod driver;
 mod introspection;
+mod replicas;
 mod row;
 mod transaction;
 
-pub(crate) use admin::{name_of, numbered};
+pub(crate) use admin::{name_of, numbered, sibling};
 pub use dialect::Dialect;
 pub(crate) use dialect::skip_opaque;
 pub use driver::PoolOptions;
 pub use introspection::{ColumnInfo, ForeignKeyInfo, IndexInfo};
 pub use row::{ExecResult, FromRow, Row};
+pub(crate) use transaction::RecordEvent;
 
 use super::encryption::Encryption;
 use super::value::{FromValue, Value};
 use crate::app::{App, AppInner};
 use crate::error::{Error, Result};
+use crate::support::current;
 use driver::{Command, Pool, Reply};
+use replicas::{Replicas, Role, is_question};
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Instant;
@@ -30,6 +113,8 @@ use transaction::Transaction;
 #[derive(Clone)]
 pub struct Db {
     pool: Pool,
+    replicas: Option<Arc<Replicas>>,
+    role: Role,
     /// The one that this handle belongs to, wherever it is used.
     transaction: Option<Arc<Transaction>>,
     dialect: Dialect,
@@ -100,7 +185,44 @@ impl Db {
     pub async fn connect_with(url: &str, options: PoolOptions) -> Result<Db> {
         let dialect = Dialect::from_url(url)?;
         let pool = Pool::connect(dialect, url, &options).await.map_err(|error| not_connected(error, url))?;
-        Ok(Db { pool, transaction: None, dialect, url: url.into(), log_queries: false, owner: Arc::default() })
+        Ok(Db {
+            pool,
+            replicas: None,
+            role: Role::Automatic,
+            transaction: None,
+            dialect,
+            url: url.into(),
+            log_queries: false,
+            owner: Arc::default(),
+        })
+    }
+
+    /// Let copies of the database answer questions, see [replicas](self#replicas).
+    pub fn with_replicas(mut self, urls: &[impl AsRef<str>], options: &PoolOptions) -> Result<Db> {
+        self.replicas = if urls.is_empty() { None } else { Some(Arc::new(Replicas::new(self.dialect, urls, options)?)) };
+        Ok(self)
+    }
+
+    pub(crate) fn has_replicas(&self) -> bool {
+        self.replicas.is_some()
+    }
+
+    /// A handle that asks the replicas, if there are any, wherever it's used
+    /// (`connected_to(role: :reading)`). It can't change anything, also if there are none.
+    pub fn on_replica(&self) -> Db {
+        Db { role: Role::Replica, ..self.clone() }
+    }
+
+    /// A handle that asks the database itself and never a replica, for what has to be up to date
+    /// (`connected_to(role: :writing)`).
+    pub fn on_primary(&self) -> Db {
+        Db { role: Role::Primary, ..self.clone() }
+    }
+
+    /// The same, for the framework's own tables: after a change in them a request may still ask
+    /// replicas about others.
+    pub(crate) fn unnoticed(&self) -> Db {
+        Db { role: Role::Unnoticed, ..self.clone() }
     }
 
     /// A fresh in-memory SQLite database (great for tests).
@@ -120,6 +242,11 @@ impl Db {
 
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// Whether both handles are for the same database.
+    pub(crate) fn is_same(&self, other: &Db) -> bool {
+        Arc::ptr_eq(&self.url, &other.url)
     }
 
     /// The app that was built with this database, if there is one. If there are several, it's the
@@ -159,18 +286,37 @@ impl Db {
     /// Close the pool.
     pub async fn close(&self) {
         self.pool.close().await;
+        if let Some(replicas) = &self.replicas {
+            replicas.close().await;
+        }
     }
 
-    fn log(&self, sql: &str, params: &[Value], started: Instant, error: Option<&Error>) {
+    fn log(&self, sql: &str, params: &[Value], started: Instant, was_replica: bool, error: Option<&Error>) {
         if !self.log_queries {
             return;
         }
         let ms = started.elapsed().as_secs_f64() * 1000.0;
+        let replica = if was_replica { ", replica" } else { "" };
         let params = params.iter().map(loggable).collect::<Vec<_>>().join(", ");
         match error {
-            None => log::debug!("  SQL ({ms:.1}ms)  {sql}  [{params}]"),
-            Some(e) => log::debug!("  SQL ({ms:.1}ms)  {sql}  [{params}]\n  {e}"),
+            None => log::debug!("  SQL ({ms:.1}ms{replica})  {sql}  [{params}]"),
+            Some(e) => log::debug!("  SQL ({ms:.1}ms{replica})  {sql}  [{params}]\n  {e}"),
         }
+    }
+
+    /// The replicas, if they are to answer this.
+    fn replicas_for(&self, command: Command, sql: &str) -> Result<Option<&Replicas>> {
+        if self.replicas.is_none() && self.role != Role::Replica {
+            return Ok(None);
+        }
+        let is_question = is_question(command, sql);
+        match self.role {
+            Role::Replica if !is_question => return Err(Error::msg(format!("a handle from `on_replica` can't change anything: {sql}"))),
+            Role::Automatic | Role::Primary if !is_question => current::note_change(),
+            _ => {}
+        }
+        let asks_replica = self.role == Role::Replica || self.role == Role::Automatic && current::may_ask_replicas();
+        Ok(self.replicas.as_deref().filter(|_| is_question && asks_replica))
     }
 
     /// The one way to the database: every statement passes through here. In a box, because the
@@ -192,13 +338,20 @@ impl Db {
             }
         };
         let started = Instant::now();
-        let result = match self.open_transaction() {
-            None => self.pool.run(command, &prepared, &values).await,
-            Some(transaction) => transaction.run(command, &prepared, &values).await,
+        let (transaction, replicas) = (self.open_transaction(), self.replicas_for(command, sql)?);
+        let answer = match replicas.filter(|_| transaction.is_none()) {
+            Some(replicas) => replicas.ask(command, &prepared, &values).await,
+            None => None,
+        };
+        let was_replica = answer.is_some();
+        let result = match (answer, transaction) {
+            (Some(answer), _) => answer,
+            (None, Some(transaction)) => transaction.run(command, &prepared, &values).await,
+            (None, None) => self.pool.run(command, &prepared, &values).await,
         };
         let result = result.map_err(|e| e.in_statement(sql));
-        crate::support::current::count_query(started.elapsed());
-        self.log(sql, params, started, result.as_ref().err());
+        current::count_query(started.elapsed());
+        self.log(sql, params, started, was_replica, result.as_ref().err());
         result
     }
 

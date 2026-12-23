@@ -10,12 +10,23 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 pub async fn connect(url: &str, options: &PoolOptions) -> Result<SqlitePool> {
+    let (pool, connect) = settings(url, options)?;
+    Ok(pool.connect_with(connect).await?)
+}
+
+/// A pool that connects when there is something to do.
+pub fn prepare(url: &str, options: &PoolOptions) -> Result<SqlitePool> {
+    let (pool, connect) = settings(url, options)?;
+    Ok(pool.connect_lazy_with(connect))
+}
+
+fn settings(url: &str, options: &PoolOptions) -> Result<(sqlx::sqlite::SqlitePoolOptions, SqliteConnectOptions)> {
     let in_memory = crate::record::db::is_sqlite_memory(url);
     let mut connect = SqliteConnectOptions::from_str(url)?.foreign_keys(options.foreign_keys).busy_timeout(options.acquire_timeout);
     if in_memory {
         // The database lives as long as its only connection.
         let pool = pool_options::<Sqlite>(options).max_connections(1).min_connections(1).idle_timeout(None).max_lifetime(None);
-        return Ok(pool.connect_with(connect).await?);
+        return Ok((pool, connect));
     }
     if !url.contains("mode=ro") && !url.contains("immutable=") {
         // Readers don't block the writer with a write-ahead log.
@@ -29,7 +40,7 @@ pub async fn connect(url: &str, options: &PoolOptions) -> Result<SqlitePool> {
             }
         }
     }
-    Ok(pool_options::<Sqlite>(options).connect_with(connect).await?)
+    Ok((pool_options::<Sqlite>(options), connect))
 }
 
 fn query<'q>(sql: &'q str, params: &'q [Value]) -> sqlx::query::Query<'q, Sqlite, SqliteArguments<'q>> {

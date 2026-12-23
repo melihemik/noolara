@@ -1,5 +1,6 @@
 //! Putting an application together.
 
+use super::databases::{Databases, Migrations, PRIMARY, migrator};
 use super::hosts::AllowedHosts;
 use super::{App, AppInner, Assets, ImportMap, Middleware, Next, SeedFn};
 use crate::cache::{Cache, CacheStore};
@@ -26,7 +27,7 @@ use tokio::sync::watch;
 pub struct Application {
     config: Box<Config>,
     router: Router,
-    migrations: Vec<Box<dyn Migration>>,
+    migrations: Migrations,
     seeds: Option<SeedFn>,
     middleware: Vec<Middleware>,
     extensions: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
@@ -42,7 +43,7 @@ pub struct Application {
     storage: crate::storage::Registered,
     caches: HashMap<String, Cache>,
     tasks: Vec<Task>,
-    db: Option<Db>,
+    databases: Databases,
 }
 
 /// A command of the application's own, see [`Application::task`].
@@ -63,7 +64,7 @@ impl Application {
         Application {
             config: config.into(),
             router: Router::new(),
-            migrations: Vec::new(),
+            migrations: Migrations::new(),
             seeds: None,
             middleware: Vec::new(),
             extensions: HashMap::new(),
@@ -78,7 +79,7 @@ impl Application {
             storage: Default::default(),
             caches: HashMap::new(),
             tasks: Vec::new(),
-            db: None,
+            databases: Databases::default(),
         }
     }
 
@@ -99,8 +100,14 @@ impl Application {
     }
 
     /// Register the app's migrations (`db/migrate`).
-    pub fn migrations(mut self, migrations: Vec<Box<dyn Migration>>) -> Self {
-        self.migrations.extend(migrations);
+    pub fn migrations(self, migrations: Vec<Box<dyn Migration>>) -> Self {
+        self.migrations_of(PRIMARY, migrations)
+    }
+
+    /// Migrations for another database than the main one, by the name that it has in the
+    /// settings, see [several databases](crate::record::db#several-databases).
+    pub fn migrations_of(mut self, database: &str, migrations: Vec<Box<dyn Migration>>) -> Self {
+        self.migrations.entry(database.into()).or_default().extend(migrations);
         self
     }
 
@@ -343,19 +350,25 @@ impl Application {
     }
 
     /// Use an existing database handle instead of connecting to `database.url`.
-    pub fn database(mut self, db: Db) -> Self {
-        self.db = Some(db);
+    pub fn database(self, db: Db) -> Self {
+        self.database_of(PRIMARY, db)
+    }
+
+    /// Use an existing handle for [another database](crate::record::db#several-databases) than
+    /// the main one. It doesn't have to be in the settings.
+    pub fn database_of(mut self, name: &str, db: Db) -> Self {
+        self.databases.insert(name, db);
         self
     }
 
-    /// Whether there is one from [`Application::database`].
-    pub(crate) fn has_database(&self) -> bool {
-        self.db.is_some()
+    /// Whether there is one of this name that doesn't come from the settings.
+    pub(crate) fn has_database(&self, name: &str) -> bool {
+        self.databases.has(name)
     }
 
-    /// The migrations, for a database that isn't the one of the app.
-    pub(crate) fn migrator<'a>(&'a self, db: &'a Db) -> Migrator<'a> {
-        super::migrator(db, &self.migrations)
+    /// The migrations of a database, for one that isn't the one of the app.
+    pub(crate) fn migrator_of<'a>(&'a self, name: &str, db: &'a Db) -> Migrator<'a> {
+        migrator(&self.config, name, db, &self.migrations)
     }
 
     /// Connect services and compile routes.
@@ -378,16 +391,13 @@ impl Application {
             super::errors::watch_panics();
         }
 
-        let db = match self.db {
-            Some(db) => Some(db),
-            None if !config.database.url.is_empty() => {
-                let db = Db::connect_with(&config.database.url, config.database.pool_options()).await?;
-                Some(db.with_query_logging(config.database.log_queries))
-            }
-            None => None,
-        };
-
-        if config.cable.adapter == crate::cable::Adapter::Database && db.is_none() {
+        let databases = self.databases.connect(&config).await?;
+        // Those that the settings speak of have to be there.
+        let users = [&config.jobs.database, &config.cable.database, &config.cache.database];
+        for name in users.into_iter().flatten().chain(self.migrations.keys().filter(|name| *name != PRIMARY)) {
+            databases.get(Some(name))?;
+        }
+        if config.cable.adapter == crate::cable::Adapter::Database && databases.get(config.cable.database.as_deref()).is_err() {
             return Err(Error::Config("cable.adapter = \"database\" needs a database: set database.url".into()));
         }
 
@@ -403,9 +413,9 @@ impl Application {
         let i18n = Arc::new(i18n);
 
         let assets = Arc::new(Assets::new(&config));
-        let cache = Cache::configured(&config, db.as_ref(), &self.caches)?;
+        let cache = Cache::configured(&config, databases.get(config.cache.database.as_deref()).ok(), &self.caches)?;
         let kept = cache.or_memory();
-        let sessions = super::session::open_store(config.session.store, &kept, db.as_ref())?;
+        let sessions = super::session::open_store(config.session.store, &kept, databases.primary())?;
         let keys = KeyGenerator::new(&config.secret_key_base);
         let services = Services {
             routes: routes.clone(),
@@ -448,12 +458,13 @@ impl Application {
             storage: storage.of_app(app.clone()),
             ending: watch::channel(false).0,
             clock: Clock::default(),
-            db,
+            databases,
             config: *config,
         }));
-        if let Some(db) = app.database() {
+        let encryption = app.config().encryption.keys()?;
+        for (_, db) in app.databases().all() {
             db.set_app(app.downgrade());
-            if let Some(encryption) = app.config().encryption.keys()? {
+            if let Some(encryption) = encryption.clone() {
                 db.encrypt_with(encryption);
             }
         }

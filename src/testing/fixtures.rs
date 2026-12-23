@@ -1,5 +1,8 @@
 //! Records for tests, from YAML files (`ActiveRecord::FixtureSet`).
 
+use crate::app::App;
+use crate::app::databases::PRIMARY;
+use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::record::db::{ColumnInfo, Db, Dialect, ForeignKeyInfo};
 use crate::record::{ColumnType, FromValue, Model, Query, Record, Value};
@@ -8,8 +11,9 @@ use crate::support::time::{now, today};
 use crate::support::{pluralize, similar, singularize, tableize};
 use minijinja::value::Kwargs;
 use serde_yaml::Value as Yaml;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The records of `tests/fixtures`: what they are called there, and their keys.
 ///
@@ -50,10 +54,17 @@ use std::path::{Path, PathBuf};
 ///   what it has with `<<: *DEFAULTS`.
 /// * `tests/fixtures/admin/users.yml` is for the table `admin_users`. Files in
 ///   `tests/fixtures/files` are your own.
+/// * If there is [another database](crate::record::db#several-databases) called `animals`,
+///   `tests/fixtures/animals/dogs.yml` is for its table `dogs`.
 #[derive(Debug, Clone, Default)]
 pub struct Fixtures {
-    tables: HashMap<String, Labels>,
+    /// By the name of the database.
+    databases: BTreeMap<String, Arc<Tables>>,
 }
+
+/// The labels of all tables in a database that got records.
+#[derive(Debug, Default)]
+pub(super) struct Tables(HashMap<String, Labels>);
 
 /// The labels of a table in their order, with the keys of the records. Tables without a primary
 /// key of one column have none.
@@ -113,16 +124,16 @@ struct Fixture {
     fields: Vec<(String, Yaml)>,
 }
 
-/// All files of a directory and those below it.
-fn read_all(dir: &Path) -> Result<Vec<File>> {
-    fn collect(dir: &Path, prefix: &str, files: &mut Vec<(PathBuf, String)>) -> std::io::Result<()> {
+/// All files of a directory and those below it, except for some directories in it.
+fn read_all(dir: &Path, others: &[&str]) -> Result<Vec<File>> {
+    fn collect(dir: &Path, others: &[&str], prefix: &str, files: &mut Vec<(PathBuf, String)>) -> std::io::Result<()> {
         for entry in std::fs::read_dir(dir)? {
             let path = entry?.path();
             let name = path.file_stem().unwrap_or_default().to_string_lossy();
             let is_yaml = path.extension().is_some_and(|extension| extension == "yml" || extension == "yaml");
             if path.is_dir() {
-                if !(prefix.is_empty() && name == "files") {
-                    collect(&path, &format!("{prefix}{name}_"), files)?;
+                if !others.contains(&&*name) {
+                    collect(&path, &[], &format!("{prefix}{name}_"), files)?;
                 }
             } else if is_yaml {
                 files.push((path.clone(), format!("{prefix}{name}")));
@@ -131,7 +142,7 @@ fn read_all(dir: &Path) -> Result<Vec<File>> {
         Ok(())
     }
     let mut files = Vec::new();
-    collect(dir, "", &mut files).map_err(|e| Error::msg(format!("{}: {e}", dir.display())))?;
+    collect(dir, others, "", &mut files).map_err(|e| Error::msg(format!("{}: {e}", dir.display())))?;
     files.sort();
     files.into_iter().map(|(path, table)| read(&path).map(|records| File { path, table, records })).collect()
 }
@@ -293,7 +304,7 @@ impl Table {
     }
 
     /// The columns of a record, and what other tables are to say about it.
-    fn row(&self, fixture: &Fixture, key: &Value, all: &Fixtures) -> Result<(Row, Vec<(Link, Row)>)> {
+    fn row(&self, fixture: &Fixture, key: &Value, all: &Tables) -> Result<(Row, Vec<(Link, Row)>)> {
         let (mut row, mut others) = (Row::new(), Vec::new());
         if let Some((column, _)) = self.key() {
             row.push((column.name.clone(), key.clone()));
@@ -394,14 +405,14 @@ struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
-    fn of(tables: &'a [Table], index: usize, all: &Fixtures) -> Result<(Plan<'a>, Vec<(Link, Row)>)> {
+    fn of(tables: &'a [Table], index: usize, all: &Tables) -> Result<(Plan<'a>, Vec<(Link, Row)>)> {
         let table = &tables[index];
         let comes_later = |name: &str| tables[index..].iter().any(|table| table.name == name);
         let is_optional = |name: &str| table.columns.iter().any(|(column, _)| column.name == name && column.null);
         let references = table.foreign_keys.iter().filter(|key| comes_later(&key.to_table) && is_optional(&key.column));
         let late = references.map(|key| key.column.clone()).collect();
         let (mut rows, mut links) = (Vec::with_capacity(table.fixtures.len()), Vec::new());
-        for (fixture, (_, key)) in table.fixtures.iter().zip(&all.tables[&table.name].keys) {
+        for (fixture, (_, key)) in table.fixtures.iter().zip(&all.0[&table.name].keys) {
             let (row, others) = table.row(fixture, key, all)?;
             rows.push(row);
             links.extend(others);
@@ -447,14 +458,13 @@ impl<'a> Plan<'a> {
 
 /// Put records in place of what the tables have. All mistakes in the files are found before
 /// anything changes.
-async fn replace(db: Db, files: Vec<File>) -> Result<Fixtures> {
+async fn replace(db: Db, files: Vec<File>) -> Result<Tables> {
     let mut tables = Vec::with_capacity(files.len());
     for file in files {
         tables.push(Table::find(&db, file).await?);
     }
     let tables = parents_first(tables);
-    let labels = tables.iter().map(|table| Ok((table.name.clone(), table.labels()?))).collect::<Result<_>>()?;
-    let all = Fixtures { tables: labels };
+    let all = Tables(tables.iter().map(|table| Ok((table.name.clone(), table.labels()?))).collect::<Result<_>>()?);
     let (mut plans, mut links) = (Vec::with_capacity(tables.len()), Vec::new());
     for index in 0..tables.len() {
         let (plan, others) = Plan::of(&tables, index, &all)?;
@@ -507,27 +517,69 @@ async fn count_on(db: &Db, table: &Table) -> Result<()> {
     db.fetch_all(&sql, &[name.as_str().into(), column.name.as_str().into()]).await.map(|_| ())
 }
 
-impl Fixtures {
-    /// Read the files of a directory and put their records into the database, in place of all that
-    /// is in these tables.
-    pub async fn load(db: &Db, dir: impl AsRef<Path>) -> Result<Fixtures> {
-        let files = read_all(dir.as_ref())?;
+impl Tables {
+    pub async fn load(db: &Db, dir: &Path, others: &[&str]) -> Result<Tables> {
+        let files = read_all(dir, others)?;
         if files.is_empty() {
-            return Ok(Fixtures::default());
+            return Ok(Tables::default());
         }
         Box::pin(db.transaction(|db| replace(db, files))).await
     }
 
     /// The key of the record that a label in a file stands for.
     fn key(&self, table: &str, label: &str, ty: &ColumnType) -> Result<Value> {
-        self.tables.get(table).map_or_else(|| Ok(identify_as(label, ty)), |labels| labels.key(label).cloned())
+        self.0.get(table).map_or_else(|| Ok(identify_as(label, ty)), |labels| labels.key(label).cloned())
+    }
+}
+
+impl Fixtures {
+    /// Read the files of a directory and put their records into the database, in place of all that
+    /// is in these tables.
+    pub async fn load(db: &Db, dir: impl AsRef<Path>) -> Result<Fixtures> {
+        let mut fixtures = Fixtures::default();
+        fixtures.insert(PRIMARY, Tables::load(db, dir.as_ref(), &["files"]).await?.into());
+        Ok(fixtures)
+    }
+
+    /// Fill all databases of an application from `tests/fixtures`.
+    pub(crate) async fn load_all(app: &App) -> Result<Fixtures> {
+        let mut fixtures = Fixtures::default();
+        for (name, db) in app.databases().all() {
+            fixtures.insert(name, Self::load_for(app.config(), name, db).await?);
+        }
+        Ok(fixtures)
+    }
+
+    /// The part of `tests/fixtures` that is for this database.
+    pub(super) async fn load_for(config: &Config, name: &str, db: &Db) -> Result<Arc<Tables>> {
+        let dir = config.path("tests/fixtures");
+        let dir = if name == PRIMARY { dir } else { dir.join(name) };
+        if !dir.is_dir() {
+            return Ok(Arc::default());
+        }
+        let others: Vec<&str> = config.databases.keys().map(String::as_str).chain(["files"]).collect();
+        Tables::load(db, &dir, if name == PRIMARY { &others } else { &[] }).await.map(Arc::new)
+    }
+
+    pub(super) fn insert(&mut self, database: &str, tables: Arc<Tables>) {
+        self.databases.insert(database.into(), tables);
+    }
+
+    /// The database with this table, and its labels.
+    fn labels(&self, table: &str) -> Result<(&str, &Labels)> {
+        let primary = self.databases.get_key_value(PRIMARY).into_iter();
+        let mut places = primary.chain(&self.databases).filter_map(|(name, tables)| Some((name.as_str(), tables.0.get(table)?)));
+        places.next().ok_or_else(|| Error::msg(format!("there are no fixtures for `{table}` (as in tests/fixtures/{table}.yml)")))
+    }
+
+    /// The name of the database that a record is in.
+    pub(super) fn database_of<M: Model>(&self) -> Result<&str> {
+        Ok(self.labels(M::table_name())?.0)
     }
 
     /// The key of a record: `fixtures.id::<Post>("first")?`.
     pub fn id<M: Model>(&self, label: &str) -> Result<M::Key> {
-        let table = M::table_name();
-        let missing = || Error::msg(format!("there are no fixtures for `{table}` (as in tests/fixtures/{table}.yml)"));
-        let labels = self.tables.get(table).ok_or_else(missing)?;
+        let (_, labels) = self.labels(M::table_name())?;
         M::Key::from_value(labels.key(label)?.clone())
     }
 
@@ -537,8 +589,12 @@ impl Fixtures {
     }
 
     /// The tables that got records, and how many.
-    pub fn counts(&self) -> Vec<(&str, usize)> {
-        let mut counts: Vec<(&str, usize)> = self.tables.iter().map(|(table, labels)| (table.as_str(), labels.keys.len())).collect();
+    pub fn counts(&self) -> Vec<(String, usize)> {
+        let mut counts = Vec::new();
+        for (database, tables) in &self.databases {
+            let place = if database == PRIMARY { String::new() } else { format!("{database}/") };
+            counts.extend(tables.0.iter().map(|(table, labels)| (format!("{place}{table}"), labels.keys.len())));
+        }
         counts.sort();
         counts
     }

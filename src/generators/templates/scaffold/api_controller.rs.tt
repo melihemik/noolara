@@ -8,7 +8,7 @@ impl Controller for <%= controller %> {}
 impl Resource for <%= controller %> {
     /// GET <%= url %>
     async fn index(c: Context) -> Result<Response> {
-        c.json(&<%= class %>::query()<% if files %>.includes("<%= files %>")<% endif %>.order_desc("<%= "created_at" if has_uuids else "id" %>").all(c.db()?).await?)
+        c.json(&<%= class %>::query()<% if files %>.includes("<%= files %>")<% endif %>.order_desc("<%= "created_at" if has_uuids else "id" %>").all(<%= db %>).await?)
     }
 
     /// GET <%= url %>/1
@@ -19,7 +19,7 @@ impl Resource for <%= controller %> {
     /// POST <%= url %>. If something is wrong, the answer is 422 with the errors.
     async fn create(c: Context) -> Result<Response> {
         let mut <%= one %> = <%= class %>::new_from(&<%= one %>_params(&c)?)?;
-        <%= one %>.save(c.db()?).await?;
+        <%= one %>.save(<%= db %>).await?;
         let location = c.url_for("<%= route %>", &[&<%= one %>.to_param()])?;
         Ok(c.json(&<%= one %>)?.with_status(201).with_header("location", location))
     }
@@ -27,13 +27,13 @@ impl Resource for <%= controller %> {
     /// PATCH <%= url %>/1
     async fn update(c: Context) -> Result<Response> {
         let mut <%= one %> = find_<%= one %>(&c).await?;
-        <%= one %>.update(c.db()?, &<%= one %>_params(&c)?).await?;
+        <%= one %>.update(<%= db %>, &<%= one %>_params(&c)?).await?;
         c.json(&<%= one %>)
     }
 
     /// DELETE <%= url %>/1
     async fn destroy(c: Context) -> Result<Response> {
-        find_<%= one %>(&c).await?.destroy(c.db()?).await?;
+        find_<%= one %>(&c).await?.destroy(<%= db %>).await?;
         Ok(Response::no_content())
     }
 }
@@ -41,9 +41,9 @@ impl Resource for <%= controller %> {
 /// The <%= lower %> that the address is about.
 async fn find_<%= one %>(c: &Context) -> Result<<%= class %>> {
 <% if files %>
-    <%= class %>::query().includes("<%= files %>").find(c.db()?, c.id<% if has_uuids %>_as::<Uuid><% endif %>()?).await
+    <%= class %>::query().includes("<%= files %>").find(<%= db %>, c.id<% if has_uuids %>_as::<Uuid><% endif %>()?).await
 <% else %>
-    <%= class %>::find(c.db()?, c.id<% if has_uuids %>_as::<Uuid><% endif %>()?).await
+    <%= class %>::find(<%= db %>, c.id<% if has_uuids %>_as::<Uuid><% endif %>()?).await
 <% endif %>
 }
 

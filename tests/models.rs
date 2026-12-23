@@ -659,6 +659,9 @@ impl Model for Booking {
         assert!(!db.in_transaction());
         self.step("after_commit")
     }
+    async fn after_rollback(&self, _db: &Db) -> Result<()> {
+        self.step("after_rollback")
+    }
 }
 
 #[derive(Model, Debug, Clone, Default, Serialize)]
@@ -923,9 +926,11 @@ async fn callbacks_in_order() {
     ada.save(&db).await.unwrap();
     let updated = "before_validation update valid before_save before_update after_update after_save after_update_commit after_commit";
     assert_eq!(ada.notes().join(" "), updated);
+    assert_eq!(ada.saved_change_to("seats").unwrap().to, Value::Int(4));
     ada.touch(&db).await.unwrap();
     ada.update_column(&db, "seats", 2).await.unwrap();
-    assert_eq!(ada.notes().join(" "), "after_touch");
+    assert_eq!(ada.notes().join(" "), "after_touch after_update_commit after_commit");
+    assert_eq!(ada.saved_changes(), [], "that was the last save");
 
     // In a transaction, the last ones wait until it is committed.
     let mut bob = booking("Bob");
@@ -950,14 +955,17 @@ async fn callbacks_in_order() {
             }
         })
         .await;
-    assert!(undone.is_err() && !bob.notes().join(" ").contains("commit"));
+    assert!(undone.is_err());
+    let steps = bob.notes().join(" ");
+    assert!(steps.ends_with("after_save after_rollback") && !steps.contains("commit"), "{steps}");
 
     // An error stops everything and leaves the record as it was.
     for step in ["before_save", "before_create", "after_create", "after_save"] {
         let mut guest = booking(step);
         assert_eq!(guest.save(&db).await.unwrap_err().to_string(), format!("no {step}"));
         assert!(guest.is_new_record() && guest.id.is_none(), "{step}");
-        assert_eq!(guest.notes().last().map(String::as_str), Some(step));
+        let last = if step.starts_with("before") { step } else { "after_rollback" };
+        assert_eq!(guest.notes().last().map(String::as_str), Some(last));
     }
     assert_eq!(Booking::count(&db).await.unwrap(), 2);
     // Except after the commit: it is saved then.
@@ -971,6 +979,119 @@ async fn callbacks_in_order() {
     ada.destroy(&db).await.unwrap();
     assert_eq!(ada.notes().join(" "), "before_destroy after_destroy after_destroy_commit after_commit");
     assert!(!Booking::exists(&db, ada.id.unwrap()).await.unwrap());
+}
+
+/// Whoever hears about a record after the transaction hears about it once.
+#[tokio::test]
+async fn one_callback_for_each_record() {
+    let db = shop("m_one_callback").await;
+    let steps = |all: Vec<String>| {
+        all.into_iter().filter(|step| step.contains("commit") || step.contains("rollback")).collect::<Vec<_>>().join(" ")
+    };
+    let mut ada = booking("Ada");
+    db.transaction(|tx| {
+        let ada = &mut ada;
+        async move {
+            ada.save(&tx).await?;
+            ada.seats = 3;
+            ada.save(&tx).await?;
+            // Another copy, which shares the notes.
+            let mut copy = Booking::find(&tx, ada.id.required()?).await?;
+            copy.log = ada.log.clone();
+            copy.seats = 4;
+            copy.save(&tx).await?;
+            // What a part has done that was undone is something else.
+            let undone: Result<()> = tx
+                .transaction(|inner| async move {
+                    copy.seats = 5;
+                    copy.save(&inner).await?;
+                    Err(Error::msg("only this"))
+                })
+                .await;
+            assert!(undone.is_err() && ada.notes().ends_with(&["after_rollback".to_string()]));
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(steps(ada.notes()), "after_create_commit after_commit");
+
+    // Whatever has happened to it before, now it's gone.
+    let mut eve = booking("Eve");
+    db.transaction(|tx| {
+        let eve = &mut eve;
+        async move {
+            eve.save(&tx).await?;
+            let mut copy = eve.clone();
+            eve.destroy(&tx).await?;
+            assert!(matches!(copy.save(&tx).await, Err(Error::RecordNotFound(_))));
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(steps(eve.notes()), "after_destroy_commit after_commit");
+
+    // Destroying can be undone as well.
+    let failed = db
+        .transaction(|tx| {
+            let ada = &ada;
+            async move {
+                ada.destroy(&tx).await?;
+                Err::<(), _>(Error::msg("no"))
+            }
+        })
+        .await;
+    assert!(failed.is_err());
+    assert_eq!(steps(ada.notes()), "after_rollback");
+    assert!(Booking::exists(&db, ada.id.unwrap()).await.unwrap());
+
+    // Something that isn't about a record.
+    let (heard, outside) = (Arc::new(Mutex::new(Vec::new())), db.clone());
+    for fails in [true, false] {
+        let heard = heard.clone();
+        let done = db.transaction(|tx| async move {
+            let (a, b) = (heard.clone(), heard);
+            tx.after_commit(async move |_| {
+                a.lock().unwrap().push("kept");
+                Ok(())
+            })
+            .await?;
+            tx.after_rollback(async move |db| {
+                assert!(!db.in_transaction());
+                b.lock().unwrap().push("undone");
+                Err(Error::msg("this doesn't matter anymore"))
+            });
+            if fails { Err(Error::msg("no")) } else { Ok(()) }
+        });
+        assert_eq!(done.await.map_err(|e| e.to_string()), if fails { Err("no".to_string()) } else { Ok(()) });
+    }
+    outside.after_rollback(async |_| panic!("there is nothing to undo"));
+    assert_eq!(*heard.lock().unwrap(), ["undone", "kept"]);
+}
+
+#[tokio::test]
+async fn records_that_are_locked() {
+    let db = shop("m_with_lock").await;
+    let pen = Product::create(&db, product("Pen", "P-1")).await.unwrap();
+    let sell = async || {
+        let sold = pen.clone().with_lock(&db, |mut pen, tx| async move {
+            assert!(tx.in_transaction());
+            pen.price += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            pen.save(&tx).await?;
+            Ok(pen.price)
+        });
+        sold.await.unwrap()
+    };
+    let (a, b, c) = tokio::join!(sell(), sell(), sell());
+    let mut prices = [a, b, c].map(|price| price - pen.price);
+    prices.sort();
+    assert_eq!(prices, [1, 2, 3]);
+    let refused: Result<()> = pen.clone().with_lock(&db, |_, _| async { Err(Error::msg("no")) }).await;
+    assert_eq!(refused.unwrap_err().to_string(), "no");
+    pen.delete(&db).await.unwrap();
+    assert!(matches!(pen.with_lock(&db, |_, _| async { Ok(()) }).await, Err(Error::RecordNotFound(_))));
 }
 
 #[tokio::test]

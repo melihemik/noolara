@@ -11,11 +11,17 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub async fn connect(url: &str, options: &PoolOptions) -> Result<PgPool> {
-    let mut connect = PgConnectOptions::from_str(url)?;
-    if connect.get_application_name().is_none() {
-        connect = connect.application_name("noolara");
-    }
-    connect_server::<Postgres>(options, connect).await
+    connect_server::<Postgres>(options, settings(url)?).await
+}
+
+/// A pool that connects when there is something to do.
+pub fn prepare(url: &str, options: &PoolOptions) -> Result<PgPool> {
+    Ok(pool_options::<Postgres>(options).connect_lazy_with(settings(url)?))
+}
+
+fn settings(url: &str) -> Result<PgConnectOptions> {
+    let connect = PgConnectOptions::from_str(url)?;
+    Ok(if connect.get_application_name().is_none() { connect.application_name("noolara") } else { connect })
 }
 
 fn query<'q>(sql: &'q str, params: &'q [Value]) -> sqlx::query::Query<'q, Postgres, PgArguments> {

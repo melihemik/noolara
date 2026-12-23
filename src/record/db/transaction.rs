@@ -7,20 +7,71 @@
 use super::Db;
 use super::driver::{Command, Reply, Tx};
 use crate::error::{Error, Result};
-use crate::record::{BoxFuture, Value};
+use crate::record::key::LookupKey;
+use crate::record::{BoxFuture, ModelSchema, Value};
+use std::any::TypeId;
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::OwnedMutexGuard;
 
-type Hook = Box<dyn FnOnce(Db) -> BoxFuture<'static, Result<()>> + Send>;
+type Work<T> = Box<dyn FnOnce(Db, T) -> BoxFuture<'static, Result<()>> + Send>;
+
+/// Work to do once a transaction is over.
+enum Hook {
+    Committed(Work<()>),
+    Undone(Work<()>),
+    Record(RecordHook),
+}
+
+/// The callbacks of a record that was saved or destroyed.
+struct RecordHook {
+    model: TypeId,
+    key: LookupKey,
+    event: RecordEvent,
+    /// Gets what has happened to the record, or nothing if that was undone.
+    work: Work<Option<RecordEvent>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum RecordEvent {
+    Create,
+    Update,
+    Destroy,
+}
+
+/// The callbacks of a record run only once, for all that the transaction has done to it.
+fn merged(hooks: Vec<Hook>) -> Vec<Hook> {
+    use RecordEvent::*;
+    let mut places: HashMap<(TypeId, LookupKey), usize> = HashMap::new();
+    let mut merged: Vec<Hook> = Vec::new();
+    for hook in hooks {
+        if let Hook::Record(new) = &hook {
+            let place = *places.entry((new.model, new.key.clone())).or_insert(merged.len());
+            if let Some(Hook::Record(earlier)) = merged.get_mut(place) {
+                let event = match (earlier.event, new.event) {
+                    // Somebody has changed a copy that doesn't know about it.
+                    (Destroy, Update) => continue,
+                    (Create, Update) => Create,
+                    (_, last) => last,
+                };
+                if let Hook::Record(new) = hook {
+                    *earlier = RecordHook { event, ..new };
+                }
+                continue;
+            }
+        }
+        merged.push(hook);
+    }
+    merged
+}
 
 /// An open transaction.
 pub(super) struct Transaction {
     /// Gone once the transaction is finished.
     connection: Arc<tokio::sync::Mutex<Option<Connection>>>,
-    /// Work to do once everything is committed.
     hooks: Mutex<Vec<Hook>>,
     /// See [`Db::rehearse`]. Nobody is supposed to notice it: to all others, there is no transaction.
     is_rehearsal: bool,
@@ -221,17 +272,22 @@ impl Db {
         }
         let transaction = Arc::new(Transaction::begin(self, false).await?);
         let result = self.inside(&transaction, async { f(self.belonging_to(&transaction)).await }).await;
-        let value = match result {
-            Ok(value) => value,
+        let result = match result {
+            Ok(value) => transaction.finish(true).await.map(|_| value),
             Err(e) => {
                 transaction.undo().await;
-                return Err(e);
+                Err(e)
             }
         };
-        transaction.finish(true).await?;
         let hooks = std::mem::take(&mut *transaction.hooks());
-        self.run_hooks(hooks).await?;
-        Ok(value)
+        match result {
+            Ok(value) => self.run_hooks(hooks, true).await.map(|_| value),
+            Err(e) => {
+                // This is more important than what else goes wrong.
+                let _ = self.run_hooks(hooks, false).await;
+                Err(e)
+            }
+        }
     }
 
     fn belonging_to(&self, transaction: &Arc<Transaction>) -> Db {
@@ -246,11 +302,20 @@ impl Db {
         let (name, earlier) = (savepoint_name(), transaction.hooks().len());
         self.execute_batch(&format!("SAVEPOINT {name}")).await?;
         let result = self.inside(transaction, async { f(self.belonging_to(transaction)).await }).await;
-        if result.is_err() {
-            transaction.hooks().truncate(earlier);
+        if result.is_ok() {
+            self.execute_batch(&release(&name)).await?;
+            return result;
         }
-        self.execute_batch(&if result.is_ok() { release(&name) } else { undo(&name) }).await?;
+        let hooks = transaction.hooks().split_off(earlier);
+        self.execute_batch(&undo(&name)).await?;
+        let _ = self.run_hooks(hooks, false).await;
         result
+    }
+
+    /// The transaction, unless there is none, or only a rehearsal, which nobody is supposed to
+    /// notice.
+    fn real_transaction(&self) -> Option<Arc<Transaction>> {
+        self.open_transaction().filter(|transaction| !transaction.is_rehearsal)
     }
 
     /// Run `f` in the current transaction, opening one only when there is none (what a plain
@@ -271,22 +336,60 @@ impl Db {
         F: FnOnce(Db) -> Fut + Send + 'static,
         Fut: Future<Output = Result<()>> + Send + 'static,
     {
-        match self.open_transaction() {
-            Some(transaction) if !transaction.is_rehearsal => {
-                transaction.hooks().push(Box::new(move |db| Box::pin(f(db))));
+        match self.real_transaction() {
+            Some(transaction) => {
+                transaction.hooks().push(Hook::Committed(Box::new(|db, _| Box::pin(f(db)))));
                 Ok(())
             }
             // In a box like all that apps do in callbacks, see `Db::run`.
-            _ => Box::pin(f(self.clone())).await,
+            None => Box::pin(f(self.clone())).await,
+        }
+    }
+
+    /// Do something if the surrounding transaction is undone, and then only after that: put
+    /// something right that isn't in the database. Outside of a transaction nothing is undone, so
+    /// nothing happens. The same goes for a transaction whose future is dropped.
+    pub fn after_rollback<F, Fut>(&self, f: F)
+    where
+        F: FnOnce(Db) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        if let Some(transaction) = self.real_transaction() {
+            transaction.hooks().push(Hook::Undone(Box::new(|db, _| Box::pin(f(db)))));
+        }
+    }
+
+    /// Run callbacks of a record when the surrounding transaction is over, or right away outside
+    /// of one. If there are several for the same record, only the last ones run.
+    pub(crate) async fn after_change<M, F, Fut>(&self, record: &M, event: RecordEvent, f: F) -> Result<()>
+    where
+        M: ModelSchema,
+        F: FnOnce(M, Db, Option<RecordEvent>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        let record = record.clone();
+        match (self.real_transaction(), LookupKey::of(&record.id_value())) {
+            (Some(transaction), Some(key)) => {
+                let work: Work<_> = Box::new(|db, event| Box::pin(f(record, db, event)));
+                transaction.hooks().push(Hook::Record(RecordHook { model: TypeId::of::<M>(), key, event, work }));
+                Ok(())
+            }
+            _ => Box::pin(f(record, self.clone(), Some(event))).await,
         }
     }
 
     /// Run every hook, then report the first failure.
-    async fn run_hooks(&self, hooks: Vec<Hook>) -> Result<()> {
+    async fn run_hooks(&self, hooks: Vec<Hook>, is_committed: bool) -> Result<()> {
         let mut outcome = Ok(());
-        for hook in hooks {
-            if let Err(e) = hook(self.clone()).await {
-                log::error!("after_commit hook failed: {e}");
+        for hook in merged(hooks) {
+            let done = match hook {
+                Hook::Committed(work) if is_committed => work(self.clone(), ()),
+                Hook::Undone(work) if !is_committed => work(self.clone(), ()),
+                Hook::Record(RecordHook { event, work, .. }) => work(self.clone(), is_committed.then_some(event)),
+                _ => continue,
+            };
+            if let Err(e) = done.await {
+                log::error!("a hook failed after the {}: {e}", if is_committed { "commit" } else { "rollback" });
                 outcome = outcome.and(Err(Error::AfterCommit(Box::new(e))));
             }
         }

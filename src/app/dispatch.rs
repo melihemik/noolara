@@ -139,6 +139,7 @@ impl App {
     async fn begin(&self, c: &Context) -> Result<()> {
         self.check_migrations(c).await?;
         let session = self.load_session(c).await;
+        self.choose_databases(c);
         // The migrations that are going to run may create the table for it.
         let is_migrating = c.path() == MIGRATE_PATH && self.config().env.is_development();
         if is_migrating { Ok(()) } else { session }
@@ -179,17 +180,16 @@ impl App {
     /// In development there is a page about migrations that haven't run yet, instead of errors
     /// about missing tables.
     async fn check_migrations(&self, c: &Context) -> Result<()> {
-        let is_known = self.0.migrated.load(Ordering::Relaxed) || self.0.migrations.is_empty() || self.database().is_none();
+        let is_known = self.0.migrated.load(Ordering::Relaxed) || self.0.migrations.values().all(Vec::is_empty);
         if is_known || !self.config().env.is_development() || c.path() == MIGRATE_PATH {
             return Ok(());
         }
-        let migrator = self.migrator()?;
-        let pending = migrator.pending().await?;
+        let pending = self.pending_migrations().await?;
         if pending.is_empty() {
             self.0.migrated.store(true, Ordering::Relaxed);
             return Ok(());
         }
-        Err(Error::PendingMigrations(pending.iter().map(|m| format!("{} {}", m.version(), m.name())).collect()))
+        Err(Error::PendingMigrations(pending))
     }
 
     /// Run the middleware around the action. A panic only ends this request.

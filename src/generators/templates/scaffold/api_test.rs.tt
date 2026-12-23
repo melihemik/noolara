@@ -21,14 +21,14 @@ async fn create() {
     let <%= one %>: <%= class %> = client.fixture("one").await;
 <% endif %>
 <% if is_exclusive %>
-    <%= one %>.destroy(client.db()).await.unwrap();
+    <%= one %>.destroy(<%= test_db %>).await.unwrap();
 <% endif %>
-    let count = <%= class %>::count(client.db()).await.unwrap();
+    let count = <%= class %>::count(<%= test_db %>).await.unwrap();
     let values = json!({
 <%= values() %>
     });
     client.post_json("<%= url %>", &json!({ "<%= one %>": values })).await.assert_status(201);
-    assert_eq!(<%= class %>::count(client.db()).await.unwrap(), count + 1);
+    assert_eq!(<%= class %>::count(<%= test_db %>).await.unwrap(), count + 1);
 }
 
 #[tokio::test]
@@ -53,5 +53,5 @@ async fn destroy() {
     let client = client().await;
     let <%= one %>: <%= class %> = client.fixture("one").await;
     client.delete(&format!("<%= url %>/{}", <%= one %>.to_param())).await.assert_status(204);
-    assert!(<%= class %>::find(client.db(), <%= one %>.id.unwrap()).await.is_err());
+    assert!(<%= class %>::find(<%= test_db %>, <%= one %>.id.unwrap()).await.is_err());
 }

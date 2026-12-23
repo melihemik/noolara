@@ -10,8 +10,12 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 pub async fn connect(url: &str, options: &PoolOptions) -> Result<MySqlPool> {
-    let connect = MySqlConnectOptions::from_str(url)?;
-    connect_server::<MySql>(options, connect).await
+    connect_server::<MySql>(options, MySqlConnectOptions::from_str(url)?).await
+}
+
+/// A pool that connects when there is something to do.
+pub fn prepare(url: &str, options: &PoolOptions) -> Result<MySqlPool> {
+    Ok(pool_options::<MySql>(options).connect_lazy_with(MySqlConnectOptions::from_str(url)?))
 }
 
 fn query<'q>(sql: &'q str, params: &'q [Value]) -> sqlx::query::Query<'q, MySql, MySqlArguments> {

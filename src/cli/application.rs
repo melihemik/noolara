@@ -2,6 +2,7 @@
 
 use super::args::Args;
 use crate::app::App;
+use crate::app::databases::PRIMARY;
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::record::Db;
@@ -12,8 +13,8 @@ use crate::support::underscore;
 use std::path::Path;
 
 pub(super) async fn server(app: App, args: Args) -> Result<()> {
-    if app.database().is_some() && app.config().env.is_development() {
-        let pending = app.migrator()?.pending().await?;
+    if app.config().env.is_development() {
+        let pending = app.pending_migrations().await?;
         if !pending.is_empty() {
             log::warn!("{} pending migration(s); run `cargo run -- db:migrate`", pending.len());
         }
@@ -45,6 +46,8 @@ pub(super) async fn about(app: App) -> Result<()> {
         Some(db) => (format!("{}, {}", redact_url(db.url()), server_version(db).await?), app.migrator()?.current_version().await?),
         None => ("none".into(), None),
     };
+    let others = app.databases().all().filter(|(name, _)| *name != PRIMARY);
+    let others: Vec<String> = others.map(|(name, db)| format!("{name} ({})", redact_url(db.url()))).collect();
     let features = [
         ("sqlite", cfg!(feature = "sqlite")),
         ("postgres", cfg!(feature = "postgres")),
@@ -61,6 +64,7 @@ pub(super) async fn about(app: App) -> Result<()> {
         ("Environment", c.env.to_string()),
         ("Directory", c.root.display().to_string()),
         ("Database", database),
+        ("Other databases", others.join(", ")),
         ("Last migration", newest.unwrap_or_else(|| "none".into())),
         ("Jobs", format!("{:?}", c.jobs.adapter).to_lowercase()),
         ("Live updates", format!("{:?}", c.cable.adapter).to_lowercase()),
@@ -69,7 +73,9 @@ pub(super) async fn about(app: App) -> Result<()> {
         ("Files", c.storage.service.clone()),
         ("Routes", app.routes().routes().len().to_string()),
     ] {
-        println!("{name:<16} {value}");
+        if !value.is_empty() {
+            println!("{name:<16} {value}");
+        }
     }
     Ok(())
 }

@@ -5,6 +5,7 @@ use crate::http::SameSite;
 use crate::jobs::Adapter;
 use crate::mailer::DeliveryMethod;
 use crate::record::Encryption;
+use crate::record::db::redact_url;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -49,8 +50,8 @@ impl Default for ServerConfig {
     }
 }
 
-/// `[database]`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// `[database]`, and `[databases.<name>]` for [others](crate::record::db#several-databases).
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DatabaseConfig {
     /// `sqlite://db/development.sqlite3`, `postgres://user:pass@host/db`, `mysql://...`.
@@ -63,11 +64,34 @@ pub struct DatabaseConfig {
     /// Seconds after which an idle connection is closed (0 keeps them open).
     pub idle_timeout: u64,
     pub log_queries: bool,
+    /// Copies of the database that answer questions, see [replicas](crate::record::db#replicas).
+    pub replicas: Vec<String>,
+    /// For so many seconds after a change, the same browser doesn't ask them.
+    pub replica_delay: f64,
 }
 
 impl Default for DatabaseConfig {
     fn default() -> Self {
-        DatabaseConfig { url: String::new(), pool: 5, checkout_timeout: 5, idle_timeout: 300, log_queries: false }
+        DatabaseConfig {
+            url: String::new(),
+            pool: 5,
+            checkout_timeout: 5,
+            idle_timeout: 300,
+            log_queries: false,
+            replicas: Vec::new(),
+            replica_delay: 2.0,
+        }
+    }
+}
+
+impl std::fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let replicas: Vec<String> = self.replicas.iter().map(|url| redact_url(url)).collect();
+        f.debug_struct("DatabaseConfig")
+            .field("url", &redact_url(&self.url))
+            .field("pool", &self.pool)
+            .field("replicas", &replicas)
+            .finish_non_exhaustive()
     }
 }
 
@@ -368,6 +392,9 @@ pub struct JobsConfig {
     pub shutdown_timeout: u64,
     /// For how many hours finished jobs are kept in the database. Not at all for 0.
     pub keep_finished_hours: u32,
+    /// Another one of the [databases](crate::record::db#several-databases) for the jobs. They are
+    /// then written when the transaction that they were enqueued in is over.
+    pub database: Option<String>,
 }
 
 impl Default for JobsConfig {
@@ -380,6 +407,7 @@ impl Default for JobsConfig {
             poll_interval_ms: 1000,
             shutdown_timeout: 5,
             keep_finished_hours: 24,
+            database: None,
         }
     }
 }
@@ -395,11 +423,13 @@ pub struct CableConfig {
     pub path: String,
     /// How often to look for messages of other processes.
     pub poll_interval_ms: u64,
+    /// Another one of the [databases](crate::record::db#several-databases) for the messages.
+    pub database: Option<String>,
 }
 
 impl Default for CableConfig {
     fn default() -> Self {
-        CableConfig { adapter: CableAdapter::Async, path: "/cable".into(), poll_interval_ms: 100 }
+        CableConfig { adapter: CableAdapter::Async, path: "/cable".into(), poll_interval_ms: 100, database: None }
     }
 }
 
@@ -408,18 +438,20 @@ impl Default for CableConfig {
 #[serde(default)]
 pub struct CacheConfig {
     /// `memory`, `file`, `database`, `null`, or one from
-    /// [`Application::cache_store`](crate::Application::cache_store).
+    /// [`Application::cache_store`](crate::app::Application::cache_store).
     pub store: String,
     /// The directory for `file`.
     pub path: String,
     /// When the oldest entries have to go. Without a number it's 64 for `memory`, 256 for
     /// `database`, and 1024 for `file`.
     pub max_megabytes: Option<u64>,
+    /// Another one of the [databases](crate::record::db#several-databases) for the entries.
+    pub database: Option<String>,
 }
 
 impl Default for CacheConfig {
     fn default() -> Self {
-        CacheConfig { store: "memory".into(), path: "tmp/cache".into(), max_megabytes: None }
+        CacheConfig { store: "memory".into(), path: "tmp/cache".into(), max_megabytes: None, database: None }
     }
 }
 
@@ -634,8 +666,14 @@ impl Default for LogConfig {
 }
 
 /// `[mongodb]`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct MongoConfig {
     pub uri: String,
     pub db: String,
+}
+
+impl std::fmt::Debug for MongoConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MongoConfig").field("uri", &redact_url(&self.uri)).field("db", &self.db).finish()
+    }
 }

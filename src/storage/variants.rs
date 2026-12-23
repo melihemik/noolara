@@ -5,6 +5,7 @@ use super::attachable::Attachable;
 use super::attached::Attachment;
 use super::blob::{Blob, Metadata};
 use super::jobs::MirrorJob;
+use super::records::home;
 use super::service::FileInfo;
 use super::variation::Variation;
 use crate::app::App;
@@ -224,6 +225,7 @@ impl Storage {
     /// What is known about a variant. It's made now if nobody has needed it before.
     pub(super) async fn made(&self, db: &Db, variant: &Variant) -> Result<VariantRecord> {
         supported()?;
+        let db = &*home(db);
         let blob_id = variant.blob.id.ok_or_else(|| Error::msg(format!("{} has no variants before it's saved", variant.blob.filename)))?;
         let digest = sha256_hex(serde_json::to_string(&variant.variation)?);
         let known = VariantRecord::where_eq("blob_id", blob_id).where_eq("variation_digest", &digest);

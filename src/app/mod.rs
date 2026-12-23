@@ -31,6 +31,7 @@
 mod assets;
 pub(crate) mod builder;
 mod cors;
+pub(crate) mod databases;
 mod dispatch;
 mod errors;
 mod hosts;
@@ -55,6 +56,7 @@ use crate::security::{KeyGenerator, MessageEncryptor, MessageVerifier};
 use crate::support::current::{self, Region};
 use crate::support::time::Clock;
 use crate::view::ViewEngine;
+use databases::{Databases, Migrations, PRIMARY};
 use hosts::AllowedHosts;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -83,7 +85,7 @@ type SeedFn = Arc<dyn Fn(App) -> BoxFuture<Result<()>> + Send + Sync>;
 
 pub(crate) struct AppInner {
     config: Config,
-    db: Option<Db>,
+    databases: Databases,
     routes: Arc<RouteTable>,
     views: ViewEngine,
     assets: Arc<Assets>,
@@ -97,7 +99,7 @@ pub(crate) struct AppInner {
     cookie_encryptor: MessageEncryptor,
     allowed_hosts: AllowedHosts,
     trusted_proxies: TrustedProxies,
-    migrations: Vec<Box<dyn Migration>>,
+    migrations: Migrations,
     /// Whether all migrations are known to have run.
     migrated: AtomicBool,
     seeds: Option<SeedFn>,
@@ -131,12 +133,22 @@ impl App {
 
     /// The database, or an error if the app has none.
     pub fn db(&self) -> Result<&Db> {
-        self.database().ok_or_else(|| Error::Config("there is no database: set database.url".into()))
+        self.0.databases.get(None)
     }
 
     /// The database, if the app has one.
     pub fn database(&self) -> Option<&Db> {
-        self.0.db.as_ref()
+        self.0.databases.primary()
+    }
+
+    /// Another database than the main one, by the name that it has in the settings, see
+    /// [several databases](crate::record::db#several-databases).
+    pub fn db_of(&self, name: &str) -> Result<&Db> {
+        self.0.databases.get(Some(name))
+    }
+
+    pub(crate) fn databases(&self) -> &Databases {
+        &self.0.databases
     }
 
     pub fn routes(&self) -> &RouteTable {
@@ -185,7 +197,7 @@ impl App {
     }
 
     pub fn migrations(&self) -> &[Box<dyn Migration>] {
-        &self.0.migrations
+        self.0.migrations.get(PRIMARY).map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn trusted_proxies(&self) -> &TrustedProxies {
@@ -325,19 +337,31 @@ impl App {
     /// A migrator over the app's migrations plus the framework's own tables
     /// (jobs, Action Cable, Active Storage).
     pub fn migrator(&self) -> Result<Migrator<'_>> {
-        let db = self.db()?;
-        Ok(migrator(db, &self.0.migrations))
+        self.migrator_of(PRIMARY)
     }
 
-    /// Apply pending migrations; returns the applied versions.
+    /// The same for another database than the main one, see [`App::db_of`].
+    pub fn migrator_of(&self, database: &str) -> Result<Migrator<'_>> {
+        Ok(databases::migrator(self.config(), database, self.db_of(database)?, &self.0.migrations))
+    }
+
+    /// Apply pending migrations in all databases; returns the applied versions.
     pub async fn migrate(&self) -> Result<Vec<String>> {
-        self.migrator()?.migrate().await
+        let mut applied = Vec::new();
+        for (name, _) in self.databases().all() {
+            applied.extend(self.migrator_of(name)?.migrate().await?);
+        }
+        Ok(applied)
     }
-}
 
-/// The migrations of an app and those of the framework.
-fn migrator<'a>(db: &'a Db, own: &'a [Box<dyn Migration>]) -> Migrator<'a> {
-    let of_framework = [crate::storage::migrations(), crate::jobs::migrations(), crate::cable::migrations(), crate::cache::migrations()];
-    let all = own.iter().map(|migration| migration.as_ref()).chain(of_framework.into_iter().flatten().copied());
-    Migrator::from_refs(db, all.collect())
+    /// The migrations that have yet to run, in any database.
+    pub(crate) async fn pending_migrations(&self) -> Result<Vec<String>> {
+        let mut all = Vec::new();
+        for (name, _) in self.databases().all() {
+            let of = if name == PRIMARY { String::new() } else { format!(" ({name})") };
+            let pending = self.migrator_of(name)?.pending().await?;
+            all.extend(pending.iter().map(|migration| format!("{} {}{of}", migration.version(), migration.name())));
+        }
+        Ok(all)
+    }
 }

@@ -223,7 +223,9 @@ pub trait ModelSchema: Sized + Send + Sync + Unpin + Clone + 'static {
 /// 5. `after_create_commit` or `after_update_commit`, then `after_commit`, once the surrounding
 ///    transaction is committed.
 ///
-/// Steps 2 to 4 happen in one transaction, so an error from a callback undoes all of it.
+/// Steps 2 to 4 happen in one transaction, so an error from a callback undoes all of it. If that,
+/// or a mistake elsewhere in a transaction around it, happens after the record was written, there
+/// is `after_rollback` instead of step 5.
 pub trait Model: ModelSchema {
     /// Applied to every query that starts at the model, except [`Record::unscoped`].
     fn default_scope(query: Query<Self>) -> Query<Self> {
@@ -281,7 +283,8 @@ pub trait Model: ModelSchema {
     }
 
     /// Runs once a save or destroy is committed: the place to enqueue jobs, send mail or
-    /// broadcast, because everybody else can see the change now.
+    /// broadcast, because everybody else can see the change now. All that a transaction does to
+    /// the same record counts as one change, and it's the last copy that this runs for.
     fn after_commit(&self, _db: &Db) -> impl Future<Output = Result<()>> + Send {
         async { Ok(()) }
     }
@@ -292,6 +295,12 @@ pub trait Model: ModelSchema {
         async { Ok(()) }
     }
     fn after_destroy_commit(&self, _db: &Db) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Runs if the record was saved or destroyed, but then the transaction was undone: the place
+    /// to put things right that other callbacks have done outside of the database.
+    fn after_rollback(&self, _db: &Db) -> impl Future<Output = Result<()>> + Send {
         async { Ok(()) }
     }
 

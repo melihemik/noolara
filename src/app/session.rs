@@ -9,8 +9,8 @@ use crate::error::{Error, Result};
 use crate::http::{CookieOptions, Params, Request, Response, SetCookie};
 use crate::record::Db;
 use crate::security::sha256_hex;
-use crate::support::secure_random_hex;
 use crate::support::time::now;
+use crate::support::{current, secure_random_hex};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -25,6 +25,8 @@ const FLASH: &str = "_flash";
 const ID: &str = "_id";
 /// In the store: when the session was written.
 const WRITTEN_AT: &str = "_written_at";
+/// When its last change to a database with replicas was, in milliseconds.
+const CHANGED_AT: &str = "_changed_at";
 
 type Session = Map<String, Value>;
 
@@ -110,9 +112,23 @@ impl App {
         if let Some(Value::Object(flash)) = session.remove(FLASH) {
             state.flash_in = flash;
         }
+        state.wrote_at = session.remove(CHANGED_AT).and_then(|time| time.as_i64()).filter(|time| self.is_new_to_replicas(*time));
         state.session_changed = is_old && !session.is_empty();
         (state.session, state.session_id) = (session, id);
         Ok(())
+    }
+
+    /// Whether replicas may not know yet what was changed at this time.
+    fn is_new_to_replicas(&self, time: i64) -> bool {
+        self.databases().replica_delay().is_some_and(|delay| now().timestamp_millis() < time + delay.num_milliseconds())
+    }
+
+    /// Let replicas answer questions of requests that only read, unless the same browser has just
+    /// changed something.
+    pub(super) fn choose_databases(&self, c: &Context) {
+        if c.request().is_get() && c.state().wrote_at.is_none() {
+            current::allow_replicas();
+        }
     }
 
     /// Write the session if anything has changed.
@@ -167,10 +183,14 @@ fn changes(state: &mut RequestState, response: &mut Response) -> Option<Changed>
         state.flash_next.insert(key, Value::String(message));
     }
     let was_read = state.flash_read && !state.flash_in.is_empty();
-    if !state.session_changed && !was_read && state.flash_next.is_empty() {
+    let has_written = current::has_written();
+    if !state.session_changed && !was_read && state.flash_next.is_empty() && !has_written {
         return None;
     }
     let mut session = state.session.clone();
+    if let Some(time) = if has_written { Some(now().timestamp_millis()) } else { state.wrote_at } {
+        session.insert(CHANGED_AT.into(), time.into());
+    }
     let flash = if state.flash_read || !state.flash_next.is_empty() { &state.flash_next } else { &state.flash_in };
     if !flash.is_empty() {
         session.insert(FLASH.into(), Value::Object(flash.clone()));

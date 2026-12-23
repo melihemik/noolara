@@ -10,7 +10,7 @@ impl Controller for <%= controller %> {}
 impl Resource for <%= controller %> {
     /// GET <%= url %>
     async fn index(c: Context) -> Result<Response> {
-        let <%= many %> = <%= class %>::query()<% if files %>.includes("<%= files %>")<% endif %>.order_desc("<%= "created_at" if has_uuids else "id" %>").all(c.db()?).await?;
+        let <%= many %> = <%= class %>::query()<% if files %>.includes("<%= files %>")<% endif %>.order_desc("<%= "created_at" if has_uuids else "id" %>").all(<%= db %>).await?;
         c.respond_to()
             .html(|| c.render("index", context! { <%= many %> }))
             .json(|| c.json(&<%= many %>))
@@ -40,7 +40,7 @@ impl Resource for <%= controller %> {
     /// POST <%= url %>
     async fn create(c: Context) -> Result<Response> {
         let mut <%= one %> = <%= class %>::new_from(&<%= one %>_params(&c)?)?;
-        match <%= one %>.save(c.db()?).await {
+        match <%= one %>.save(<%= db %>).await {
             Ok(()) => c
                 .respond_to()
                 .html(|| Ok(c.redirect_to(<%= path %>).notice("<%= human %> was successfully created.")))
@@ -58,7 +58,7 @@ impl Resource for <%= controller %> {
     /// PATCH <%= url %>/1
     async fn update(c: Context) -> Result<Response> {
         let mut <%= one %> = find_<%= one %>(&c).await?;
-        match <%= one %>.update(c.db()?, &<%= one %>_params(&c)?).await {
+        match <%= one %>.update(<%= db %>, &<%= one %>_params(&c)?).await {
             Ok(()) => c
                 .respond_to()
                 .html(|| Ok(c.redirect_to(<%= path %>).notice("<%= human %> was successfully updated.")))
@@ -75,7 +75,7 @@ impl Resource for <%= controller %> {
 
     /// DELETE <%= url %>/1
     async fn destroy(c: Context) -> Result<Response> {
-        find_<%= one %>(&c).await?.destroy(c.db()?).await?;
+        find_<%= one %>(&c).await?.destroy(<%= db %>).await?;
         c.respond_to()
             .html(|| Ok(c.redirect_to(c.path_for("<%= routes %>", &[])?).notice("<%= human %> was successfully destroyed.")))
             .json(|| Ok(Response::no_content()))
@@ -86,9 +86,9 @@ impl Resource for <%= controller %> {
 /// The <%= lower %> that the address is about.
 async fn find_<%= one %>(c: &Context) -> Result<<%= class %>> {
 <% if files %>
-    <%= class %>::query().includes("<%= files %>").find(c.db()?, c.id<% if has_uuids %>_as::<Uuid><% endif %>()?).await
+    <%= class %>::query().includes("<%= files %>").find(<%= db %>, c.id<% if has_uuids %>_as::<Uuid><% endif %>()?).await
 <% else %>
-    <%= class %>::find(c.db()?, c.id<% if has_uuids %>_as::<Uuid><% endif %>()?).await
+    <%= class %>::find(<%= db %>, c.id<% if has_uuids %>_as::<Uuid><% endif %>()?).await
 <% endif %>
 }
 

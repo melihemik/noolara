@@ -225,8 +225,8 @@ async fn fixtures_are_there_from_the_start() {
     let (root, url) = (site(), database("t_fixtures").await);
     let client = TestClient::build(application(root.path(), &url).await).await.unwrap();
     let db = client.db();
-    let mut counts = client.fixtures().counts();
-    counts.retain(|(_, count)| *count > 0);
+    let counts = client.fixtures().counts();
+    let counts: Vec<(&str, usize)> = counts.iter().map(|(table, count)| (table.as_str(), *count)).filter(|(_, count)| *count > 0).collect();
     assert_eq!(counts, [("admin_categories", 3), ("comments", 1), ("countries", 1), ("posts", 5), ("tags", 2), ("users", 2)]);
 
     let (ada, bob): (User, User) = (client.fixture("ada").await, client.fixture("bob").await);
