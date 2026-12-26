@@ -1,90 +1,120 @@
 # noolara
 
-**A Rails-inspired, batteries-included web framework for Rust.**
+[![CI](https://github.com/melihemik/noolara/actions/workflows/ci.yml/badge.svg)](https://github.com/melihemik/noolara/actions/workflows/ci.yml)
+· [Türkçe](README.tr.md)
 
-noolara brings the Ruby on Rails way of building web applications to Rust:
-convention over configuration, generators, an ActiveRecord-style ORM with
-migrations and validations, RESTful routing, controllers with filters, layouts
-and partials, sessions and flash, CSRF protection, i18n, background jobs,
-mailers, WebSockets (ActionCable-compatible), file uploads, encrypted
-credentials and an integration test client — in one crate.
-
-> Türkçe açıklama için [aşağıya](#türkçe) bakın.
+noolara is a web framework for Rust that does what Ruby on Rails does, and does it the way Rails
+does: routes, controllers, models with migrations, templates and forms, background jobs, mails,
+live updates, files, texts with formatting, a cache, tests, and generators that write the first
+version of your code. It is a single crate. Turbo, Stimulus and the other scripts that pages need
+are part of it, so there is nothing to install or to build for JavaScript.
 
 ```rust
 use noolara::prelude::*;
 
 #[tokio::main]
-async fn main() -> noolara::Result<()> {
+async fn main() -> Result<()> {
     Application::new()?
         .routes(|r| {
             r.root(|_c: Context| async { Ok(Response::html("<h1>Hello, noolara!</h1>")) });
         })
-        .run() // `cargo run` serves; `cargo run -- routes`, `db:migrate`, ... also work
+        .run()
         .await
 }
 ```
 
+[Getting started](#getting-started) ·
+[What there is](#what-there-is) ·
+[A tour](#a-tour) ·
+[Settings](#settings) ·
+[Commands](#commands) ·
+[Production](#production) ·
+[Changes](CHANGELOG.md)
+
 ## Getting started
+
+It takes [Rust](https://rustup.rs) 1.89 or later.
 
 ```sh
 cargo install --git https://github.com/melihemik/noolara noolara
-noolara new blog                 # --database=postgresql | mysql
+
+noolara new blog                # uses SQLite, unless you add --database=postgresql or mysql
 cd blog
-noolara g scaffold Post title:string body:text published:boolean
-noolara g authentication
-cargo run -- db:prepare
-cargo run                        # http://localhost:3000/posts
-cargo test
+noolara generate scaffold Post title:string! body:rich_text cover:attachment
+noolara generate authentication
+noolara db:prepare
+noolara server                  # http://localhost:3000/posts
 ```
 
-A complete generated application lives in [`examples/blog`](examples/blog), and
-[`examples/ping_api.rs`](examples/ping_api.rs) is the original noolara ping service
-(`/api/ping`, `/api/mongo-ping`, `/ra`, `/test-web/`) rebuilt on the framework:
+Now there are pages where people sign up, and write posts with pictures in them. `noolara test`
+runs the tests that came with it, and `noolara routes` lists all addresses.
+
+The documentation of the code has a guide for each part of the framework. To read it, run this in
+the application:
 
 ```sh
-cargo run --example ping_api                     # http://127.0.0.1:8080/test-web/
-cargo run --example ping_api --features mongodb  # real MongoDB ping
+cargo doc --package noolara --no-deps --open
 ```
 
-## Rails → noolara
+[`examples/blog`](examples/blog) is an application that uses most of what there is, and its README
+tells where to find what.
 
-| Rails | noolara |
-|---|---|
-| `rails new`, `rails generate` | `noolara new`, `noolara g model/migration/controller/scaffold/resource/mailer/job/channel/authentication` |
-| `config/routes.rb` | `Router`: `resources`, `resource`, `namespace`, `scope`, `member`, `collection`, `root`, `redirect`, constraints, named route helpers |
-| ActionController | `Controller` + `Resource` traits, `before_action`/`after_action`/`rescue_from`, `respond_to`, strong params (`require`/`permit`/`expect`), `rate_limit` |
-| ActiveRecord | `#[derive(Model)]` with associations (`belongs_to`, `has_many`, `has_one`, many-to-many, polymorphic, through), dependents, counter caches, nested attributes, `Query` builder, eager loading, validations, normalizations, callbacks, dirty tracking, optimistic locking, single table inheritance, transactions, `has_secure_password`, enums (`db_enum!`) |
-| Migrations | Reversible `Migration`s with the `Schema` DSL (tables, columns, indexes, foreign keys, checks), `db:migrate`, `db:rollback`, `db:migrate:status` (SQLite, PostgreSQL, MySQL) |
-| ActionView | Jinja-style templates (minijinja): layouts, partials, collections, `content_for`/`provide`, `form_with`, `link_to`, `button_to`, asset tags, number/text/date helpers |
-| Sessions, flash, cookies | Encrypted cookie session, `flash`/`flash.now`, signed and encrypted cookies |
-| Security | CSRF tokens, host authorization, `force_ssl`, HSTS, CSP, parameter filtering, Argon2 passwords |
-| I18n | YAML/TOML/JSON locales, interpolation, pluralization, `l()` dates; English and Turkish built in |
-| Rails.cache | `Cache` (memory/null) with `fetch`, `increment`, TTLs |
-| ActiveJob | `Job` trait; `async`, `inline`, `database` (persistent queue, `jobs:work`) and `test` adapters with retries |
-| ActionMailer | `Mail`, templates in `app/views/<mailer>/`, `deliver_now`/`deliver_later`, attachments, previews at `/noolara/mailers`, interceptors; `log`, `test`, `file`, `smtp` or your own delivery |
-| ActionCable / Turbo | `Channel`s and `Connection`s speaking the protocol of `@rails/actioncable`, streams, remote disconnects, broadcasts across processes through the database; `turbo_stream_from`, `TurboStream` responses, broadcasts of records and page refreshes |
-| ActiveStorage | `HasOneAttached` and `HasManyAttached` fields, validations of files, variants of images, direct uploads, S3, mirrors, services of your own |
-| Credentials | `config/credentials.toml.enc` + `config/master.key`, `credentials:edit` |
-| Integration tests | `noolara::testing::TestClient` with a cookie jar and assertions |
+## What there is
+
+| Rails | noolara | Guide |
+|---|---|---|
+| Routes | `resources`, `resource`, `namespace`, `scope`, nested and shallow ones, constraints, subdomains, redirects, a path helper for each | `routing` |
+| Action Controller | `before_action`, `around_action`, `after_action`, `rescue_from`, strong parameters, sessions, flash, cookies, `respond_to`, ETags, streams, server-sent events, `rate_limit`, `allow_browser`, HTTP authentication | `controller` |
+| Active Record | Associations of all kinds, queries, validations, callbacks, dirty tracking, enums, normalization, encryption, single table inheritance, optimistic and pessimistic locks, nested attributes, counter caches, signed ids, read replicas, several databases | `record` |
+| Migrations | The same ones for SQLite, PostgreSQL and MySQL, which can be undone without extra code | `record` |
+| Action View | Layouts, partials, collections, `form_with`, helpers for links, assets, numbers, dates and texts, cached fragments, variants, templates in several languages | `view` |
+| Hotwire, import maps | Turbo with frames and streams, Stimulus, `importmap` without a bundler, files for an installable app (PWA) | `view` |
+| Active Job, Solid Queue | Queues, priorities, retries, jobs for later, recurring jobs, limits on what runs at the same time, long jobs that go on where they stopped | `jobs` |
+| Action Mailer | Templates in HTML and text, attachments, previews, interceptors, SMTP | `mailer` |
+| Action Mailbox | Rules for incoming mails, from Postmark, SendGrid, Mailgun, Mandrill or your own mail server | `mailbox` |
+| Action Cable, Solid Cable | Channels, and pages that change by themselves, also across several servers | `cable` |
+| Active Storage | Files of records on disk or in S3, mirrors, smaller versions of images, direct uploads | `storage` |
+| Action Text | Texts with formatting, pictures, files and mentions, written in the editor Trix | `rich_text` |
+| `Rails.cache`, Solid Cache | In memory, in files or in the database, with `fetch` and expiry | `cache` |
+| Active Support | Inflections, durations, time zones, current attributes, events (`ActiveSupport::Notifications`), an error reporter | `support`, `monitoring` |
+| I18n | Translations, plurals, dates and numbers of a language; English and Turkish are built in | `i18n` |
+| Security | Protection against forged requests, content security policy, allowed hosts, signed and encrypted messages, passwords with Argon2 | `security` |
+| Credentials | Encrypted settings, one file for each environment | `config` |
+| Tests | A client that behaves like a browser, fixtures, time travel, a clean database for each test | `testing` |
+| `rails new`, `rails generate` | Generators for applications, scaffolds, authentication and [more](#commands) | `generators` |
+
+If you know Rails, this is different:
+
+- The code has to be compiled, so restart the server after you have changed it. Templates, styles,
+  scripts and translations are read again for every request in development.
+- Associations are never loaded behind your back. A page that uses one says which `includes` is
+  missing in the query, so there is no "N+1".
+- Templates are written in the language of [Jinja](https://docs.rs/minijinja).
+- There is no console, since Rust has none. `noolara dbconsole` opens the database, and
+  `noolara generate task` writes commands of your own.
+- Not there, or not yet: `db/schema.rb`, delegated types, system tests in a real browser, previews
+  of PDFs and videos, engines.
 
 ## A tour
 
-### Models and migrations
+All of this belongs to one application. It's compiled and tested with noolara, see
+[`tests/readme.rs`](tests/readme.rs).
+
+### Models
 
 ```rust
-use noolara::prelude::*;
-
 #[derive(Model, Debug, Clone, Default, Serialize)]
 pub struct Post {
     pub id: Id,
-    #[validates(presence, length(max = 120), uniqueness(case_sensitive = false))]
     #[normalizes(squish)]
+    #[validates(presence, length(max = 120), uniqueness(case_sensitive = false))]
     pub title: String,
-    pub body: String,
-    pub published: bool,
+    pub body: HasRichText,
+    #[validates(content_type(in = "image/*"), size(max = "8 MB"))]
+    pub cover: HasOneAttached,
+    pub published_at: Option<DateTime<Utc>>,
     pub user_id: i64,
-    #[belongs_to(counter_cache, touch)]
+    #[belongs_to(counter_cache)]
     pub user: BelongsTo<User>,
     #[has_many(dependent = "destroy")]
     pub comments: HasMany<Comment>,
@@ -93,22 +123,28 @@ pub struct Post {
 }
 
 impl Model for Post {
-    async fn after_create_commit(&self, _db: &Db) -> noolara::Result<()> {
-        log::info!("{} was published", self.title);
-        Ok(())
+    fn to_param(&self) -> String {
+        format!("{}-{}", self.id, self.title.parameterize()) // /posts/1-hello-world
     }
 }
 
+impl Post {
+    pub fn published() -> Query<Post> {
+        Post::query().where_lte("published_at", now())
+    }
+}
+```
+
+A migration makes the table. Going back is up to noolara: it knows how to undo this.
+
+```rust
 pub struct CreatePosts;
 
 impl Migration for CreatePosts {
-    fn version(&self) -> &'static str { "20260101120000" }
-    fn name(&self) -> &'static str { "CreatePosts" }
     fn change(&self, s: &mut Schema) {
         s.create_table("posts", |t| {
             t.string("title").not_null().unique();
-            t.text("body");
-            t.boolean("published").not_null().default(false);
+            t.datetime("published_at").index();
             t.references("user").not_null().foreign_key("users");
             t.timestamps();
         });
@@ -116,278 +152,261 @@ impl Migration for CreatePosts {
 }
 ```
 
+Queries are put together step by step, and run when you ask for records:
+
 ```rust
-let recent = Post::query()
-    .where_eq("published", true)
-    .where_contains("title", "rust")
-    .includes("user, comments")
-    .order_desc("created_at")
-    .paginate(db, 1, 20)
-    .await?;
-let mut post = Post::find(db, 1).await?;
-post.update(db, &params).await?;                    // validations + callbacks
-let latest = post.comments().order_desc("id").limit(5).all(db).await?;
-let author = post.user(db).await?;
-let per_user: Vec<(i64, i64)> = Post::query().count_by(db, "user_id").await?;
-db.transaction(|tx| async move { /* ... */ Ok(()) }).await?;
+let page = Post::published().where_contains("title", "rust").includes("user, cover").paginate(db, 1, 20).await?;
+let post = ada.posts().create(db, Post { title: "Ideas".into(), ..Default::default() }).await?;
+let comments = post.comments().where_gt("created_at", 1.week().ago()).order_desc("id").limit(5).all(db).await?;
+let by_author: Vec<(i64, i64)> = Post::published().count_by(db, "user_id").await?;
+
+db.transaction(|db| async move {
+    let mut post = Post::query().lock().find(&db, id).await?;
+    post.update(&db, &params).await?; // with validations and callbacks
+    NewPostJob { post_id: id }.perform_later().await // once all of this is saved
+})
+.await?;
 ```
 
 ### Routes and controllers
 
 ```rust
-r.root(pages::home);
-r.resources::<PostsController>("posts").nested(|r| {
-    r.resources::<CommentsController>("comments").only(&["create", "destroy"]);
-    r.member(|r| { r.post("/publish", PostsController::publish); });
-});
-r.namespace("admin", |r| { r.resources::<admin::UsersController>("users"); });
-r.health_check("/up");
+pub fn draw(r: &mut Router) {
+    r.root(home);
+    r.resources::<PostsController>("posts").nested(|r| {
+        r.resources::<CommentsController>("comments").only(&["create", "destroy"]);
+        r.member(|r| {
+            r.post("/publish", PostsController::publish);
+        });
+    });
+    r.namespace("admin", |r| {
+        r.resources::<UsersController>("users");
+    });
+    r.health_check("/up");
 ```
 
 ```rust
 pub struct PostsController;
 
 impl Controller for PostsController {
-    async fn before_action(c: &mut Context) -> noolara::Result<()> {
-        if c.action_in(&["create", "update", "destroy"]) && c.session_get::<i64>("user_id").is_none() {
-            return Err(Error::halt(Response::redirect("/session/new").alert("Please sign in.")));
+    async fn before_action(c: &mut Context) -> Result<()> {
+        if !c.action_in(&["index", "show"]) && c.session_get::<i64>("user_id").is_none() {
+            return Err(Error::halt(c.redirect_to("/session/new").alert("Please sign in.")));
         }
         Ok(())
     }
 }
 
 impl Resource for PostsController {
-    async fn index(c: Context) -> noolara::Result<Response> {
-        let posts = Post::query().order_desc("id").all(c.db()?).await?;
-        c.respond_to()
-            .html(|| c.render("posts/index", context! { posts => &posts }))
-            .json(|| c.json(&posts))
-            .finish()
+    /// GET /posts, /posts.json
+    async fn index(c: Context) -> Result<Response> {
+        let posts = Post::published().includes("user, cover").order_desc("published_at").all(c.db()?).await?;
+        c.respond_to().html(|| c.render("index", context! { posts })).json(|| c.json(&posts)).finish()
     }
 
-    async fn create(c: Context) -> noolara::Result<Response> {
-        let mut post = Post::new_from(&c.params().expect("post", &["title", "body"])?)?;
+    /// POST /posts
+    async fn create(c: Context) -> Result<Response> {
+        let mut post = Post::new_from(&c.params().expect("post", &["title", "body", "cover"])?)?;
+        post.user_id = c.session_get("user_id").ok_or(Error::Unauthorized)?;
         match post.save(c.db()?).await {
-            Ok(()) => Ok(c.redirect_to(c.path_for("post", &[&post.to_param()])?).notice("Post was created.")),
-            Err(Error::RecordInvalid(errors)) => {
-                c.render_status(422, "posts/new", context! { post, errors => errors.to_json() })
-            }
+            Ok(()) => Ok(c.redirect_to(c.path_to(&post)?).notice("The post is saved.")),
+            Err(Error::RecordInvalid(errors)) => c.render_status(422, "new", context! { post, errors }),
             Err(e) => Err(e),
         }
     }
-}
 ```
 
 ### Views
 
-`app/views/layouts/application.html`
-
 ```html
-<!DOCTYPE html>
-<html>
-  <head>
-    <title>{{ content_for('title') or 'Blog' }}</title>
-    {{ csrf_meta_tags() }}
-    {{ stylesheet_link_tag('application') }}
-  </head>
-  <body>
-    {% if notice %}<p class="notice">{{ notice }}</p>{% endif %}
-    {{ content }}
-  </body>
-</html>
+{# app/views/posts/index.html #}
+{{ provide("title", "Posts") }}
+
+<div id="posts">
+  {{ render("post", collection=posts) }}
+</div>
+
+{{ link_to("New post", new_post_path(), class="button") }}
 ```
 
-`app/views/posts/index.html` and `app/views/posts/_form.html`
+```html
+{# app/views/posts/_post.html #}
+<article id="{{ dom_id(post) }}">
+  {% if post.cover %}{{ image_tag(post.cover, alt="") }}{% endif %}
+  <h2>{{ link_to(post.title, post) }}</h2>
+  <p>{{ post.user.name }}, {{ time_ago_in_words(post.published_at) }} ago</p>
+</article>
+```
 
 ```html
-{{ provide('title', 'Posts') }}
-{{ render('post', collection=posts) }}
-{{ link_to('New post', new_post_path(), class='button') }}
-
-{% set f = form_with(model=post, scope='post', url=posts_path(), errors=errors) %}
-{{ f.start() }}
+{# app/views/posts/_form.html #}
+{% call(f) form_with(model=post) %}
   {{ f.error_messages() }}
-  {{ f.label('title') }} {{ f.text_field('title') }}
-  {{ f.text_area('body', rows=5) }}
+  {{ f.label("title") }} {{ f.text_field("title") }}
+  {{ f.label("body") }} {{ f.rich_text_area("body") }}
+  {{ f.label("cover") }} {{ f.file_field("cover", accept="image/*") }}
   {{ f.submit() }}
-{{ f.end() }}
+{% endcall %}
 ```
 
-Helpers include `link_to`, `button_to`, `mail_to`, `image_tag`, `asset_path`,
-`javascript_include_tag`, `t`, `l`, `time_ago_in_words`, `number_to_currency`,
-`number_to_human_size`, `pluralize`, `simple_format`, `dom_id`, `cycle`, `debug`,
-`turbo_stream_from`, and filters such as `truncate`, `humanize`, `titleize`,
-`parameterize`, `strftime`, `time_ago`.
-
-### Jobs, mailers, cable and storage
+### Jobs and mails
 
 ```rust
 #[derive(Serialize, Deserialize)]
-struct WelcomeJob { user_id: i64 }
-
-impl Job for WelcomeJob {
-    async fn perform(self, _app: App) -> noolara::Result<()> {
-        // app/views/user_mailer/welcome.html and app/views/user_mailer/welcome.text
-        let mail = Mail::render("user_mailer/welcome", context! { id => self.user_id })?;
-        mail.to("ada@example.com").subject("Welcome!").deliver_now().await
-    }
+pub struct NewPostJob {
+    pub post_id: i64,
 }
 
-WelcomeJob { user_id: 1 }.perform_later().await?;
-post.cover.attach(c.file("post[cover]").unwrap());        // a field `cover: HasOneAttached`
+impl Job for NewPostJob {
+    async fn perform(self, app: App) -> Result<()> {
+        let post = Post::query().includes("user").find(app.db()?, self.post_id).await?;
+        for reader in User::query().where_not("id", post.user_id).all(app.db()?).await? {
+            PostsMailer::new_post(&post, &reader)?.deliver_later().await?;
+        }
+        Ok(())
+    }
+}
 ```
 
-Pages with `{{ turbo_stream_from(post, 'comments') }}` change by themselves:
+```rust
+impl PostsMailer {
+    /// app/views/posts_mailer/new_post.html and new_post.text
+    pub fn new_post(post: &Post, reader: &User) -> Result<Mail> {
+        let mail = Mail::render("posts_mailer/new_post", context! { post, reader })?;
+        Ok(mail.to(&reader.email).subject(format!("New: {}", post.title)))
+    }
+}
+```
+
+### Live updates
+
+A page that listens to a stream changes as soon as somebody writes a comment, without a line of
+JavaScript:
+
+```html
+{# app/views/posts/show.html #}
+<h1>{{ post.title }}</h1>
+{{ post.body }}
+
+{{ turbo_stream_from(post, "comments") }}
+<div id="comments">
+  {{ render(post.comments) }}
+</div>
+```
 
 ```rust
 impl Model for Comment {
-    async fn after_commit(&self, _db: &Db) -> noolara::Result<()> {
+    async fn after_commit(&self, _db: &Db) -> Result<()> {
         // Appends, replaces or removes app/views/comments/_comment.html
         self.broadcast_to((Post::dom_id_for(self.post_id), "comments")).changes().await
     }
 }
 ```
 
-For everything else there are channels, for the scripts of `@rails/actioncable`:
-
-```rust
-#[derive(Default)]
-struct ChatChannel;
-
-impl Channel for ChatChannel {
-    async fn subscribed(&mut self, sub: &Subscription) -> noolara::Result<()> {
-        let room = Room::find(sub.db()?, sub.params().id()?).await?;
-        sub.stream_for(&room);
-        Ok(())
-    }
-
-    async fn perform(&mut self, sub: &Subscription, action: &str, data: Params) -> noolara::Result<()> {
-        match action {
-            "speak" => {
-                Message::create(sub.db()?, Message::new_from(&data.permit(&["text"]))?).await?;
-                Ok(())
-            }
-            _ => Err(Error::ActionNotFound(action.into())),
-        }
-    }
-}
-
-Application::new()?.channel::<ChatChannel>().cable_connection::<Visitor>();
-ChatChannel::broadcast_to(&room, &message).await?; // from anywhere: an action, a job, a hook
-```
-
-### Testing
+### Tests
 
 ```rust
 #[tokio::test]
-async fn creating_a_post() {
-    let config = Config::test(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
-    let client = TestClient::build(blog::application_with(config)).await.unwrap();
-    let res = client.post_form("/posts", &[("post[title]", "Hello")]).await.assert_redirect();
-    client.follow_redirect(&res).await.assert_ok().assert_contains("Hello");
+async fn publishing_a_post() {
+    let client = client().await;
+    let post: Post = client.fixture("draft").await; // from tests/fixtures/posts.yml
+    client.get("/posts").await.assert_ok().assert_not_contains("Hello, World");
+
+    client.post_form("/session", &[("email", "ada@example.com")]).await.assert_redirect();
+    client.post_form(&format!("/posts/{}/publish", post.to_param()), &[]).await.assert_redirect();
+    client.travel(2.days());
+    client.get("/posts").await.assert_contains("Hello, World").assert_contains("Ada, 2 days ago");
+
+    while client.app().jobs().perform_enqueued().await.unwrap() > 0 {} // jobs can bring more jobs
+    assert_eq!(client.app().mailer().deliveries()[0].to, ["grace@example.com"]);
 }
 ```
 
-## Configuration
+## Settings
 
-Settings are layered: built-in environment defaults → `config/settings.toml` →
-`config/environments/<env>.toml` → the credentials → environment variables (`DATABASE_URL`,
-`SECRET_KEY_BASE`, `HOST`, `PORT`, `WEB_CONCURRENCY`, and for any other setting its path:
-`NOOLARA__MAILER__SMTP__PASSWORD`). The environment comes from
-`NOOLARA_ENV` (`development`, `test`, `production`). Secrets belong in encrypted
-credentials (`cargo run -- credentials:edit`), which `config/master.key` or
-`NOOLARA_MASTER_KEY` unlocks. There, `[mailer.smtp] password = "..."` is the setting of that
-name.
+They are in `config/settings.toml`, and what is only for one environment is in
+`config/environments`:
 
 ```toml
-app_name = "Blog"
-
-[server]
-host = "127.0.0.1"
-port = 3000
-
+# config/environments/production.toml
 [database]
-url = "sqlite://db/development.sqlite3"   # postgres://... or mysql://...
+url = "postgres://localhost/blog"   # DATABASE_URL takes precedence
+
+[jobs]
+adapter = "database"                # nothing gets lost when the server restarts
+
+[mailer]
+delivery_method = "smtp"
+smtp = { host = "smtp.example.com", username = "blog" }   # the password is in the credentials
 
 [security]
 allowed_hosts = ["blog.example.com"]
 force_ssl = true
-
-[jobs]
-adapter = "database"
-
-[cable]
-adapter = "database"                      # reach the pages of all processes
 ```
 
-Cargo features: `sqlite` (default), `postgres`, `mysql`, `smtp` (SMTP delivery via
-lettre), `s3` (files in Amazon S3 or something like it), `images` (variants of attached
-images) and `mongodb` (`noolara::mongo`).
+- `NOOLARA_ENV` is the environment: `development`, `test` or `production`.
+- Passwords and keys belong in the credentials, an encrypted file that can be committed.
+  `noolara credentials:edit` opens it. `config/master.key` or `NOOLARA_MASTER_KEY` has the key, and
+  is not for others.
+- An environment variable takes precedence over all files. `NOOLARA__MAILER__SMTP__PASSWORD` is
+  `password` in the section `[mailer.smtp]`; `DATABASE_URL`, `SECRET_KEY_BASE`, `HOST` and `PORT` are
+  shorter names for the most important ones.
 
-## Application commands
+The features of the crate are chosen in `Cargo.toml`:
 
-`cargo run -- <command>` inside an app (or `noolara <command>`):
-`server` (`-p`, `-b`), `routes` (`-g`), `db:create`, `db:drop`, `db:migrate`
-(`VERSION=`), `db:rollback` (`STEP=`), `db:migrate:status`, `db:seed`, `db:setup`,
-`db:prepare`, `db:reset`, `jobs:work`, `jobs:stats`, `jobs:retry`,
-`credentials:show`, `credentials:edit`, `secret`, `generate`, `about`.
+| Feature | |
+|---|---|
+| `sqlite`, `postgres`, `mysql` | the databases; only `sqlite` is on by default |
+| `smtp` | sending mails |
+| `images` | other versions of images: smaller, cropped, in another format |
+| `s3` | files in Amazon S3, or in something that works like it |
+| `mongodb` | a connection to MongoDB, without models |
 
-## Development
+## Commands
+
+`noolara COMMAND` works anywhere in an application, and is short for `cargo run -- COMMAND`.
+`noolara help` lists all commands, and `noolara help COMMAND` tells more about one.
+
+| | |
+|---|---|
+| Application | `server` `routes` `about` `generate` `destroy` `stats` `notes` `time:zones` `cache:clear` `tmp:clear` `help` |
+| Database | `db:prepare` `db:migrate` `db:migrate:status` `db:migrate:up` `db:migrate:down` `db:migrate:redo` `db:migrate:reset` `db:rollback` `db:forward` `db:version` `db:abort_if_pending_migrations` `db:create` `db:drop` `db:setup` `db:reset` `db:seed` `db:seed:replant` `db:truncate_all` `db:fixtures:load` `db:encryption:init` `dbconsole` |
+| Jobs, mails, files | `jobs:work` `jobs:stats` `jobs:failed` `jobs:retry` `jobs:discard` `jobs:clear` `mailbox:receive` `storage:purge_unattached` |
+| Secrets | `credentials:edit` `credentials:show` `credentials:fetch` `secret` |
+| Generators | `scaffold` `scaffold_controller` `resource` `model` `migration` `controller` `authentication` `rich_text` `mailer` `mailbox` `job` `channel` `stimulus` `task` `integration_test` |
+
+## Production
+
+`noolara new` writes a `Dockerfile` and a workflow for GitHub Actions:
 
 ```sh
-cargo test                     # framework tests
-cargo test --all-features      # with all of them compiled in
-cd examples/blog && cargo test # the example application
+docker build -t blog .
+docker run -d -p 80:3000 -e SECRET_KEY_BASE=... -v blog_storage:/app/storage blog
 ```
 
----
+`noolara secret` makes up a value for `SECRET_KEY_BASE`. The server does the jobs as well, and jobs,
+live updates and the cache go through the database, so there is nothing else to run. That's also
+true for several servers, as long as they share the files, for example in S3. `GET /up` tells load
+balancers that all is well.
 
-## Türkçe
-
-**noolara, Ruby on Rails'ten ilham alan, "her şey dahil" bir Rust web çatısıdır.**
-
-Rails'teki alışkanlıklarla Rust'ta uygulama geliştirmenizi sağlar: yapılandırma
-yerine gelenek, kod üreticiler, göç (migration) ve doğrulamalı ActiveRecord tarzı
-ORM, RESTful yönlendirme, filtreli controller'lar, layout ve partial'lar, oturum ve
-flash mesajları, CSRF koruması, çoklu dil (Türkçe hazır gelir), arka plan işleri,
-e-posta, ActionCable uyumlu WebSocket'ler, dosya yükleme, şifreli kimlik bilgileri
-ve entegrasyon test istemcisi.
-
-### Hızlı başlangıç
+## Working on noolara
 
 ```sh
-cargo install --git https://github.com/melihemik/noolara noolara
-noolara new blog
-cd blog
-noolara g scaffold Yazi baslik:string icerik:text
-noolara g authentication
-cargo run -- db:prepare
-cargo run            # http://localhost:3000
+cargo test --workspace --all-features               # with SQLite, nothing has to be installed
+cargo test --test generated -- --ignored            # makes applications with the generators, and tests them
+cargo clippy --workspace --all-features --all-targets
+cd examples/blog && cargo test
 ```
 
-### Neler var?
+`TEST_DATABASE_URL=postgres://user:password@localhost` runs the tests on PostgreSQL, or on MySQL with
+`mysql://`. They create databases of their own there. `TEST_S3_URL=http://key:secret@localhost:9000/bucket`
+adds those with a real S3 service. The [workflow](.github/workflows/ci.yml) does all of it for every
+push.
 
-- **Yönlendirme:** `resources`, `namespace`, `member`/`collection`, isimli rota
-  yardımcıları (`post_path(post)`), `cargo run -- routes`.
-- **Controller:** `before_action`, `after_action`, `rescue_from`, `respond_to`,
-  güçlü parametreler (`require`, `permit`, `expect`), `rate_limit`.
-- **ORM:** `#[derive(Model)]`, sorgu oluşturucu, doğrulamalar (`presence`,
-  `length`, `uniqueness`, `email`, `confirmation` ...), callback'ler, ilişkiler,
-  sayfalama, transaction, `has_secure_password`; SQLite, PostgreSQL ve MySQL.
-- **Görünümler:** layout, partial, `content_for`, `form_with`, `link_to`,
-  `button_to`, sayı/tarih yardımcıları, Turbo Stream.
-- **Güvenlik:** şifreli oturum çerezi, CSRF, host doğrulama, HSTS, CSP,
-  parametre filtreleme, Argon2 parola özeti.
-- **Servisler:** önbellek, arka plan işleri (`async`, `inline`, `database`,
-  `test`), e-posta (`log`, `test`, `file`, `smtp`), WebSocket kanalları, disk
-  tabanlı dosya depolama, şifreli `credentials`.
-- **Test:** `TestClient` ile çerezli istekler ve `assert_*` kontrolleri.
-
-Yapılandırma `config/settings.toml` ve `config/environments/<ortam>.toml`
-dosyalarından okunur; ortam `NOOLARA_ENV` ile seçilir. Örnek uygulama için
-[`examples/blog`](examples/blog), eski ping servisi için
-[`examples/ping_api.rs`](examples/ping_api.rs) dosyasına bakın.
+[`examples/ping_api.rs`](examples/ping_api.rs) is what noolara was in the beginning: a small service
+that answers pings.
 
 ## License
 
-MIT
+MIT. The scripts of others that are part of noolara are listed in
+[`src/assets/LICENSES.md`](src/assets/LICENSES.md).

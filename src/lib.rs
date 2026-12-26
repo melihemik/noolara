@@ -1,16 +1,13 @@
-//! # noolara
-//!
-//! A Rails-inspired, batteries-included web framework for Rust: routing, controllers
-//! with filters, an ActiveRecord-style ORM with migrations and validations, views with
-//! layouts/partials/helpers/forms, sessions, flash, cookies, CSRF protection, i18n,
-//! caching, background jobs, mailers, ActionCable websockets, file storage, encrypted
-//! credentials, generators and an integration test client.
+//! A web framework that does what Ruby on Rails does, and does it the way Rails does: routes,
+//! controllers, models with migrations, templates and forms, background jobs, mails, live updates,
+//! files, texts with formatting, a cache, tests, and generators that write the first version of your
+//! code.
 //!
 //! ```no_run
 //! use noolara::prelude::*;
 //!
 //! #[tokio::main]
-//! async fn main() -> noolara::Result<()> {
+//! async fn main() -> Result<()> {
 //!     Application::new()?
 //!         .routes(|r| {
 //!             r.root(|_c: Context| async { Ok(Response::html("<h1>Hello, noolara!</h1>")) });
@@ -19,6 +16,49 @@
 //!         .await
 //! }
 //! ```
+//!
+//! Most applications begin with `noolara new blog`, which writes one with everything in its place.
+//! The [README](https://github.com/melihemik/noolara#readme) shows how to go on from there.
+//!
+//! # Guides
+//!
+//! The page of each module begins with a guide.
+//!
+//! | What you want to do | Where it is explained |
+//! |---|---|
+//! | Put an application together, and know what happens to a request | [`app`] |
+//! | Say which address leads where | [`routing`] |
+//! | Answer requests: parameters, sessions, cookies, filters, redirects, streams | [`controller`] |
+//! | Write pages and forms, with Turbo and Stimulus | [`view`] |
+//! | Describe models, and find, check and save records | [`record`] |
+//! | Connect models with each other | [`record::associations`] |
+//! | Ask the database questions | [`record::query`] |
+//! | Change its tables | [`record::migration`] |
+//! | Use transactions, replicas and several databases | [`record::db`] |
+//! | Keep columns secret | [`record::encryption`] |
+//! | Do work in the background, or every day at five | [`jobs`] |
+//! | Send mails | [`mailer`] |
+//! | Get mails | [`mailbox`] |
+//! | Change pages that are open | [`cable`] |
+//! | Keep files, and show images in several sizes | [`storage`] |
+//! | Let people write texts with formatting and pictures | [`rich_text`] |
+//! | Speak the language of the visitor | [`i18n`] |
+//! | Work with times and time zones | [`support::time`] |
+//! | Not compute things twice | [`cache`] |
+//! | Test all of this | [`testing`] |
+//! | Watch the application at work, and hear of errors | [`monitoring`] |
+//! | Change settings, and keep secrets in the repository | [`config`] |
+//! | Generate code | [`generators`] |
+//! | Write commands of your own | [`cli`] |
+//! | Sign, encrypt and hash | [`security`] |
+//!
+//! What applications need most is in the [`prelude`].
+//!
+//! # Features
+//!
+//! `sqlite` is on unless you turn it off. `postgres` and `mysql` add these databases, `smtp` sends
+//! mails, `images` makes other sizes of images, `s3` keeps files in Amazon S3 and what works like
+//! it, and `mongodb` adds a connection to MongoDB (in the module `mongo`).
 
 pub mod app;
 pub mod cable;

@@ -4,11 +4,11 @@ exclude = ["examples/blog"]
 
 [package]
 name = "noolara"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 authors = ["Melih Emik <melihemik@noirlang.tr>"]
-description = "A batteries-included, Rails-inspired web framework for Rust: routing, controllers, ActiveRecord-style ORM, migrations, views, mailers, jobs, cable, storage, i18n and generators."
+description = "A web framework that does what Ruby on Rails does: routes, controllers, models with migrations, views, jobs, mails, live updates, files, tests and generators."
 license = "MIT"
 repository = "https://github.com/melihemik/noolara"
 readme = "README.md"
@@ -34,7 +34,7 @@ images = ["dep:image", "dep:fast_image_resize", "dep:jpeg-encoder", "dep:moxcms"
 mongodb = ["dep:mongodb"]
 
 [dependencies]
-noolara-macros = { version = "0.2.0", path = "noolara-macros" }
+noolara-macros = { version = "0.3.0", path = "noolara-macros" }
 
 actix-web = "4"
 # Not used directly: earlier versions may drop connections while the server stops.

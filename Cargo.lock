@@ -2336,7 +2336,7 @@ dependencies = [
 
 [[package]]
 name = "noolara"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "actix-server",
  "actix-web",
@@ -2390,7 +2390,7 @@ dependencies = [
 
 [[package]]
 name = "noolara-macros"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proc-macro2",
  "quote",

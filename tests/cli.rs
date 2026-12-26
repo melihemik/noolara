@@ -384,6 +384,30 @@ fn migrating_step_by_step() {
 }
 
 #[test]
+fn the_readmes_list_all_commands() {
+    let site = Site::new("readme");
+    let names = |help: String| -> Vec<String> {
+        // `  destroy, d GENERATOR ...              Take back what a generator did`
+        let lines = help.lines().take_while(|line| *line != "Of this application");
+        let lines = lines.filter(|line| line.starts_with("  ") && !line.starts_with("   ") && !line.starts_with("  -"));
+        lines.filter_map(|line| line.trim_start().split([',', ' ']).next()).map(|name| format!("`{name}`")).collect()
+    };
+    let mut commands = names(site.ok("help"));
+    commands.extend(names(site.ok("generate --help")));
+    commands.sort();
+    for file in ["README.md", "README.tr.md"] {
+        let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap();
+        // Only the table of commands has nothing but names in its second column.
+        let rows = text.lines().filter_map(|line| line.split(" | ").nth(1)?.strip_suffix(" |"));
+        let rows = rows.map(|row| row.split(' ').map(String::from).collect::<Vec<_>>());
+        let rows = rows.filter(|names| names.iter().all(|name| name.starts_with('`') && name.ends_with('`')) && names.len() > 3);
+        let mut listed: Vec<String> = rows.flatten().collect();
+        listed.sort();
+        assert_eq!(listed, commands, "{file}");
+    }
+}
+
+#[test]
 fn commands_of_the_application() {
     let site = Site::new("commands");
     site.ok("db:prepare");
