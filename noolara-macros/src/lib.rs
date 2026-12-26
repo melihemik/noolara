@@ -5,6 +5,7 @@ mod attachments;
 mod attributes;
 mod expand;
 mod model;
+mod polymorphic;
 mod rich_texts;
 mod validations;
 
@@ -101,12 +102,16 @@ use syn::{DeriveInput, parse_macro_input};
 /// * `foreign_key = "author_id"`: by default the name of the field with `_id` (`belongs_to`) or
 ///   the name of this model with `_id`.
 /// * `belongs_to`: `optional` or `required` (by default required unless the foreign key is an
-///   `Option`), `counter_cache` or `counter_cache = "column"`, `touch` or `touch = "column"`.
+///   `Option`), `counter_cache` or `counter_cache = "column"`, `touch` or `touch = "column"`;
+///   `polymorphic` if the parent can be of several models, with their names in the column
+///   `<field>_type`; `dependent = "destroy"` or `"delete"` if the parent goes with the record;
+///   `nested` or `nested(reject_blank)` to accept `user_attributes` from request parameters.
 /// * `has_one` and `has_many`: `dependent = "destroy"`, `"delete_all"`, `"nullify"` or
-///   `"restrict"`; `as = "commentable"` for a polymorphic association; `through = "taggings"`
-///   with an optional `source = "tag"`; `scope = function`, a `fn(Query<T>) -> Query<T>`;
-///   `nested` or `nested(allow_destroy, reject_blank)` to accept `comments_attributes` from
-///   request parameters.
+///   `"restrict"`; `as = "commentable"` if that is the name of a polymorphic `belongs_to` on the
+///   other side; `through = "taggings"` with an optional `source = "tag"`; `scope = function`, a
+///   `fn(Query<T>) -> Query<T>`; `nested` or `nested(allow_destroy, reject_blank)`.
+/// * `has_one`: `touch` or `touch = "column"`.
+/// * `foreign_type = "column"`: goes together with `polymorphic` and `as`.
 /// * `#[has_and_belongs_to_many]`, on a `HasMany` field: a join table without a model, with the
 ///   options `join_table`, `foreign_key`, `association_foreign_key` and `scope`.
 ///
@@ -151,4 +156,40 @@ use syn::{DeriveInput, parse_macro_input};
 pub fn derive_model(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     model::Model::parse(&input).and_then(|model| expand::expand(&model)).unwrap_or_else(|e| e.to_compile_error()).into()
+}
+
+/// Make an enum of several models what a `#[belongs_to(polymorphic)]` can lead to.
+///
+/// ```ignore
+/// use noolara::prelude::*;
+///
+/// #[derive(Polymorphic, Debug, Clone, Serialize)]
+/// #[serde(untagged)]
+/// pub enum Commentable {
+///     Post(Post),
+///     Photo(Photo),
+/// }
+///
+/// #[derive(Model, Debug, Clone, Default, Serialize)]
+/// pub struct Comment {
+///     pub id: Id,
+///     pub body: String,
+///     pub commentable_type: String,
+///     pub commentable_id: i64,
+///     #[belongs_to(polymorphic)]
+///     pub commentable: BelongsTo<Commentable>,
+/// }
+/// ```
+///
+/// Each variant holds a record of one model, which can be in a `Box`. The enum needs a `Clone`, and
+/// for templates a `Serialize`: with `#[serde(untagged)]` they see the record itself. The type
+/// column has the names of the models, not those of the variants.
+///
+/// It gets a `From` for each model, so that `BelongsTo::of(post)` can be the `commentable` of a new
+/// comment, and the methods of the trait of the same name, such as `Commentable::find(db, "Photo",
+/// 5)`. The guide is in `noolara::record::associations`.
+#[proc_macro_derive(Polymorphic)]
+pub fn derive_polymorphic(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    polymorphic::expand(&input).unwrap_or_else(|e| e.to_compile_error()).into()
 }

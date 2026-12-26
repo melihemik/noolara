@@ -1,9 +1,9 @@
 //! Names for records of any model: [`GlobalId`].
 
+use super::associations::{AnyModel, find};
 use super::db::Db;
 use super::key::saved_key;
 use super::model::Model;
-use super::persistence::Record;
 use crate::app::App;
 use crate::error::{Error, Result};
 use crate::http::url::{decode, encode_segment};
@@ -81,12 +81,9 @@ impl GlobalId {
         &self.id
     }
 
-    /// The record, if it's one of this model and still there.
-    pub async fn find<M: Model>(&self, db: &Db) -> Result<Option<M>> {
-        if self.model != M::model_name() {
-            return Ok(None);
-        }
-        M::where_eq(M::primary_key(), self.id.as_str()).first(db).await
+    /// The record, if it's one of this model (or [one of these](super::Polymorphic)) and still there.
+    pub async fn find<M: AnyModel>(&self, db: &Db) -> Result<Option<M>> {
+        find(db, &self.model, self.id.as_str().into()).await
     }
 
     /// A token that stands for it and can't be made up, for links and forms (`to_signed_global_id`).
@@ -106,7 +103,8 @@ impl GlobalId {
     /// ```
     ///
     /// It's only good for one purpose, until `expires_in` is over (`None`: forever). Needs an app,
-    /// see [`App::current`]. If it's always the same model, there is also [`Record::signed_id`].
+    /// see [`App::current`]. If it's always the same model, there is also
+    /// [`signed_id`](super::Record::signed_id).
     pub fn sign(&self, purpose: &str, expires_in: impl Into<Option<Duration>>) -> Result<String> {
         self.sign_with(&App::current()?, purpose, expires_in.into())
     }

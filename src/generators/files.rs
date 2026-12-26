@@ -251,6 +251,13 @@ impl Files {
         }
     }
 
+    /// The lines of a field in a struct, with its attributes.
+    pub fn field(&self, path: &str, class: &str, name: &str) -> Option<String> {
+        let content = self.read(path);
+        let body = body_of(&content, find(&content, &format!("pub struct {class} {{"))?.start)?;
+        lines_of(&content, &body, name).map(|lines| content[lines].to_string())
+    }
+
     /// Add a field to a struct, before `created_at`, and import the model that its type is about.
     /// Says whether there is something new.
     pub fn add_field(&self, path: &str, class: &str, name: &str, field: &str, model: &str) -> Result<bool> {

@@ -1,5 +1,6 @@
 //! The field types of associations: records that may or may not be loaded.
 
+use super::polymorphic::AnyModel;
 use crate::error::{Error, Result};
 use crate::record::validations::Length;
 use crate::record::value::Value;
@@ -25,6 +26,12 @@ macro_rules! single_association {
         }
 
         impl<T> $name<T> {
+            /// A record that is saved together with its owner. It can be a variant of the enum `T`,
+            /// if this is [one of several models](super#parents-of-several-models).
+            pub fn of(record: impl Into<T>) -> Self {
+                record.into().into()
+            }
+
             /// The record, `None` if there is none, or an error if the association isn't loaded.
             pub fn get(&self) -> Result<Option<&T>> {
                 self.state.as_ref().map(Option::as_deref).ok_or_else(not_loaded::<Self>)
@@ -69,11 +76,6 @@ macro_rules! single_association {
                 self.state.as_mut().and_then(Option::as_deref_mut)
             }
 
-            /// The record if the next save has this to do with it.
-            pub(crate) fn loaded_mut_if(&mut self, pending: Pending) -> Option<&mut T> {
-                if self.pending == pending { self.loaded_mut() } else { None }
-            }
-
             /// Whether saving the owner is going to save or destroy the record.
             pub fn has_changes(&self) -> bool {
                 self.pending != Pending::None
@@ -104,14 +106,14 @@ macro_rules! single_association {
                 self.state == other.state
             }
         }
-        impl<T: Serialize> Serialize for $name<T> {
-            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        impl<T: Serialize> $name<T> {
+            fn write<S: Serializer>(&self, serializer: S, unsaved: Option<Unsaved>) -> Result<S::Ok, S::Error> {
                 let record = self.state.as_ref().and_then(Option::as_ref).serialize(serializer);
                 if self.state.is_none() {
                     crate::view::report_unloaded::<S>();
                 }
-                if self.pending == Pending::Destroy {
-                    crate::view::report_unsaved::<S>(|| Unsaved { destroyed: Some(Vec::new()), ..Default::default() });
+                if let Some(unsaved) = unsaved {
+                    crate::view::report_unsaved::<S>(|| unsaved);
                 }
                 record
             }
@@ -134,7 +136,10 @@ macro_rules! single_association {
 pub(crate) enum Pending {
     #[default]
     None,
+    /// It was put there. A parent is only saved if it's new.
     Save,
+    /// It was there already and has changed.
+    Update,
     Destroy,
 }
 
@@ -148,6 +153,27 @@ single_association! {
 single_association! {
     /// The one record that refers to this one (`has_one :profile`).
     HasOne
+}
+
+impl<T: Serialize + AnyModel> Serialize for BelongsTo<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let parent = self.loaded().flatten().filter(|_| self.has_changes());
+        self.write(serializer, parent.map(|parent| Unsaved { model: Some(parent.record().model()), ..Default::default() }))
+    }
+}
+
+impl<T: Serialize> Serialize for HasOne<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let is_leaving = self.pending == Pending::Destroy;
+        self.write(serializer, is_leaving.then(|| Unsaved { destroyed: Some(Vec::new()), ..Default::default() }))
+    }
+}
+
+impl<T> HasOne<T> {
+    /// The record if the next save has this to do with it.
+    pub(crate) fn loaded_mut_if(&mut self, pending: Pending) -> Option<&mut T> {
+        if self.pending == pending { self.loaded_mut() } else { None }
+    }
 }
 
 /// The records that refer to this one (`has_many :comments`).

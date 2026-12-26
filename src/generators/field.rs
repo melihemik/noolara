@@ -3,7 +3,7 @@
 
 use super::name::{checked, identifier};
 use crate::error::{Error, Result};
-use crate::support::{camelize, humanize, similar};
+use crate::support::{camelize, humanize, pluralize, similar, singularize};
 use minijinja::value::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,6 +57,15 @@ const KINDS: &[(&str, Kind)] = &[
     ("rich_text", Kind::RichText),
 ];
 
+/// What a reference has for a key.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Key {
+    Number,
+    Uuid,
+    /// One of several models, some of which have numbers, and others UUIDs.
+    Text,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Field {
     pub name: String,
@@ -67,9 +76,10 @@ pub(super) struct Field {
     pub is_unique: bool,
     /// `{40}` or `{10,2}`
     limits: Vec<u32>,
+    /// `{user,team}`: which models a reference can lead to, if its name doesn't say it.
+    models: Vec<String>,
     pub is_polymorphic: bool,
-    /// Whether the parent has UUIDs for keys.
-    pub has_uuid: bool,
+    pub key: Key,
 }
 
 impl Field {
@@ -87,8 +97,9 @@ impl Field {
             is_indexed: false,
             is_unique: false,
             limits: Vec::new(),
+            models: Vec::new(),
             is_polymorphic: false,
-            has_uuid: false,
+            key: Key::Number,
         };
         let mut words = parts.filter(|word| !word.is_empty()).peekable();
         // `email:uniq` is a string.
@@ -130,9 +141,17 @@ impl Field {
             match (option.parse(), self.kind) {
                 (Ok(limit), Kind::String | Kind::Decimal | Kind::Email) => self.limits.push(limit),
                 (_, Kind::References) if option == "polymorphic" => self.is_polymorphic = true,
-                _ => return Err(format!("{option:?} doesn't fit here; try string{{40}}, decimal{{10,2}} or references{{polymorphic}}")),
+                (_, Kind::References) => {
+                    let model = singularize(&checked(option).map_err(|e| e.to_string())?);
+                    if self.models.contains(&model) {
+                        return Err(format!("{} is there twice", camelize(&model)));
+                    }
+                    self.models.push(model);
+                }
+                _ => return Err(format!("{option:?} doesn't fit here; try string{{40}}, decimal{{10,2}} or references{{user,team}}")),
             }
         }
+        self.is_polymorphic |= self.models.len() > 1;
         match (self.kind, self.limits.len()) {
             (Kind::Decimal, 1) => Err("a decimal has two numbers, the digits and how many of them come after the point: {10,2}".into()),
             (Kind::String | Kind::Email, 2..) | (_, 3..) => Err("these are too many numbers".into()),
@@ -171,9 +190,19 @@ impl Field {
         }
     }
 
-    /// The other model of a reference.
-    pub fn parent(&self) -> Option<String> {
-        (self.is_reference() && !self.is_polymorphic).then(|| camelize(&self.name))
+    /// The models that a reference can lead to: `user`. There are none if it can be any.
+    pub fn parents(&self) -> Vec<&str> {
+        match &self.models[..] {
+            _ if !self.is_reference() => Vec::new(),
+            [] if self.is_polymorphic => Vec::new(),
+            [] => vec![&self.name],
+            models => models.iter().map(String::as_str).collect(),
+        }
+    }
+
+    /// What a polymorphic association leads to, if the models are known: the enum `Commentable`.
+    pub fn choice(&self) -> Option<String> {
+        (self.is_polymorphic && !self.models.is_empty()).then(|| camelize(&self.name))
     }
 
     /// The type of the attribute: `Option<i64>`.
@@ -190,8 +219,11 @@ impl Field {
             Kind::Binary => "Option<Vec<u8>>",
             Kind::Json => "serde_json::Value",
             Kind::Uuid => "Option<Uuid>",
-            Kind::References if self.has_uuid => "Uuid",
-            Kind::References => "i64",
+            Kind::References => match self.key {
+                Key::Number => "i64",
+                Key::Uuid => "Uuid",
+                Key::Text => "String",
+            },
             Kind::Digest => "Option<String>",
             Kind::Attachment => "HasOneAttached",
             Kind::Attachments => "HasManyAttached",
@@ -221,14 +253,20 @@ pub password_confirmation: Option<String>,";
             Kind::Token => lines.extend(["#[secure_token]".to_string(), "#[serde(skip)]".to_string()]),
             Kind::Binary => lines.push("#[serde(skip)]".into()),
             Kind::References => {
-                if self.is_unique {
-                    lines.push("#[validates(uniqueness)]".into());
-                }
+                let type_column = format!("{}_type", self.name);
                 if self.is_polymorphic {
-                    lines.push(line(&format!("{}_type", self.name), "String"));
+                    lines.push(line(&type_column, "String"));
+                }
+                if self.is_unique {
+                    let scope = if self.is_polymorphic { format!("(scope = \"{type_column}\")") } else { String::new() };
+                    lines.push(format!("#[validates(uniqueness{scope})]"));
                 }
                 lines.push(line(&self.column(), self.rust_type()));
-                lines.extend(self.parent().map(|parent| line(&self.name, &format!("BelongsTo<{parent}>"))));
+                if let Some(choice) = self.choice() {
+                    lines.extend(["#[belongs_to(polymorphic)]".into(), line(&self.name, &format!("BelongsTo<{choice}>"))]);
+                } else if let [parent] = self.parents()[..] {
+                    lines.push(line(&self.name, &format!("BelongsTo<{}>", camelize(parent))));
+                }
                 return lines;
             }
             _ => {
@@ -285,9 +323,16 @@ pub password_confirmation: Option<String>,";
         let mut options = String::new();
         if self.is_polymorphic {
             options.push_str(".polymorphic()");
+        } else if let [parent] = &self.models[..]
+            && *parent != self.name
+        {
+            options.push_str(&format!(".foreign_key(\"{}\")", pluralize(parent)));
         }
-        if self.has_uuid && self.is_reference() {
-            options.push_str(".of_type(ColumnType::Uuid)");
+        match self.key {
+            _ if !self.is_reference() => {}
+            Key::Number => {}
+            Key::Uuid => options.push_str(".of_type(ColumnType::Uuid)"),
+            Key::Text => options.push_str(".of_type(ColumnType::String(None))"),
         }
         if self.is_required || matches!(self.kind, Kind::References | Kind::Digest | Kind::Token | Kind::Boolean) {
             options.push_str(".not_null()");
@@ -353,11 +398,20 @@ pub password_confirmation: Option<String>,";
                 ("password".into(), "f.password_field(\"password\", autocomplete=\"new-password\")".into()),
                 ("password_confirmation".into(), "f.password_field(\"password_confirmation\", autocomplete=\"new-password\")".into()),
             ],
-            Kind::References if self.is_polymorphic => {
-                vec![input(&format!("{}_type", self.name), "text_field"), input(&column, "number_field")]
+            Kind::References => {
+                let type_column = format!("{}_type", self.name);
+                let ty = match (self.is_polymorphic, self.choice()) {
+                    (false, _) => None,
+                    (true, None) => Some(input(&type_column, "text_field")),
+                    (true, Some(_)) => {
+                        let names = self.models.iter().map(|model| format!("\"{}\"", camelize(model))).collect::<Vec<_>>().join(", ");
+                        Some((type_column.clone(), format!("f.select(\"{type_column}\", [{names}])")))
+                    }
+                };
+                let key = input(&column, if self.key == Key::Number { "number_field" } else { "text_field" });
+                ty.into_iter().chain([key]).collect()
             }
-            Kind::References if self.has_uuid => vec![input(&column, "text_field")],
-            Kind::Integer | Kind::SmallInt | Kind::BigInt | Kind::References => vec![input(&column, "number_field")],
+            Kind::Integer | Kind::SmallInt | Kind::BigInt => vec![input(&column, "number_field")],
             Kind::Float | Kind::Decimal => vec![(column.clone(), format!("f.number_field(\"{column}\", step=\"any\")"))],
             Kind::Text | Kind::Json => vec![(column.clone(), format!("f.text_area(\"{column}\", rows=4)"))],
             Kind::Attachments => vec![(column.clone(), format!("f.file_field(\"{column}\", multiple=true)"))],
@@ -407,11 +461,14 @@ pub password_confirmation: Option<String>,";
         let sample = self.sample(label);
         let name = &self.name;
         match self.kind {
-            Kind::References if self.is_polymorphic => {
-                let id = if self.has_uuid { "{{ uuid(\"one\") }}" } else { "1" };
-                vec![format!("{name}_type: {}", camelize(name)), format!("{name}_id: {id}")]
-            }
-            Kind::References => vec![format!("{name}: {label}")],
+            Kind::References => match (&self.models[..], self.is_polymorphic) {
+                (_, false) => vec![format!("{name}: {label}")],
+                ([model, ..], true) => vec![format!("{name}: {label} ({})", camelize(model))],
+                ([], true) => {
+                    let id = if self.key == Key::Uuid { "{{ uuid(\"one\") }}" } else { "1" };
+                    vec![format!("{name}_type: {}", camelize(name)), format!("{name}_id: {id}")]
+                }
+            },
             Kind::Token => vec![format!("{name}: {label}_{name}")],
             Kind::Uuid => vec![format!("{name}: {{{{ uuid(\"{label}\") }}}}")],
             Kind::Digest => vec![format!("password: {sample}")],
@@ -429,7 +486,8 @@ pub password_confirmation: Option<String>,";
             Kind::References => {
                 let ty = self.is_polymorphic.then(|| format!("{}_type", self.name));
                 let ty = ty.map(|ty| (ty.clone(), format!("&{record}.{ty}")));
-                ty.into_iter().chain([(self.column(), format!("&{record}.{}.to_string()", self.column()))]).collect()
+                let key = format!("&{record}.{}{}", self.column(), if self.key == Key::Text { "" } else { ".to_string()" });
+                ty.into_iter().chain([(self.column(), key)]).collect()
             }
             Kind::Digest => vec![("password".into(), sample.clone()), ("password_confirmation".into(), sample)],
             Kind::Uuid => vec![(self.column(), "\"8e5f1c0a-6f5b-4c39-9d7e-0f6f5a9c1b2d\"".into())],
@@ -507,6 +565,9 @@ mod tests {
             ("user:references", "t.references(\"user\").not_null();"),
             ("user:belongs_to:uniq", "t.references(\"user\").not_null().unique();"),
             ("owner:references{polymorphic}", "t.references(\"owner\").polymorphic().not_null();"),
+            ("owner:references{user,team}:uniq", "t.references(\"owner\").polymorphic().not_null().unique();"),
+            ("author:references{user}", "t.references(\"author\").foreign_key(\"users\").not_null();"),
+            ("user:references{users}", "t.references(\"user\").not_null();"),
             ("password:digest", "t.string(\"password_digest\").not_null();"),
             ("auth:token", "t.string(\"auth\").not_null().unique();"),
         ] {
@@ -525,7 +586,18 @@ mod tests {
             ("email:email", vec!["#[validates(email, allow_blank)]", "pub email: String,"]),
             ("due_on:date!", vec!["#[validates(presence)]", "pub due_on: Option<NaiveDate>,"]),
             ("user:references", vec!["pub user_id: i64,", "pub user: BelongsTo<User>,"]),
+            ("author:references{user}", vec!["pub author_id: i64,", "pub author: BelongsTo<User>,"]),
             ("owner:references{polymorphic}", vec!["pub owner_type: String,", "pub owner_id: i64,"]),
+            (
+                "owner:references{users.Team}:uniq",
+                vec![
+                    "pub owner_type: String,",
+                    "#[validates(uniqueness(scope = \"owner_type\"))]",
+                    "pub owner_id: i64,",
+                    "#[belongs_to(polymorphic)]",
+                    "pub owner: BelongsTo<Owner>,",
+                ],
+            ),
             ("cover:attachment", vec!["pub cover: HasOneAttached,"]),
             ("body:rich_text", vec!["pub body: HasRichText,"]),
             ("body:rich_text!", vec!["#[validates(presence)]", "pub body: HasRichText,"]),
@@ -536,6 +608,20 @@ mod tests {
     }
 
     #[test]
+    fn references_to_several_models() {
+        let mut owner = field("owner:references{user,team}");
+        assert_eq!((owner.parents(), owner.choice().as_deref()), (vec!["user", "team"], Some("Owner")));
+        assert_eq!(owner.fixture("two"), ["owner: two (User)"]);
+        let inputs = owner.inputs().into_iter().map(|(_, code)| code).collect::<Vec<_>>();
+        assert_eq!(inputs, ["f.select(\"owner_type\", [\"User\", \"Team\"])", "f.number_field(\"owner_id\")"]);
+        owner.key = Key::Text;
+        assert!(owner.declaration().contains(&"pub owner_id: String,".to_string()));
+        assert!(owner.column_options().starts_with(".polymorphic().of_type(ColumnType::String(None))"));
+        let anything = field("owner:references{polymorphic}");
+        assert!(anything.parents().is_empty() && anything.choice().is_none());
+    }
+
+    #[test]
     fn mistakes() {
         for (spec, problem) in [
             ("title:sting", "did you mean string?"),
@@ -543,6 +629,9 @@ mod tests {
             ("title:string{x}", "\"x\" doesn't fit"),
             ("price:decimal{10}", "two numbers"),
             ("price:decimal{10", "no `}`"),
+            ("owner:references{user,users}", "User is there twice"),
+            ("owner:references{10}", "can't be a name"),
+            ("title:string{user}", "references{user,team}"),
             ("id:integer", "has this one already"),
             ("pin:digest", "only `password:digest`"),
             ("cover:attachment!", "files have no column"),

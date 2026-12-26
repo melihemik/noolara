@@ -65,7 +65,7 @@ bulacağınızı kendi README'si anlatır.
 |---|---|---|
 | Routes | `resources`, `resource`, `namespace`, `scope`, iç içe ve kısaltılmış rotalar, kısıtlar, alt alan adları, yönlendirmeler, her rota için bir yol fonksiyonu | `routing` |
 | Action Controller | `before_action`, `around_action`, `after_action`, `rescue_from`, güçlü parametreler, oturumlar, flash, çerezler, `respond_to`, ETag'ler, akışlar, sunucudan gelen olaylar (SSE), `rate_limit`, `allow_browser`, HTTP kimlik doğrulaması | `controller` |
-| Active Record | Her türden ilişki, sorgular, doğrulamalar, geri çağrılar, değişiklik takibi, enum'lar, normalleştirme, şifreleme, tek tabloda kalıtım, iyimser ve kötümser kilitler, iç içe kayıtlar, sayaçlar, imzalı kimlikler, okuma kopyaları, birden çok veritabanı | `record` |
+| Active Record | Birkaç modelden birine giden (`delegated_type`) dahil her türden ilişki, sorgular, doğrulamalar, geri çağrılar, değişiklik takibi, enum'lar, normalleştirme, şifreleme, tek tabloda kalıtım, iyimser ve kötümser kilitler, iç içe kayıtlar, sayaçlar, imzalı kimlikler, okuma kopyaları, birden çok veritabanı | `record` |
 | Migrations, `db/schema.rb` | SQLite, PostgreSQL ve MySQL için aynı migration'lar; geri almak için ayrıca kod yazılmaz. Sonuç `src/db/schema.rs` dosyasındadır, yeni veritabanları ondan kurulur | `record::migration` |
 | Action View | Yerleşimler, parçalar, koleksiyonlar, `form_with`; bağlantı, dosya, sayı, tarih ve metin yardımcıları; önbelleğe alınan parçalar, varyantlar, dile göre şablonlar | `view` |
 | Hotwire, import maps | Frame'leri ve stream'leriyle Turbo, Stimulus, paketleyici istemeyen `importmap`, kurulabilir uygulama (PWA) dosyaları | `view` |
@@ -92,8 +92,8 @@ Rails'i biliyorsanız, şunlar farklıdır:
 - Şablonlar [Jinja](https://docs.rs/minijinja) diliyle yazılır.
 - Rust'ta bulunmadığı için konsol yoktur. `noolara dbconsole` veritabanını açar,
   `noolara generate task` size özel komutlar yazar.
-- Olmayanlar ya da henüz olmayanlar: delegated types, gerçek tarayıcıda sistem testleri, PDF ve
-  video önizlemeleri, engine'ler.
+- Olmayanlar ya da henüz olmayanlar: gerçek tarayıcıda sistem testleri, PDF ve video önizlemeleri,
+  engine'ler.
 
 ## Kısa bir tur
 

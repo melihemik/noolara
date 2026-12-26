@@ -90,7 +90,10 @@ fn pages() {
         scaffold Article title:string! body:rich_text! summary:rich_text cover:attachment
         scaffold admin/page body:rich_text --primary-key-type uuid
         model Comment body:text! subject:references{polymorphic}
+        scaffold Reaction emoji:string! target:references{post.note.reaction} author:references{user}
         resource Tag name:string
+        migration AddPlaceToTags place:references{post.category}
+        migration RemovePlaceFromTags place:references{post.category}
         migration AddSlugToPosts slug:string:index
         migration RemoveSlugFromPosts slug:string
         migration CreateJoinTablePostsTags posts tags
@@ -123,6 +126,7 @@ fn api() {
         scaffold admin/product name:string! price:decimal owner:references{polymorphic}
         scaffold Profile user:references:uniq bio:text
         scaffold Article title:string! body:rich_text!
+        scaffold Like liked:references{post.article}:uniq user:references
         controller Status show
         job Cleanup
         mailer User welcome

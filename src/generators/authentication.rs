@@ -1,7 +1,7 @@
 //! `generate authentication`: users who sign up, sign in and choose a new password.
 
 use super::Run;
-use super::field::parse_all;
+use super::field::{Key, parse_all};
 use super::migration::create_table;
 use crate::error::Result;
 use minijinja::context;
@@ -16,7 +16,8 @@ pub(super) fn authentication(run: &Run) -> Result<()> {
     let fields = |specs: &[&str]| parse_all(&specs.iter().map(|spec| spec.to_string()).collect::<Vec<_>>());
     create_table(run, "users", &fields(&["email_address:email!:uniq", "password:digest"])?)?;
     let mut columns = fields(&["user:references", "ip_address", "user_agent:text"])?;
-    columns.iter_mut().for_each(|column| column.has_uuid = has_uuids);
+    let key = if has_uuids { Key::Uuid } else { Key::Number };
+    columns.iter_mut().for_each(|column| column.key = key);
     create_table(run, "sessions", &columns)?;
     for model in ["session", "user"] {
         run.create(&format!("src/models/{model}.rs"), &format!("authentication/{model}.rs"), values.clone())?;

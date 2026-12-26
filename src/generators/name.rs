@@ -54,6 +54,11 @@ const TAKEN: &[&str] = &[
     "Vec",
 ];
 
+/// Whether generated code uses a type of this name for something else.
+pub(super) fn is_taken(class: &str) -> bool {
+    TAKEN.contains(&class)
+}
+
 pub(super) fn is_keyword(word: &str) -> bool {
     KEYWORDS.contains(&word)
 }
@@ -147,7 +152,7 @@ impl Name {
     /// Models have no namespaces, and some names would get in the way of generated code.
     pub fn check_model(&self) -> Result<()> {
         let class = self.class();
-        if TAKEN.contains(&class.as_str()) {
+        if is_taken(&class) {
             return Err(Error::msg(format!(
                 "a model can't be called {class}, because the code around it uses another one; try `{class}Item`"
             )));

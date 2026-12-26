@@ -1,14 +1,14 @@
 //! Finding, saving and destroying records: the methods every model has.
 
-use super::associations::{count_associated, preload_all, update_parents};
+use super::associations::{ParentLink, Reference, Trail, count_associated, preload_all, update_parents};
 use super::boxed;
-use super::db::{Db, RecordEvent};
+use super::db::{Db, RecordEvent, Row};
 use super::dirty::{self, LOCK_VERSION, overwrite};
 use super::encryption::conceal;
 use super::errors::Errors;
 use super::global_id::GlobalId;
 use super::insert::{Conflict, insert, insert_all};
-use super::key::{Change, saved_key};
+use super::key::{Change, Presence, saved_key};
 use super::model::{Model, ModelSchema};
 use super::query::Query;
 use super::tokens;
@@ -171,7 +171,7 @@ pub trait Record: Model {
     /// Whether [`Record::destroy`] was called for this record or a copy of it. Models whose key is
     /// a plain `Option` instead of an [`Id`](super::Id) don't know.
     fn is_destroyed(&self) -> bool {
-        self.history().is_some_and(|history| history.is_destroyed())
+        self.history().is_some_and(|history| history.is(Presence::Gone))
     }
 
     /// Set attributes from request parameters. Unknown and protected ones are ignored.
@@ -180,9 +180,11 @@ pub trait Record: Model {
     /// The validations report it together with everything else that is wrong ("Seats is not a
     /// number"), and a form shows the visitor what they wrote.
     ///
-    /// Fails if nested attributes are about a record that doesn't belong to this one.
+    /// Nested attributes come last, because the others may tell what they are for. It fails if they
+    /// are about a record that doesn't belong to this one.
     fn assign(&mut self, params: &Params) -> Result<()> {
-        params.iter().try_for_each(|(name, param)| dirty::assign_param(self, name, param))
+        let (nested, own): (Vec<_>, Vec<_>) = params.iter().partition(|(name, _)| name.ends_with("_attributes"));
+        own.into_iter().chain(nested).try_for_each(|(name, param)| dirty::assign_param(self, name, param))
     }
 
     /// Run all validations and return what they find.
@@ -301,12 +303,12 @@ pub trait Record: Model {
     /// Set `updated_at` to the current time, without validations or saving other changes. The
     /// callbacks for it are `after_touch`, `after_update_commit` and `after_commit`.
     fn touch(&mut self, db: &Db) -> impl Future<Output = Result<()>> + Send {
-        async move { touch(self, db, &[]).await }
+        async move { touch(self, db, &[], None).await }
     }
 
     /// Set further columns to the current time along with `updated_at`: `touch(:last_seen_at)`.
     fn touch_columns(&mut self, db: &Db, columns: &[&str]) -> impl Future<Output = Result<()>> + Send {
-        async move { touch(self, db, columns).await }
+        async move { touch(self, db, columns, None).await }
     }
 
     /// Write the [encrypted](super::encryption) attributes that the database has again, with the
@@ -753,23 +755,27 @@ async fn write<M: Model>(record: &mut M, db: &Db, creating: bool, is_written: &m
     let (parents, written);
     if creating {
         boxed(record.before_create(db)).await?;
-        parents = vec![Value::Null; M::parent_links().len()];
+        parents = vec![Reference::default(); M::parent_links().len()];
         insert(record, db).await?;
         written = true;
     } else {
         boxed(record.before_update(db)).await?;
-        parents = stored_parent_keys(record, db).await?.ok_or_else(|| gone(record))?;
+        parents = stored_parents(record, db).await?.ok_or_else(|| gone(record))?;
         written = update(record, db).await?;
     }
     dirty::mark_saved(record, creating);
     *is_written = true;
-    update_parents::<M>(db, &parents, &parent_keys(record), written).await?;
+    let trail = Trail::new(record, None);
+    update_parents::<M>(db, &parents, &current_parents(record), written, &trail).await?;
     if record.has_unsaved_associations() {
         record.save_children(db).await?;
         // The children may have added to this record's counters.
         if !M::readonly_columns().is_empty() {
             refresh(record, db, M::readonly_columns()).await?;
         }
+    }
+    if written && !creating {
+        record.touch_children(db, &trail).await?;
     }
     if storage::has_changes(record) {
         storage::save(record, db, creating).await?;
@@ -820,28 +826,25 @@ async fn update<M: Model>(record: &mut M, db: &Db) -> Result<bool> {
     }
 }
 
-/// The foreign keys to the parents this record is counted by, or touches.
-fn parent_keys<M: ModelSchema>(record: &M) -> Vec<Value> {
-    M::parent_links().iter().map(|link| record.attribute(link.foreign_key).unwrap_or_default()).collect()
+/// The parents that this record is counted by, or touches.
+fn current_parents<M: ModelSchema>(record: &M) -> Vec<Reference> {
+    M::parent_links().iter().map(|link| link.reference(|column| record.attribute(column))).collect()
 }
 
-/// The same as they are in the database; `None` if the row is gone.
-async fn stored_parent_keys<M: Model>(record: &M, db: &Db) -> Result<Option<Vec<Value>>> {
-    let columns: Vec<&str> = M::parent_links().iter().map(|link| link.foreign_key).collect();
-    if columns.is_empty() {
-        return Ok(Some(Vec::new()));
+/// The same as it is in the database; `None` if the row is gone.
+async fn stored_parents<M: Model>(record: &M, db: &Db) -> Result<Option<Vec<Reference>>> {
+    let columns: Vec<&str> = M::parent_links().iter().flat_map(ParentLink::columns).collect();
+    let parents = |row: &Row| M::parent_links().iter().map(|link| link.reference(|column| row.get(column).cloned())).collect();
+    match dirty::stored(record) {
+        _ if columns.is_empty() => Ok(Some(Vec::new())),
+        Some(row) if columns.iter().all(|column| row.get(column).is_some()) => Ok(Some(parents(row))),
+        _ => Ok(row_of(record, "update")?.select(&columns.join(", ")).rows(db).await?.first().map(parents)),
     }
-    if let Some(row) = dirty::stored(record)
-        && let Some(keys) = columns.iter().map(|column| row.get(column).cloned()).collect()
-    {
-        return Ok(Some(keys));
-    }
-    let rows = row_of(record, "update")?.select(&columns.join(", ")).rows(db).await?;
-    Ok(rows.into_iter().next().map(|row| row.into_values()))
 }
 
 async fn destroy<M: Model>(record: &M, db: &Db) -> Result<()> {
     let row = row_of(record, "destroy")?;
+    set_presence(record, Presence::Leaving);
     let mut is_deleted = false;
     let is_deleted_now = &mut is_deleted;
     let result = db
@@ -862,16 +865,19 @@ async fn destroy<M: Model>(record: &M, db: &Db) -> Result<()> {
                 Some(version) => row.where_eq(LOCK_VERSION, version),
                 None => row,
             };
-            let parents = stored_parent_keys(record, &tx).await?;
-            // Somebody else may have deleted it already, and then has taken care of the counters.
+            let parents = stored_parents(record, &tx).await?;
+            // Somebody else may have deleted it already, and then has taken care of the others.
             let deleted = row.delete_all(&tx).await? > 0;
             *is_deleted_now = deleted;
-            set_destroyed(record, true);
+            set_presence(record, Presence::Gone);
             if version.is_some() && !deleted {
                 return Err(Error::StaleObject("destroy", M::model_name().to_string()));
             }
             if let Some(parents) = parents.filter(|_| deleted) {
-                update_parents::<M>(&tx, &parents, &vec![Value::Null; parents.len()], true).await?;
+                let (nobody, trail) = (vec![Reference::default(); parents.len()], Trail::new(record, None));
+                update_parents::<M>(&tx, &parents, &nobody, true, &trail).await?;
+                record.touch_children(&tx, &trail).await?;
+                record.destroy_parents(&tx).await?;
             }
             boxed(record.after_destroy(&tx)).await
         })
@@ -879,7 +885,7 @@ async fn destroy<M: Model>(record: &M, db: &Db) -> Result<()> {
     match result {
         Ok(()) | Err(Error::AfterCommit(_)) => result.and(committed(record, db, RecordEvent::Destroy).await),
         failed => {
-            set_destroyed(record, false);
+            set_presence(record, Presence::Here);
             if is_deleted {
                 undone(record.clone(), db).await;
             }
@@ -888,13 +894,14 @@ async fn destroy<M: Model>(record: &M, db: &Db) -> Result<()> {
     }
 }
 
-fn set_destroyed<M: ModelSchema>(record: &M, is_destroyed: bool) {
+fn set_presence<M: ModelSchema>(record: &M, presence: Presence) {
     if let Some(history) = record.history() {
-        history.set_destroyed(is_destroyed);
+        history.set_presence(presence);
     }
 }
 
-async fn touch<M: Model>(record: &mut M, db: &Db, columns: &[&str]) -> Result<()> {
+/// The trail are those whose change has led to this one.
+pub(crate) async fn touch<M: Model>(record: &mut M, db: &Db, columns: &[&str], trail: Option<&Trail<'_>>) -> Result<()> {
     let row = row_of(record, "touch")?;
     if let Some(unknown) = columns.iter().find(|column| !M::column_names().contains(column)) {
         return Err(no_column::<M>(unknown));
@@ -915,8 +922,9 @@ async fn touch<M: Model>(record: &mut M, db: &Db, columns: &[&str]) -> Result<()
                 history.touched(before);
             }
             boxed(target.after_touch(&tx)).await?;
-            let parents = parent_keys(target);
-            update_parents::<M>(&tx, &parents, &parents, true).await
+            let (parents, trail) = (current_parents(target), Trail::new(target, trail));
+            update_parents::<M>(&tx, &parents, &parents, true, &trail).await?;
+            target.touch_children(&tx, &trail).await
         })
         .await;
     match result {

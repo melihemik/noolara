@@ -1,7 +1,8 @@
 //! What saving and destroying a record means for the records around it.
 
 use super::fields::{BelongsTo, HasMany, HasOne, Pending};
-use super::loading::{Scope, association, related, unknown_association};
+use super::loading::{Reference, Scope, association, load_parent, related, unknown_association};
+use super::polymorphic::{AnyModel, Variant, names, touch_record};
 use super::{Dependent, Link};
 use crate::error::{Error, Result};
 use crate::record::BoxFuture;
@@ -19,94 +20,179 @@ use crate::support::time::now;
 #[derive(Debug, Clone, Copy)]
 pub struct ParentLink {
     pub foreign_key: &'static str,
+    /// The column with the name of the parent's model, if it can be of several.
+    pub type_column: Option<&'static str>,
     /// The parent's counter column; empty for the conventional `comments_count`.
     pub counter: Option<&'static str>,
     /// The parent's column to set to the current time along with `updated_at`; empty for none.
     pub touch: Option<&'static str>,
-    pub add_to_counter: for<'a> fn(&'a Db, Value, &'a str, i64) -> BoxFuture<'a, Result<()>>,
-    pub touch_parent: for<'a> fn(&'a Db, Value, &'a str) -> BoxFuture<'a, Result<()>>,
+    add_to_counter: for<'a> fn(&'a Db, &'a Reference, &'a str, i64) -> BoxFuture<'a, Result<()>>,
+    touch_parent: for<'a> fn(&'a Db, &'a Reference, &'a str, &'a Trail<'a>) -> BoxFuture<'a, Result<()>>,
 }
 
 impl ParentLink {
-    pub const fn new<P: Model>(foreign_key: &'static str, counter: Option<&'static str>, touch: Option<&'static str>) -> Self {
-        ParentLink { foreign_key, counter, touch, add_to_counter: add_to_counter::<P>, touch_parent: touch_parent::<P> }
+    pub const fn new<P: AnyModel>(
+        foreign_key: &'static str,
+        type_column: Option<&'static str>,
+        counter: Option<&'static str>,
+        touch: Option<&'static str>,
+    ) -> Self {
+        ParentLink { foreign_key, type_column, counter, touch, add_to_counter: add_to_counter::<P>, touch_parent: touch_parent::<P> }
+    }
+
+    /// The columns that say who the parent is.
+    pub(crate) fn columns(&self) -> impl Iterator<Item = &'static str> + use<> {
+        self.type_column.into_iter().chain([self.foreign_key])
+    }
+
+    pub(crate) fn reference(&self, read: impl Fn(&str) -> Option<Value>) -> Reference {
+        Reference::read(self.type_column, self.foreign_key, read)
     }
 }
 
-fn add_to_counter<'a, P: Model>(db: &'a Db, key: Value, column: &'a str, by: i64) -> BoxFuture<'a, Result<()>> {
-    Box::pin(async move { P::unscoped().where_eq(P::primary_key(), key).update_counters(db, &[(column, by)]).await.map(|_| ()) })
+/// The record that has changed, and those before it that have led to this change. None of them has to
+/// be touched because of it: two records that touch each other would never come to an end.
+pub struct Trail<'a> {
+    table: &'static str,
+    key: Option<LookupKey>,
+    before: Option<&'a Trail<'a>>,
 }
 
-fn touch_parent<'a, P: Model>(db: &'a Db, key: Value, column: &'a str) -> BoxFuture<'a, Result<()>> {
+impl<'a> Trail<'a> {
+    pub(crate) fn new<M: ModelSchema>(record: &M, before: Option<&'a Trail<'a>>) -> Self {
+        Trail { table: M::table_name(), key: LookupKey::of(&record.id_value()), before }
+    }
+
+    pub(super) fn has<M: ModelSchema>(&self, key: &Value) -> bool {
+        let key = LookupKey::of(key);
+        std::iter::successors(Some(self), |trail| trail.before).any(|trail| trail.table == M::table_name() && trail.key == key)
+    }
+}
+
+/// Whether a parent has a column. Not all models that it can be of need one, but any of them has to
+/// have a field for it.
+fn has_column<P: AnyModel>(parent: &Variant<P>, column: &str) -> Result<bool> {
+    let has = |variant: &Variant<P>| (variant.target.columns)().contains(&column);
+    match P::MODELS {
+        [_] => Ok(true),
+        models if models.iter().any(has) => Ok(has(parent)),
+        _ => Err(Error::msg(format!("none of these has a field for the column `{column}`: {}", names::<P>().join(", ")))),
+    }
+}
+
+fn add_to_counter<'a, P: AnyModel>(db: &'a Db, parent: &'a Reference, column: &'a str, by: i64) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
-        // Loaded, because touching it goes on to its own parents.
-        if let Some(mut parent) = P::unscoped().where_eq(P::primary_key(), key).first(db).await? {
-            let columns = [column];
-            parent.touch_columns(db, if column.is_empty() { &[] } else { &columns }).await?;
+        match parent.variant::<P>() {
+            Some(variant) if has_column(variant, column)? => (variant.add_to_counter)(db, parent.key.clone(), column, by).await,
+            _ => Ok(()),
         }
-        Ok(())
     })
 }
 
-/// Update counters and timestamps of the parents after a record changed. `before` holds the
-/// foreign keys as they were (NULL for a new record), `after` as they are now (NULL when it was
-/// destroyed).
-pub(crate) async fn update_parents<M: ModelSchema>(db: &Db, before: &[Value], after: &[Value], touch: bool) -> Result<()> {
+fn touch_parent<'a, P: AnyModel>(db: &'a Db, parent: &'a Reference, column: &'a str, trail: &'a Trail<'a>) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        let Some(variant) = parent.variant::<P>() else { return Ok(()) };
+        let has_column = column.is_empty() || has_column(variant, column)?;
+        (variant.touch)(db, parent.key.clone(), if has_column { column } else { "" }, trail).await
+    })
+}
+
+/// Update counters and timestamps of the parents after a record changed. `before` says who they were
+/// (nobody for a new record), `after` who they are now (nobody when it was destroyed).
+pub(crate) async fn update_parents<M: ModelSchema>(
+    db: &Db,
+    before: &[Reference],
+    after: &[Reference],
+    touch: bool,
+    trail: &Trail<'_>,
+) -> Result<()> {
     for ((link, before), after) in M::parent_links().iter().zip(before).zip(after) {
-        let moved = LookupKey::of(before) != LookupKey::of(after);
+        let moved = before != after;
         if let Some(counter) = link.counter.filter(|_| moved) {
             let column = counter_column(counter, M::table_name());
-            for (key, by) in [(before, -1), (after, 1)] {
-                if !key.is_null() {
-                    (link.add_to_counter)(db, key.clone(), &column, by).await?;
-                }
+            for (parent, by) in [(before, -1), (after, 1)] {
+                (link.add_to_counter)(db, parent, &column, by).await?;
             }
         }
         if let Some(column) = link.touch.filter(|_| touch) {
-            for key in [before, after].into_iter().skip(usize::from(!moved)) {
-                if !key.is_null() {
-                    (link.touch_parent)(db, key.clone(), column).await?;
-                }
+            for parent in [before, after].into_iter().skip(usize::from(!moved)) {
+                (link.touch_parent)(db, parent, column, trail).await?;
             }
         }
     }
     Ok(())
 }
 
-/// A required parent has to exist (`belongs_to` is not optional by default).
-pub fn validate_parent<'a, O: ModelSchema, P: Model>(
+/// Touch the record of a `has_one` whose owner has changed (`has_one :entry, touch: true`).
+pub fn touch_child<'a, O: ModelSchema, T: Model>(
     owner: &'a O,
+    db: &'a Db,
+    name: &'static str,
+    scope: Scope<T>,
+    column: &'static str,
+    trail: &'a Trail<'a>,
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        match related::<O, T>(owner, name, scope).first(db).await? {
+            Some(mut child) if !trail.has::<T>(&child.id_value()) => touch_record(db, &mut child, column, trail).await,
+            _ => Ok(()),
+        }
+    })
+}
+
+/// A required parent has to exist (`belongs_to` is not optional by default), and one that will be
+/// saved with the record has to be valid.
+pub fn validate_parent<'a, O: ModelSchema, P: AnyModel>(
+    owner: &'a mut O,
     db: &'a Db,
     errors: &'a mut Errors,
     name: &'static str,
-    field: &'a BelongsTo<P>,
+    is_required: bool,
+    field: fn(&mut O) -> &mut BelongsTo<P>,
 ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
-        let foreign_key = &association::<O>(name).foreign_key;
-        let key = owner.attribute(foreign_key).unwrap_or_default();
-        let is_refused = dirty::refused_params(owner).iter().any(|(attribute, _)| attribute == foreign_key);
-        if is_refused {
-            // Once is enough: either there is another parent by now, or that one doesn't exist.
-            errors.remove(foreign_key);
+        let association = association::<O>(name);
+        let (reference, type_column) = (Reference::of(owner, association), &association.type_column);
+        let columns: Vec<&String> = type_column.iter().chain([&association.foreign_key]).collect();
+        let is_refused = dirty::refused_params(owner).iter().any(|(attribute, _)| columns.contains(&attribute));
+        let is_stored = dirty::stored(owner).is_some() && !columns.iter().any(|column| dirty::unsaved_change(owner, column).is_some());
+        let slot = field(owner);
+        let is_changed = slot.pending == Pending::Update;
+        let (mut is_new, mut is_here) = (false, false);
+        if let Some(parent) = slot.loaded_mut().map(P::record_mut) {
+            (is_new, is_here) = (parent.is_new(), reference.is(parent));
+            if is_new || is_changed {
+                for error in parent.validate(db).await? {
+                    errors.push(ErrorEntry { attribute: format!("{name}.{}", error.attribute), ..error });
+                }
+            }
         }
-        let exists = match field.loaded() {
-            Some(Some(parent)) if parent.is_new_record() => true,
-            _ if is_refused => false,
-            Some(Some(parent)) if LookupKey::of(&parent.id_value()) == LookupKey::of(&key) => true,
-            _ if key.is_null() => false,
-            // It existed when the record was saved with this key.
-            _ if dirty::stored(owner).is_some() && dirty::unsaved_change(owner, foreign_key).is_none() => true,
-            _ => P::unscoped().where_eq(P::primary_key(), key).exists(db).await?,
-        };
-        if !exists {
-            errors.add_kind(name, "required");
+        if is_required {
+            if is_refused {
+                // Once is enough: either there is another parent by now, or that one doesn't exist.
+                columns.iter().for_each(|column| errors.remove(column));
+            }
+            let exists = match reference.variant::<P>() {
+                _ if is_new => true,
+                _ if is_refused => false,
+                _ if is_here => true,
+                None => false,
+                // It existed when the record was saved with this key.
+                Some(_) if is_stored => true,
+                Some(variant) => (variant.exists)(db, reference.key.clone()).await?,
+            };
+            if !exists {
+                errors.add_kind(name, "required");
+            }
+        } else if let Some(column) = type_column.as_ref().filter(|_| !is_refused && reference.stranger::<P>().is_some()) {
+            errors.add_kind(column, "inclusion");
         }
         Ok(())
     })
 }
 
 /// Save a parent that was assigned but isn't saved yet, and refer to it.
-pub fn save_parent<'a, O: ModelSchema, P: Model>(
+pub fn save_parent<'a, O: ModelSchema, P: AnyModel>(
     owner: &'a mut O,
     db: &'a Db,
     name: &'static str,
@@ -114,25 +200,62 @@ pub fn save_parent<'a, O: ModelSchema, P: Model>(
 ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
         let slot = field(owner);
-        let Some(parent) = slot.loaded_mut_if(Pending::Save) else { return Ok(()) };
-        if parent.is_new_record() {
+        let pending = std::mem::take(&mut slot.pending);
+        let Some(parent) = slot.loaded_mut().filter(|_| pending != Pending::None).map(P::record_mut) else { return Ok(()) };
+        if parent.is_new() || pending == Pending::Update {
             parent.save(db).await?;
         }
-        let key = parent.id_value();
-        slot.pending = Pending::None;
-        owner.set_attribute(&association::<O>(name).foreign_key, key).map(|_| ())
+        let (model, key) = (parent.model(), parent.key());
+        refer(owner, name, model, key)
     })
 }
 
-/// Let the foreign key follow a saved parent that was assigned, so that validations see it.
-pub fn follow_parent<O: ModelSchema, P: Model>(owner: &mut O, name: &'static str, field: fn(&mut O) -> &mut BelongsTo<P>) {
-    if let Some(parent) = field(owner).loaded_mut_if(Pending::Save)
-        && let key = parent.id_value()
-        && !key.is_null()
-        && let Err(e) = owner.set_attribute(&association::<O>(name).foreign_key, key)
-    {
+/// Make the columns of a record say who its parent is.
+fn refer<O: ModelSchema>(owner: &mut O, name: &str, model: &str, key: Value) -> Result<()> {
+    let association = association::<O>(name);
+    if let Some(column) = &association.type_column {
+        owner.set_attribute(column, model.into())?;
+    }
+    owner.set_attribute(&association.foreign_key, key).map(|_| ())
+}
+
+/// Let the foreign key follow a saved parent that was assigned, so that validations see it. Of one
+/// that isn't saved yet they see the type.
+pub fn follow_parent<O: ModelSchema, P: AnyModel>(owner: &mut O, name: &'static str, field: fn(&mut O) -> &mut BelongsTo<P>) {
+    let slot = field(owner);
+    let is_pending = slot.has_changes();
+    let Some(parent) = slot.loaded_mut().filter(|_| is_pending).map(P::record_mut) else { return };
+    let (model, key) = (parent.model(), parent.key());
+    let result = match &association::<O>(name).type_column {
+        Some(column) if key.is_null() => owner.set_attribute(column, model.into()).map(|_| ()),
+        None if key.is_null() => Ok(()),
+        _ => refer(owner, name, model, key),
+    };
+    if let Err(e) = result {
         log::warn!("{} can't refer to its `{name}`: {e}", O::model_name());
     }
+}
+
+/// Let the parent go with the record (`belongs_to :entryable, dependent: :destroy`).
+pub fn destroy_parent<'a, O: ModelSchema, P: AnyModel>(
+    owner: &'a O,
+    db: &'a Db,
+    name: &'static str,
+    dependent: Dependent,
+    field: &'a BelongsTo<P>,
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        let Some(parent) = load_parent(owner, db, name, field).await? else { return Ok(()) };
+        let parent = parent.record();
+        // It may be the other way round: the record goes because its parent does.
+        if parent.is_new() || parent.is_leaving() {
+            return Ok(());
+        }
+        match dependent {
+            Dependent::Destroy => parent.destroy(db).await,
+            _ => parent.delete(db).await,
+        }
+    })
 }
 
 /// Validate records that will be saved together with their owner.
@@ -257,17 +380,17 @@ async fn release<T: Model>(db: &Db, relation: Query<T>, dependent: Dependent) ->
 /// The counter cache column of a `has_many`, and how many records there are.
 pub(crate) async fn count_associated<M: ModelSchema>(db: &Db, id: &Value, name: &str) -> Result<(String, i64)> {
     let association = M::associations().iter().find(|a| a.name == name).ok_or_else(|| unknown_association::<M>(name))?;
-    let links = (association.target.parent_links)();
+    let target = association.target().map_err(Error::msg)?;
+    let links = (target.parent_links)();
     let link = links.iter().find(|link| link.foreign_key == association.foreign_key && association.through.is_none());
     let Some(counter) = link.and_then(|link| link.counter) else {
         return Err(Error::msg(format!("`{name}` has no counter cache")));
     };
-    let table = (association.target.table)();
-    let mut rows: Query<()> = Query::table(table).where_eq(&association.foreign_key, id);
-    if let Some((column, model)) = &association.polymorphic {
-        rows = rows.where_eq(column, *model);
+    let mut rows = Query::of(target).where_eq(&association.foreign_key, id);
+    if let Some(column) = &association.type_column {
+        rows = rows.where_eq(column, association.owner);
     }
-    Ok((counter_column(counter, table), rows.count(db).await?))
+    Ok((counter_column(counter, (target.table)()), rows.count(db).await?))
 }
 
 fn counter_column(name: &str, table: &str) -> String {
@@ -308,7 +431,7 @@ pub fn destroy_related<'a, O: ModelSchema, T: Model>(
 
 /// The rows of a join table that belong to the owner.
 fn link_rows(link: &Link) -> Query<()> {
-    let of_owner = Query::table(&link.table).where_eq(&link.owner_column, &link.owner_key);
+    let of_owner = link.target.map_or_else(|| Query::table(&link.table), Query::of).where_eq(&link.owner_column, &link.owner_key);
     link.values.iter().fold(of_owner, |rows, (column, value)| rows.where_eq(column, value))
 }
 
@@ -320,6 +443,9 @@ pub(crate) async fn link(db: &Db, link: &Link, key: &Value) -> Result<()> {
     let mut row: Vec<(&str, Value)> = vec![(&link.owner_column, link.owner_key.clone()), (&link.target_column, key.clone())];
     row.extend(link.values.iter().map(|(c, v)| (c.as_str(), v.clone())));
     if let Some(target) = &link.target {
+        for (column, value) in &mut row {
+            *value = (target.cast)(column, std::mem::take(value))?;
+        }
         if let Some(key) = (target.new_key)() {
             row.push(((target.primary_key)(), key));
         }

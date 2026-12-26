@@ -8,7 +8,7 @@ use crate::record::value::{FromValue, Value};
 /// `SUM(column)`, given a column or an SQL expression.
 fn call(function: &str, column: &Expr) -> Expr {
     match column {
-        Expr::Column(name) => Expr::Column(format!("{function}({name})")),
+        Expr::Column(name) | Expr::Text(name) => Expr::Column(format!("{function}({name})")),
         Expr::Raw(sql) => Expr::Raw(format!("{function}({sql})")),
     }
 }
@@ -187,7 +187,7 @@ impl<M> Query<M> {
         let groups = self.relation.group.clone();
         for group in groups {
             self = match group {
-                Expr::Column(name) => self.edit(|r| r.order.push(Order::asc(name))),
+                Expr::Column(name) | Expr::Text(name) => self.edit(|r| r.order.push(Order::asc(name))),
                 Expr::Raw(sql) => self.order_sql(&sql, ()),
             };
         }
@@ -197,7 +197,7 @@ impl<M> Query<M> {
 
 fn as_sql(expression: &Expr) -> &str {
     match expression {
-        Expr::Raw(sql) | Expr::Column(sql) => sql,
+        Expr::Raw(sql) | Expr::Column(sql) | Expr::Text(sql) => sql,
     }
 }
 

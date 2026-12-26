@@ -86,6 +86,9 @@ pub(crate) struct Unsaved {
     pub ids: Option<Vec<Value>>,
     /// The keys of the records that will be destroyed. The key of a single one doesn't matter.
     pub destroyed: Option<Vec<String>>,
+    /// The name of the model of a parent that was assigned. The record's type column may not have it
+    /// yet.
+    pub model: Option<&'static str>,
     /// Files that are uploaded already, but don't belong to the record yet.
     pub uploads: Vec<Value>,
 }

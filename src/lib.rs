@@ -88,7 +88,7 @@ pub mod view;
 
 pub use cli::main as run;
 pub use error::{Error, Result};
-pub use noolara_macros::Model;
+pub use noolara_macros::{Model, Polymorphic};
 
 /// The template engine, for [helpers of your own](app::Application::helpers).
 pub use minijinja;
@@ -100,7 +100,6 @@ extern crate self as noolara;
 
 /// Everything an application usually needs: `use noolara::prelude::*;`.
 pub mod prelude {
-    pub use crate::Model;
     pub use crate::app::{App, Application, Next};
     pub use crate::cable::{Channel, Subscription};
     pub use crate::config::{Config, Environment};
@@ -113,7 +112,7 @@ pub mod prelude {
     pub use crate::monitoring::ReportError;
     pub use crate::record::{
         BelongsTo, ColumnType, Db, Errors, FromValue, HasMany, HasOne, HasSecurePassword, Id, Migration, Model, ModelSchema, Order, Page,
-        Query, Record, Schema, ToValue, Value,
+        Polymorphic, Query, Record, Schema, ToValue, Value,
     };
     pub use crate::rich_text::{Embeddable, HasRichText, RichText};
     pub use crate::routing::{Router, ScopeOptions};
@@ -121,7 +120,7 @@ pub mod prelude {
     pub use crate::support::time::{DurationExt, NumericDuration, TimeExt, Tz, now, today};
     pub use crate::support::{Blank, StringExt};
     pub use crate::view::{TurboStream, context};
-    pub use crate::{db_enum, values};
+    pub use crate::{Model, Polymorphic, db_enum, values};
     pub use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
     pub use rust_decimal::Decimal;
     pub use serde::{Deserialize, Serialize};

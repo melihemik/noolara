@@ -297,6 +297,15 @@ impl Model {
                 );
                 return attr::error(field.ident.span(), message);
             }
+            if let Some(type_column) = association.parent_type(field)
+                && self.column(&type_column).is_none()
+            {
+                let message = format!(
+                    "`{}` needs the name of the model as well: a field `{type_column}: String` (or `Option<String>` if there may be none)",
+                    field.name
+                );
+                return attr::error(field.ident.span(), message);
+            }
         }
         Ok(())
     }

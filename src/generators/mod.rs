@@ -229,14 +229,19 @@ Fields are a name and a type, and can have more to them:
   title:string!                there is always a value
   email:email:uniq             no two records have the same (`index` makes it fast to find)
   code:string{8}               at most 8 characters
-  price:decimal{10,2}          10 digits, 2 of them after the point; or decimal{10.2} without quotes
+  price:decimal{10,2}          10 digits, 2 of them after the point
   user:references              belongs to a User
+  author:references{user}      belongs to a User as well, who is called author here
+  owner:references{user,team}  belongs to a User or to a Team
   owner:references{polymorphic}
-                               belongs to records of different models
+                               has the key and the type of any record
   password:digest              asked for twice, and only its digest is saved
   api_key:token                a random secret
   cover:attachment             a file; photos:attachments are several
   body:rich_text               written in an editor, with formatting, pictures and files
+
+Shells have their own idea of {10,2} and {user,team}, unless there are quotes around the field.
+{10.2} and {user.team} are the same without them.
 
 Types:
   string text email integer smallint bigint float decimal boolean datetime date time

@@ -1,6 +1,6 @@
 //! The untyped half of a [`Query`](super::Query): its clauses and their rendering as SQL.
 
-use super::sql::{Condition, Expr, Join, JoinValue, Order, OrderBy, Sql};
+use super::sql::{Condition, Expr, Join, JoinValue, KeyColumn, Order, OrderBy, Sql};
 use crate::error::{Error, Result};
 use crate::record::associations::{Association, AssociationKind, Link, Target, Through};
 use crate::record::db::{Db, Dialect, Row};
@@ -275,8 +275,51 @@ impl Relation {
     /// Whether there is an associated record, as a condition on the primary key.
     pub fn associated(&mut self, path: &str, missing: bool) -> Condition {
         let mut keys = Relation { primary_key: self.primary_key, model: self.model, ..Relation::new(self.table.clone()) };
-        keys.join_association(path, false);
+        match self.association(path).filter(|association| association.targets.len() > 1) {
+            Some(association) => {
+                let of_one = |target: &Target| vec![keys.is_of_model(association, *target), keys.is_there(association, *target)];
+                let of_any = association.targets.iter().map(of_one).reduce(|one, other| vec![Condition::Or(one, other)]);
+                keys.conditions.extend(of_any.into_iter().flatten());
+            }
+            None => {
+                keys.join_association(path, false);
+            }
+        }
         Condition::InQuery { column: self.primary_key_column(), query: self.nest_keys(keys), negated: missing }
+    }
+
+    fn association(&self, name: &str) -> Option<&'static Association> {
+        self.model.and_then(|model| (model.associations)().iter().find(|association| association.name == name))
+    }
+
+    /// Whether the type column of a polymorphic `belongs_to` names this model.
+    fn is_of_model(&self, association: &Association, model: Target) -> Condition {
+        let column = self.resolve(association.type_column.as_deref().unwrap_or_default());
+        Condition::Compare { column, op: "=", value: Value::from((model.model)()) }
+    }
+
+    /// Whether the foreign key of a `belongs_to` is one of the keys of this model.
+    fn is_there(&self, association: &Association, model: Target) -> Condition {
+        let mut keys = Relation::of(model);
+        let is_text = self.model.is_some_and(|model| model.is_text(&association.foreign_key));
+        let as_it_is = !is_text || model.is_text(keys.primary_key);
+        keys.select.push(if as_it_is { Expr::Column } else { Expr::Text }(keys.primary_key_column()));
+        Condition::InQuery { column: self.resolve(&association.foreign_key), query: Box::new(keys), negated: false }
+    }
+
+    /// Only what belongs to the record of this model with this key.
+    pub fn belong_to(&mut self, name: &str, model: &str, key: Value) {
+        let association = self.association(name).filter(|association| association.kind == AssociationKind::BelongsTo);
+        let association = association.ok_or_else(|| format!("there is no `belongs_to` with the name `{name}` on `{}`", self.table));
+        match association.and_then(|association| Ok((association, association.target_like(model)?))) {
+            Ok((association, target)) => {
+                let of_model = association.type_column.is_some().then(|| self.is_of_model(association, target));
+                // Nothing belongs to a record that isn't saved yet.
+                let of_record = if key.is_null() { Condition::Never } else { self.compare(&association.foreign_key, "=", key) };
+                self.conditions.extend(of_model.into_iter().chain([of_record]));
+            }
+            Err(message) => self.fail(message),
+        }
     }
 
     pub fn merge(&mut self, other: Relation) {
@@ -458,56 +501,58 @@ impl Relation {
 
     /// Join a (dotted) path of associations; returns the name the last table goes by.
     pub fn join_association(&mut self, path: &str, left: bool) -> Option<String> {
-        let mut associations = self.model.map_or(&[][..], |model| (model.associations)());
-        let mut owner = Side { name: self.table.clone(), primary_key: self.primary_key };
+        let mut side = self.model.map(|model| Side { name: self.table.clone(), model });
         for name in path.split('.') {
-            let Some(association) = associations.iter().find(|a| a.name == name) else {
-                self.fail(format!("there is no association `{name}` to join on `{}`", owner.name));
-                return None;
+            let association = side.as_ref().and_then(|owner| Some((owner, owner.association(name)?)));
+            let joined = match association {
+                Some((owner, association)) => association.target().and_then(|target| self.join_one(owner, association, target, left)),
+                None => {
+                    let table = side.as_ref().map_or(&self.table, |owner| &owner.name);
+                    Err(format!("there is no association `{name}` to join on `{table}`"))
+                }
             };
-            owner = self.join_one(&owner, association, associations, left)?;
-            associations = (association.target.associations)();
+            match joined {
+                Ok(next) => side = Some(next),
+                Err(message) => {
+                    self.fail(message);
+                    return None;
+                }
+            }
         }
-        Some(owner.name)
+        side.map(|side| side.name)
     }
 
-    fn join_one(&mut self, owner: &Side, association: &Association, siblings: &'static [Association], left: bool) -> Option<Side> {
-        let column = |side: &str, column: &str| format!("{side}.{column}");
-        let owner_key = JoinValue::Column(column(&owner.name, owner.primary_key));
-        let (table, primary_key) = ((association.target.table)(), (association.target.primary_key)());
+    /// Join the table of `target`, which is (one of) those that the association leads to.
+    fn join_one(&mut self, owner: &Side, association: &Association, target: Target, left: bool) -> Result<Side, String> {
+        let column = |table: &str, column: &str| format!("{table}.{column}");
+        let (table, primary_key) = ((target.table)(), (target.primary_key)());
+        let owner_key = (owner.model.primary_key)();
         let name = match &association.through {
             Some(Through::Association { .. }) => {
-                let (via, source) = match association.through_parts(siblings) {
-                    Ok(parts) => parts,
-                    Err(message) => {
-                        self.fail(message);
-                        return None;
-                    }
-                };
-                let hop = self.join_one(owner, via, siblings, left)?;
-                return self.join_one(&hop, source, (via.target.associations)(), left);
+                let (via, source) = association.through_parts((owner.model.associations)())?;
+                let hop = self.join_one(owner, via, via.target()?, left)?;
+                return self.join_one(&hop, source, target, left);
             }
             Some(Through::Table { table: join_table, target_key }) => {
                 let link = self.join_table(left, join_table, &format!("{}_join", association.name), |link| {
-                    vec![(column(link, &association.foreign_key), owner_key.clone())]
+                    vec![(column(link, &association.foreign_key), JoinValue::Column(column(&owner.name, owner_key)))]
                 });
                 let target_key = JoinValue::Column(column(&link, target_key));
                 self.join_table(left, table, association.name, |t| vec![(column(t, primary_key), target_key.clone())])
             }
             None => self.join_table(left, table, association.name, |t| {
-                let mut on = vec![match association.kind {
-                    AssociationKind::BelongsTo => {
-                        (column(t, primary_key), JoinValue::Column(column(&owner.name, &association.foreign_key)))
-                    }
-                    _ => (column(t, &association.foreign_key), owner_key.clone()),
-                }];
-                if let Some((type_column, model)) = &association.polymorphic {
-                    on.push((column(t, type_column), JoinValue::Value(Value::from(*model))));
-                }
-                on
+                // The columns are in the table of the one that belongs to the other.
+                let foreign_key = &association.foreign_key;
+                let (own, others, child, parent) = match association.kind {
+                    AssociationKind::BelongsTo => (primary_key, foreign_key.as_str(), owner.name.as_str(), (target.model)()),
+                    _ => (foreign_key.as_str(), owner_key, t, association.owner),
+                };
+                let key = KeyColumn::new(t, own, target).equals(KeyColumn::new(&owner.name, others, owner.model));
+                let of_model = association.type_column.iter().map(|name| (column(child, name), JoinValue::Value(Value::from(parent))));
+                std::iter::once(key).chain(of_model).collect()
             }),
         };
-        Some(Side { name, primary_key })
+        Ok(Side { name, model: target })
     }
 
     /// Join a table unless the same join is there already, and return the name it goes by. A
@@ -536,8 +581,14 @@ impl Relation {
     }
 }
 
-/// One side of a join: the name its table goes by, and its key.
+/// One side of a join: the name its table goes by, and its model.
 struct Side {
     name: String,
-    primary_key: &'static str,
+    model: Target,
+}
+
+impl Side {
+    fn association(&self, name: &str) -> Option<&'static Association> {
+        (self.model.associations)().iter().find(|association| association.name == name)
+    }
 }

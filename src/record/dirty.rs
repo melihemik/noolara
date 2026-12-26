@@ -111,6 +111,15 @@ pub(crate) fn assign_param<M: ModelSchema>(record: &mut M, name: &str, param: Pa
     Ok(())
 }
 
+/// Make the validations complain about an attribute, as long as it stays the way it is.
+pub(crate) fn refuse<M: ModelSchema>(record: &mut M, attribute: &str, kind: &str) {
+    let kept = record.attribute(attribute);
+    let param = kept.as_ref().map(Value::to_json).unwrap_or_default();
+    if let Some(history) = record.history_mut() {
+        history.set_refused(attribute, Some(Refused { attribute: attribute.to_string(), kind: kind.to_string(), param, kept }));
+    }
+}
+
 /// The attributes that couldn't take the last parameter for them, and what is wrong with it.
 pub(crate) fn refused_params<M: ModelSchema>(record: &M) -> Vec<(String, String)> {
     let all = record.history().map(History::refused).unwrap_or_default();

@@ -66,7 +66,7 @@ mod tokens;
 pub mod validations;
 pub mod value;
 
-pub use associations::{BelongsTo, HasMany, HasOne};
+pub use associations::{BelongsTo, HasMany, HasOne, Polymorphic};
 pub use db::{Db, Dialect, ExecResult, FromRow, Row};
 pub use encryption::Encryption;
 pub use errors::{ErrorEntry, Errors};

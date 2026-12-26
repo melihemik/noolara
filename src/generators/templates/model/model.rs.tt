@@ -16,3 +16,15 @@ pub struct <%= class %> {
 }
 
 impl Model for <%= class %> {}
+<% for choice in choices %>
+
+/// The models behind `<%= class %>::<%= choice.field %>`.
+#[derive(Polymorphic, Debug, Clone, Serialize)]
+#[serde(untagged)]
+#[allow(clippy::large_enum_variant)]
+pub enum <%= choice.name %> {
+<% for model in choice.models %>
+    <%= model %>(<%= model %>),
+<% endfor %>
+}
+<% endfor %>

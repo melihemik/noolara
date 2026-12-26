@@ -1,10 +1,13 @@
 //! Assigning associated records from request parameters: nested attributes and lists of ids.
 
-use super::fields::{HasMany, HasOne, Pending};
+use super::fields::{BelongsTo, HasMany, HasOne, Pending};
+use super::loading::{Reference, association};
+use super::polymorphic::{AnyRecord, Build};
 use crate::error::{Error, Result};
 use crate::http::Param;
-use crate::record::dirty::assign_param;
-use crate::record::model::Model;
+use crate::record::dirty::{assign_param, refuse};
+use crate::record::key::LookupKey;
+use crate::record::model::{Model, ModelSchema};
 use crate::record::value::{FromValue, Value};
 use crate::support::inflector::singularize;
 use serde_json::Value as Json;
@@ -45,9 +48,25 @@ fn all_blank(attributes: Param<'_>) -> bool {
     attributes.entries().all(|(name, value)| name == "_destroy" || is_blank(&value))
 }
 
-fn assign<T: Model>(record: &mut T, attributes: Param<'_>) -> Result<()> {
-    let mut own = attributes.entries().filter(|(name, _)| *name != "id" && *name != "_destroy");
-    own.try_for_each(|(name, value)| assign_param(record, name, value))
+/// The key of the record that they are for, if it's one that is there already.
+fn key_of(attributes: Param<'_>) -> Option<Value> {
+    attributes.get("id").filter(|id| !is_blank(id)).map(Value::from_json)
+}
+
+/// Whether the record is another one than the attributes are for.
+fn is_other(record: Option<&dyn AnyRecord>, key: Option<&Value>) -> bool {
+    key.is_some_and(|key| record.is_none_or(|record| LookupKey::of(&record.key()) != LookupKey::of(key)))
+}
+
+fn not_loaded(model: &str, key: &Value) -> Error {
+    Error::RecordNotFound(format!("{model} with the key {key} (nested attributes are only for records that are loaded)"))
+}
+
+/// The same as [`Record::assign`](crate::record::Record::assign) for nested attributes.
+pub(super) fn assign<T: Model>(record: &mut T, attributes: Param<'_>) -> Result<()> {
+    let all = attributes.entries().filter(|(name, _)| *name != "id" && *name != "_destroy");
+    let (nested, own): (Vec<_>, Vec<_>) = all.partition(|(name, _)| name.ends_with("_attributes"));
+    own.into_iter().chain(nested).try_for_each(|(name, value)| assign_param(record, name, value))
 }
 
 /// `post[comments_attributes][0][body]=...` (`accepts_nested_attributes_for :comments`). An
@@ -60,13 +79,10 @@ pub fn assign_nested_many<T: Model + Default>(field: &mut HasMany<T>, value: Par
     };
     for attributes in entries.into_iter().filter(|entry| entry.is_object()) {
         let destroy = truthy(attributes.get("_destroy"));
-        match attributes.get("id").filter(|id| !is_blank(id)).map(Value::from_json) {
-            Some(id) => {
-                let position = field
-                    .records_mut()
-                    .iter()
-                    .position(|r| r.id_value().to_string() == id.to_string())
-                    .ok_or_else(|| Error::RecordNotFound(format!("{} with '{}'={id}", T::model_name(), T::primary_key())))?;
+        match key_of(attributes) {
+            Some(key) => {
+                let position = field.records_mut().iter().position(|record| !is_other(Some(record), Some(&key)));
+                let position = position.ok_or_else(|| not_loaded(T::model_name(), &key))?;
                 if destroy && options.allow_destroy {
                     let key = field.records_mut()[position].id_value();
                     field.changes_mut().destroy.push(key);
@@ -94,8 +110,11 @@ pub fn assign_nested_one<T: Model + Default>(field: &mut HasOne<T>, attributes: 
     if !attributes.is_object() {
         return Err(Error::msg("nested attributes must be an object"));
     }
-    let destroy = truthy(attributes.get("_destroy"));
+    let (key, destroy) = (key_of(attributes), truthy(attributes.get("_destroy")));
     match field.loaded_mut() {
+        record if is_other(record.as_deref().map(|record| record as &dyn AnyRecord), key.as_ref()) => {
+            return Err(not_loaded(T::model_name(), &key.unwrap_or_default()));
+        }
         Some(_) if destroy && options.allow_destroy => field.pending = Pending::Destroy,
         Some(record) => {
             assign(record, attributes)?;
@@ -107,6 +126,53 @@ pub fn assign_nested_one<T: Model + Default>(field: &mut HasOne<T>, attributes: 
             assign(&mut record, attributes)?;
             *field = record.into();
         }
+    }
+    Ok(())
+}
+
+/// `entry[entryable_attributes][subject]=...` (`accepts_nested_attributes_for :entryable`). They are
+/// for the parent there is, which has to be loaded, or else for a new one. If it can be of several
+/// models, the type column says which one it is.
+pub fn assign_nested_parent<O: ModelSchema, P: Build<()>>(
+    owner: &mut O,
+    name: &'static str,
+    attributes: Param<'_>,
+    options: Nested,
+    field: fn(&mut O) -> &mut BelongsTo<P>,
+) -> Result<()> {
+    if !attributes.is_object() {
+        return Err(Error::msg("nested attributes must be an object"));
+    }
+    let association = association::<O>(name);
+    let (reference, key) = (Reference::of(owner, association), key_of(attributes));
+    let slot = field(owner);
+    let is_loaded = slot.is_loaded();
+    if let Some(parent) = slot.loaded_mut().map(P::record_mut) {
+        // The type column doesn't know about a new parent before the record is validated.
+        let is_meant = reference.model.as_ref().is_none_or(|model| model.is_empty() || model == parent.model());
+        if (reference.is(parent) || parent.is_new() && is_meant) && !is_other(Some(parent), key.as_ref()) {
+            parent.assign(attributes)?;
+            slot.pending = Pending::Update;
+            return Ok(());
+        }
+    }
+    let is_not_loaded = !is_loaded && !reference.is_unset();
+    if let Some(key) = key.or_else(|| is_not_loaded.then_some(reference.key)) {
+        return Err(not_loaded(name, &key));
+    }
+    if options.reject_blank && all_blank(attributes) {
+        return Ok(());
+    }
+    match (P::build(reference.model.as_deref()), &association.type_column) {
+        (Some(mut parent), _) => {
+            parent.record_mut().assign(attributes)?;
+            *field(owner) = parent.into();
+        }
+        (None, Some(column)) => {
+            let is_blank = reference.model.is_none_or(|model| model.is_empty());
+            refuse(owner, column, if is_blank { "blank" } else { "inclusion" });
+        }
+        (None, None) => {}
     }
     Ok(())
 }

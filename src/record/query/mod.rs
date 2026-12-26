@@ -9,9 +9,9 @@ mod writes;
 pub use finders::Page;
 pub(crate) use relation::{Owner, Relation};
 pub use sql::Order;
-pub(crate) use sql::{Condition, Expr, Join, JoinValue, Sql};
+pub(crate) use sql::{Condition, Expr, Join, JoinValue, KeyColumn, Sql};
 
-use super::associations::Target;
+use super::associations::{AnyModel, Target};
 use super::db::Dialect;
 use super::model::ModelSchema;
 use super::value::{IntoValues, ToValue, Value};
@@ -94,6 +94,13 @@ impl<M: ModelSchema> Query<M> {
     pub fn excluding<'a>(self, records: impl IntoIterator<Item = &'a M>) -> Self {
         let keys: Vec<Value> = records.into_iter().map(M::id_value).filter(|key| !key.is_null()).collect();
         self.where_not_in(M::primary_key(), keys)
+    }
+}
+
+impl Query<()> {
+    /// Every row of a model's table, for those who don't have the type of the model.
+    pub(crate) fn of(model: Target) -> Self {
+        Query::from(Relation::of(model))
     }
 }
 
@@ -255,6 +262,25 @@ impl<M> Query<M> {
 
     pub fn where_not_exists<N>(self, query: Query<N>) -> Self {
         self.condition(|r| Condition::Exists { query: r.nest(*query.relation), negated: true })
+    }
+
+    /// Records that belong to this one, by the name of their association (`where(author: ada)`):
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # #[derive(Model, Clone, Default)] struct User { id: Id, name: String }
+    /// # #[derive(Model, Clone, Default)] struct Post { id: Id, author_id: i64, author: BelongsTo<User> }
+    /// # impl Model for User {} impl Model for Post {}
+    /// # async fn demo(db: &Db, ada: User) -> noolara::Result<()> {
+    /// let by_ada = Post::query().where_record("author", &ada).all(db).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// If they can belong to [several models](super::associations#parents-of-several-models), the one of
+    /// the record matters, too.
+    pub fn where_record<P: AnyModel>(self, association: &str, record: &P) -> Self {
+        let record = record.record();
+        self.edit(|r| r.belong_to(association, record.model(), record.key()))
     }
 
     /// Records that have at least one associated record (`where.associated(:comments)`).

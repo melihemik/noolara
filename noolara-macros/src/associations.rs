@@ -4,6 +4,7 @@ use crate::attributes as attr;
 use crate::model::{Field, Model};
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
+use syn::meta::ParseNestedMeta;
 use syn::spanned::Spanned;
 use syn::{GenericArgument, PathArguments, Result, Type};
 
@@ -25,7 +26,11 @@ pub struct Association {
     counter_cache: Option<String>,
     touch: Option<String>,
     dependent: Option<&'static str>,
-    polymorphic: Option<String>,
+    /// `belongs_to` only: whether the parent can be of several models.
+    is_polymorphic: bool,
+    /// The name of the polymorphic `belongs_to` on the other side.
+    counterpart: Option<String>,
+    foreign_type: Option<String>,
     through: Option<String>,
     source: Option<String>,
     scope: Option<syn::Expr>,
@@ -82,7 +87,9 @@ impl Association {
             counter_cache: None,
             touch: None,
             dependent: None,
-            polymorphic: None,
+            is_polymorphic: false,
+            counterpart: None,
+            foreign_type: None,
             through: None,
             source: None,
             scope: None,
@@ -125,55 +132,73 @@ impl Association {
             self.join_table = Some(join_table);
             return Ok(());
         }
-        let belongs_to = self.kind == Kind::BelongsTo;
+        let kind = self.kind;
         attr::attribute(attribute, |meta| {
-            match (attr::name(&meta).as_str(), belongs_to) {
+            match (attr::name(&meta).as_str(), kind) {
                 ("foreign_key", _) => self.foreign_key = Some(attr::string(&meta)?),
-                ("optional", true) => self.required = Some(false),
-                ("required", true) => self.required = Some(true),
-                ("counter_cache", true) => self.counter_cache = Some(attr::optional_string(&meta)?.unwrap_or_default()),
-                ("touch", true) => self.touch = Some(attr::optional_string(&meta)?.unwrap_or_default()),
-                (_, true) => {
-                    return Err(attr::unknown(&meta, "foreign_key, optional, required, counter_cache or touch"));
+                ("foreign_type", _) => self.foreign_type = Some(attr::string(&meta)?),
+                ("polymorphic", Kind::BelongsTo) => self.is_polymorphic = true,
+                ("optional", Kind::BelongsTo) => self.required = Some(false),
+                ("required", Kind::BelongsTo) => self.required = Some(true),
+                ("counter_cache", Kind::BelongsTo) => self.counter_cache = Some(attr::optional_string(&meta)?.unwrap_or_default()),
+                ("touch", Kind::BelongsTo | Kind::HasOne) => self.touch = Some(attr::optional_string(&meta)?.unwrap_or_default()),
+                ("dependent", _) => self.dependent = Some(self.parse_dependent(&meta)?),
+                ("nested", _) => self.nested = Some(self.parse_nested(&meta)?),
+                (_, Kind::BelongsTo) => {
+                    let known = "foreign_key, optional, required, polymorphic, foreign_type, counter_cache, touch, dependent or nested";
+                    return Err(attr::unknown(&meta, known));
                 }
-                ("dependent", false) => {
-                    self.dependent = Some(match attr::string(&meta)?.as_str() {
-                        "destroy" => "Destroy",
-                        "delete_all" => "DeleteAll",
-                        "nullify" => "Nullify",
-                        "restrict" | "restrict_with_error" => "Restrict",
-                        _ => return Err(meta.error("expected \"destroy\", \"delete_all\", \"nullify\" or \"restrict\"")),
-                    })
+                ("as", _) => self.counterpart = Some(attr::string(&meta)?),
+                ("through", _) => self.through = Some(attr::string(&meta)?),
+                ("source", _) => self.source = Some(attr::string(&meta)?),
+                ("scope", _) => self.scope = Some(meta.value()?.parse()?),
+                (_, Kind::HasOne) => {
+                    let known = "foreign_key, dependent, touch, as, foreign_type, through, source, scope or nested";
+                    return Err(attr::unknown(&meta, known));
                 }
-                ("as", false) => self.polymorphic = Some(attr::string(&meta)?),
-                ("through", false) => self.through = Some(attr::string(&meta)?),
-                ("source", false) => self.source = Some(attr::string(&meta)?),
-                ("scope", false) => self.scope = Some(meta.value()?.parse()?),
-                ("nested", false) => {
-                    let mut nested = Nested::default();
-                    attr::options(&meta, |meta| {
-                        match attr::name(&meta).as_str() {
-                            "allow_destroy" => nested.allow_destroy = true,
-                            "reject_blank" => nested.reject_blank = true,
-                            _ => return Err(attr::unknown(&meta, "allow_destroy or reject_blank")),
-                        }
-                        Ok(())
-                    })?;
-                    self.nested = Some(nested);
-                }
-                (_, false) => {
-                    return Err(attr::unknown(&meta, "foreign_key, dependent, as, through, source, scope or nested"));
+                (_, Kind::HasMany) => {
+                    let known = "foreign_key, dependent, as, foreign_type, through, source, scope or nested";
+                    return Err(attr::unknown(&meta, known));
                 }
             }
             Ok(())
         })?;
-        if self.through.is_some() && (self.polymorphic.is_some() || self.foreign_key.is_some()) {
+        if self.foreign_type.is_some() && !self.is_polymorphic && self.counterpart.is_none() {
+            let other = if kind == Kind::BelongsTo { "polymorphic" } else { "as" };
+            return attr::error(attribute.span(), format!("`foreign_type` goes together with `{other}`"));
+        }
+        if self.through.is_some() && (self.counterpart.is_some() || self.foreign_key.is_some()) {
             return attr::error(attribute.span(), "with `through`, the keys are those of the association it goes through");
         }
         if self.source.is_some() && self.through.is_none() {
             return attr::error(attribute.span(), "`source` goes together with `through`");
         }
         Ok(())
+    }
+
+    fn parse_dependent(&self, meta: &ParseNestedMeta) -> Result<&'static str> {
+        Ok(match (attr::string(meta)?.as_str(), self.kind) {
+            ("destroy", _) => "Destroy",
+            ("delete", Kind::BelongsTo) | ("delete_all", Kind::HasOne | Kind::HasMany) => "DeleteAll",
+            (_, Kind::BelongsTo) => return Err(meta.error("expected \"destroy\" or \"delete\"")),
+            ("nullify", _) => "Nullify",
+            ("restrict" | "restrict_with_error", _) => "Restrict",
+            _ => return Err(meta.error("expected \"destroy\", \"delete_all\", \"nullify\" or \"restrict\"")),
+        })
+    }
+
+    fn parse_nested(&self, meta: &ParseNestedMeta) -> Result<Nested> {
+        let mut nested = Nested::default();
+        attr::options(meta, |meta| {
+            match (attr::name(&meta).as_str(), self.kind) {
+                ("reject_blank", _) => nested.reject_blank = true,
+                (_, Kind::BelongsTo) => return Err(attr::unknown(&meta, "reject_blank")),
+                ("allow_destroy", _) => nested.allow_destroy = true,
+                _ => return Err(attr::unknown(&meta, "allow_destroy or reject_blank")),
+            }
+            Ok(())
+        })?;
+        Ok(nested)
     }
 
     pub fn is_many(&self) -> bool {
@@ -183,6 +208,17 @@ impl Association {
     /// The column of this model that refers to the parent.
     pub fn parent_key(&self, field: &Field) -> Option<String> {
         (self.kind == Kind::BelongsTo).then(|| self.foreign_key.clone().unwrap_or_else(|| format!("{}_id", field.name)))
+    }
+
+    /// The column of this model with the name of the parent's model.
+    pub fn parent_type(&self, field: &Field) -> Option<String> {
+        self.is_polymorphic.then(|| self.foreign_type.clone().unwrap_or_else(|| format!("{}_type", field.name)))
+    }
+
+    /// The type column, whichever side it's on.
+    fn type_column(&self, field: &Field) -> Option<String> {
+        let of_child = |name: &String| self.foreign_type.clone().unwrap_or_else(|| format!("{name}_type"));
+        self.parent_type(field).or_else(|| self.counterpart.as_ref().map(of_child))
     }
 
     fn is_required(&self, model: &Model, field: &Field) -> bool {
@@ -233,50 +269,61 @@ pub fn expand(model: &Model) -> Expansion {
         return expansion;
     }
     let (mut definitions, mut links, mut preloads, mut inverses) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut validate, mut parents, mut children, mut dependents) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut validate, mut parents, mut children, mut touches) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut dependents, mut dependent_parents) = (Vec::new(), Vec::new());
     let (mut idents, mut names) = (Vec::new(), Vec::new());
     for (field, association) in model.associations() {
         let (ident, name, target, scope) = (&field.ident, &field.name, &association.target, association.scope());
         idents.push(ident);
         names.push(name);
         definitions.push(association.definition(model, field));
-        let assign = match association.kind {
-            Kind::BelongsTo => quote!(#a::BelongsTo::from_loaded(records.into_iter().next())),
-            Kind::HasOne => quote!(#a::HasOne::from_loaded(records.into_iter().next())),
-            Kind::HasMany => quote!(#a::HasMany::from_loaded(records)),
-        };
-        preloads.push(quote! {
-            #name => #a::preload::<Self, #target>(db, records, #name, nested, #scope, |owner, records| owner.#ident = #assign),
-        });
         let slot = quote!(|owner| &mut owner.#ident);
+        let assign = match association.kind {
+            Kind::HasMany => quote!(#a::HasMany::from_loaded(records)),
+            _ => quote!(#a::HasOne::from_loaded(records.into_iter().next())),
+        };
+        let preload = match association.kind {
+            Kind::BelongsTo => quote!(preload_parents::<Self, #target>(db, records, #name, nested, #slot)),
+            _ => quote!(preload::<Self, #target>(db, records, #name, nested, #scope, |owner, records| owner.#ident = #assign)),
+        };
+        preloads.push(quote!(#name => #a::#preload,));
         match association.kind {
             Kind::BelongsTo => {
                 let foreign_key = association.parent_key(field).unwrap_or_default();
-                if association.is_required(model, field) {
-                    validate.push(quote! {
-                        if skip_parent != ::core::option::Option::Some(#foreign_key) {
-                            #a::validate_parent::<Self, #target>(self, db, errors, #name, &self.#ident).await?;
-                        }
-                    });
-                }
+                let is_required = association.is_required(model, field);
+                validate.push(quote! {
+                    if skip_parent != ::core::option::Option::Some(#foreign_key) {
+                        #a::validate_parent::<Self, #target>(self, db, errors, #name, #is_required, #slot).await?;
+                    }
+                });
                 if association.counter_cache.is_some() || association.touch.is_some() {
+                    let type_column = attr::option(&association.parent_type(field));
                     let (counter, touch) = (attr::option(&association.counter_cache), attr::option(&association.touch));
-                    links.push(quote!(#a::ParentLink::new::<#target>(#foreign_key, #counter, #touch)));
+                    links.push(quote!(#a::ParentLink::new::<#target>(#foreign_key, #type_column, #counter, #touch)));
                 }
                 inverses.push(quote! {
                     if foreign_key == #foreign_key {
-                        if let ::core::option::Option::Some(parent) = parent.downcast_ref::<#target>() {
-                            self.#ident = #a::BelongsTo::from_loaded(::core::option::Option::Some(::core::clone::Clone::clone(parent)));
+                        if let ::core::option::Option::Some(parent) = #a::copy_of::<#target>(parent) {
+                            self.#ident = #a::BelongsTo::from_loaded(::core::option::Option::Some(parent));
                         }
                     }
                 });
                 parents.push(quote!(#a::save_parent::<Self, #target>(self, db, #name, #slot).await?;));
+                if let Some(dependent) = association.dependent {
+                    let dependent = format_ident!("{dependent}");
+                    dependent_parents.push(quote! {
+                        #a::destroy_parent::<Self, #target>(self, db, #name, #a::Dependent::#dependent, &self.#ident).await?;
+                    });
+                }
                 expansion.normalize.extend(quote!(#a::follow_parent::<Self, #target>(self, #name, #slot);));
             }
             Kind::HasOne => {
                 let dependent = association.dependent();
                 validate.push(quote!(#a::validate_child::<Self, #target>(db, errors, #name, &mut self.#ident).await?;));
                 children.push(quote!(#a::save_child::<Self, #target>(self, db, #name, #scope, #dependent, #slot).await?;));
+                if let Some(column) = &association.touch {
+                    touches.push(quote!(#a::touch_child::<Self, #target>(self, db, #name, #scope, #column, trail).await?;));
+                }
             }
             Kind::HasMany => {
                 validate.push(quote!(#a::validate_children::<Self, #target>(db, errors, #name, &mut self.#ident).await?;));
@@ -288,7 +335,7 @@ pub fn expand(model: &Model) -> Expansion {
             Some(_) => attr::option(&Some(quote!(#a::Dependent::DeleteAll))),
             None => association.dependent(),
         };
-        if association.dependent.is_some() || association.join_table.is_some() {
+        if association.kind != Kind::BelongsTo && (association.dependent.is_some() || association.join_table.is_some()) {
             dependents.push(quote! {
                 if let ::core::option::Option::Some(dependent) = #dependent {
                     #a::destroy_related::<Self, #target>(self, db, #name, dependent).await?;
@@ -317,11 +364,11 @@ pub fn expand(model: &Model) -> Expansion {
             }
         }
     });
-    let step = |name: &str, receiver: TokenStream, steps: Vec<TokenStream>| {
+    let step = |name: &str, receiver: TokenStream, more: Option<TokenStream>, steps: Vec<TokenStream>| {
         let name = format_ident!("{name}");
         (!steps.is_empty()).then(|| {
             quote! {
-                fn #name<'a>(#receiver, db: &'a ::noolara::record::Db) -> #boxed {
+                fn #name<'a>(#receiver, db: &'a ::noolara::record::Db, #more) -> #boxed {
                     ::std::boxed::Box::pin(async move {
                         #(#steps)*
                         #done
@@ -330,9 +377,13 @@ pub fn expand(model: &Model) -> Expansion {
             }
         })
     };
-    let save_parents = step("save_parents", quote!(&'a mut self), parents);
-    let save_children = step("save_children", quote!(&'a mut self), children);
-    let destroy_dependents = step("destroy_dependents", quote!(&'a self), dependents);
+    let steps = [
+        step("save_parents", quote!(&'a mut self), None, parents),
+        step("save_children", quote!(&'a mut self), None, children),
+        step("touch_children", quote!(&'a self), Some(quote!(trail: &'a #a::Trail<'a>)), touches),
+        step("destroy_dependents", quote!(&'a self), None, dependents),
+        step("destroy_parents", quote!(&'a self), None, dependent_parents),
+    ];
     expansion.schema = quote! {
         fn associations() -> &'static [#a::Association] {
             static ASSOCIATIONS: ::std::sync::OnceLock<::std::vec::Vec<#a::Association>> = ::std::sync::OnceLock::new();
@@ -386,9 +437,7 @@ pub fn expand(model: &Model) -> Expansion {
             })
         }
 
-        #save_parents
-        #save_children
-        #destroy_dependents
+        #(#steps)*
     };
     expansion
 }
@@ -403,15 +452,17 @@ impl Association {
             Kind::HasOne => quote!(HasOne),
             Kind::HasMany => quote!(HasMany),
         };
-        let conventional = || self.parent_key(field).or_else(|| self.polymorphic.as_ref().map(|name| format!("{name}_id")));
+        let conventional = || self.parent_key(field).or_else(|| self.counterpart.as_ref().map(|name| format!("{name}_id")));
         let foreign_key = match self.foreign_key.clone().or_else(conventional) {
             Some(foreign_key) => quote!(::std::string::String::from(#foreign_key)),
             None => quote!(::noolara::support::inflector::foreign_key(#owner)),
         };
-        let polymorphic = attr::option(&self.polymorphic.as_ref().map(|name| {
-            let (column, owner) = (format!("{name}_type"), model.stored_name());
-            quote!((::std::string::String::from(#column), #owner))
-        }));
+        let type_column = attr::option(&self.type_column(field).map(|column| quote!(::std::string::String::from(#column))));
+        let targets = match self.is_polymorphic {
+            true => quote!(#a::targets_of::<#target>()),
+            false => quote!(::std::vec![#a::Target::of::<#target>()]),
+        };
+        let stored_name = model.stored_name();
         let through = match (&self.through, &self.join_table) {
             (Some(via), _) => {
                 let source = attr::option(&self.source);
@@ -434,9 +485,10 @@ impl Association {
             #a::Association {
                 name: #name,
                 kind: #a::AssociationKind::#kind,
-                target: #a::Target::of::<#target>(),
+                owner: #stored_name,
+                targets: #targets,
                 foreign_key: #foreign_key,
-                polymorphic: #polymorphic,
+                type_column: #type_column,
                 through: #through,
             }
         }
@@ -471,8 +523,7 @@ impl Association {
                 quote! {
                     #[doc = #doc]
                     #vis async fn #ident(&self, db: &::noolara::record::Db) -> ::noolara::Result<#target> {
-                        let parent = #a::load_parent::<Self, #target>(self, db, #name, &self.#ident).await?;
-                        parent.ok_or_else(|| #a::missing_parent::<#target>())
+                        #a::load_required_parent::<Self, #target>(self, db, #name, &self.#ident).await
                     }
                 }
             }
@@ -491,17 +542,19 @@ impl Association {
     /// `comments_attributes` and `tag_ids`.
     fn assign_arms(&self, field: &Field) -> TokenStream {
         let a = quote!(::noolara::record::associations);
-        let (ident, name) = (&field.ident, &field.name);
+        let (ident, name, target) = (&field.ident, &field.name, &self.target);
         let mut arms = TokenStream::new();
         if let Some(Nested { allow_destroy, reject_blank }) = &self.nested {
             let param = format!("{name}_attributes");
-            let assign = if self.is_many() { quote!(assign_nested_many) } else { quote!(assign_nested_one) };
-            arms.extend(quote! {
-                #param => {
-                    let options = #a::Nested { allow_destroy: #allow_destroy, reject_blank: #reject_blank };
-                    #a::#assign(&mut self.#ident, param, options)?;
+            let options = quote!(#a::Nested { allow_destroy: #allow_destroy, reject_blank: #reject_blank });
+            let assign = match self.kind {
+                Kind::BelongsTo => {
+                    quote!(assign_nested_parent::<Self, #target>(self, #name, param, #options, |owner| &mut owner.#ident))
                 }
-            });
+                Kind::HasOne => quote!(assign_nested_one(&mut self.#ident, param, #options)),
+                Kind::HasMany => quote!(assign_nested_many(&mut self.#ident, param, #options)),
+            };
+            arms.extend(quote!(#param => #a::#assign?,));
         }
         if self.is_many() {
             arms.extend(quote!(name if #a::is_ids_param(name, #name) => #a::assign_ids(&mut self.#ident, param)?,));

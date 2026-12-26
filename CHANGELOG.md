@@ -14,6 +14,9 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
   `profile: HasOne<Profile>`. They can be polymorphic, go through other models or a join table, count
   and touch their owners, be saved with it from nested forms, and be loaded with
   `includes("comments.author")`.
+- **New:** a parent can be of several models: `#[derive(Polymorphic)] enum Commentable { Post(Post),
+  Photo(Photo) }` for `commentable: BelongsTo<Commentable>`. It can also be destroyed with the record
+  and have its fields in the same form, which makes it what Rails calls a delegated type.
 - Keys are numbers, UUIDs or texts. Columns are exact decimals, times, dates, JSON, UUIDs, lists,
   time zones or enums of their own.
 - Dirty tracking, optimistic locking (`lock_version`) and pessimistic (`with_lock`), single table
@@ -145,6 +148,8 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
 - New generators: `scaffold_controller`, `rich_text`, `mailbox`, `stimulus`, `task` and
   `integration_test`. They add actions to controllers that exist, `destroy` takes back what one has
   written, and templates in `lib/templates` replace those of the framework.
+- References can have names of their own, `author:references{user}`, or lead to one of several models,
+  `commentable:references{post.photo}`. All models that are involved get their associations.
 - `noolara` works in all directories of an application and runs its commands, also those that it adds
   with `Application::task`. `help COMMAND` explains them; what is mistyped is an error.
 - New: `dbconsole`, `stats`, `notes`, `routes -c`, `time:zones`, `tmp:clear`, `credentials:fetch`.

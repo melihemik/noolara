@@ -263,6 +263,99 @@ fn parents_know_their_children() {
 }
 
 #[test]
+fn references_to_models_with_other_names() {
+    let app = App::new("");
+    app.generate("model User name:string");
+    let before = app.files();
+    // Whichever is there first, both know each other in the end.
+    app.generate("model Comment body:text commentable:references{post,photo} author:references{user}");
+    app.generate("model Photo caption:string --primary-key-type uuid");
+    app.generate("model Post title:string cover:references{photo}:uniq");
+    let comment = "use super::{Photo, Post, User};
+use noolara::prelude::*;
+
+#[derive(Model, Debug, Clone, Default, Serialize)]
+pub struct Comment {
+    pub id: Id,
+    pub body: String,
+    pub commentable_type: String,
+    pub commentable_id: i64,
+    #[belongs_to(polymorphic)]
+    pub commentable: BelongsTo<Commentable>,
+    pub author_id: i64,
+    pub author: BelongsTo<User>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Model for Comment {}
+
+/// The models behind `Comment::commentable`.
+#[derive(Polymorphic, Debug, Clone, Serialize)]
+#[serde(untagged)]
+#[allow(clippy::large_enum_variant)]
+pub enum Commentable {
+    Post(Post),
+    Photo(Photo),
+}
+";
+    assert_eq!(app.read("src/models/comment.rs"), comment);
+    app.contains("src/models/mod.rs", &["pub use comment::Comment;\npub use comment::Commentable;\n"]);
+    let comments = "    #[has_many(as = \"commentable\", dependent = \"destroy\")]\n    pub comments: HasMany<Comment>,\n";
+    app.contains("src/models/post.rs", &[comments, "pub cover_id: Uuid,", "pub cover: BelongsTo<Photo>,"]);
+    app.contains(
+        "src/models/photo.rs",
+        &[comments, "#[has_one(foreign_key = \"cover_id\", dependent = \"destroy\")]\n    pub post: HasOne<Post>,"],
+    );
+    app.contains(
+        "src/models/user.rs",
+        &["    #[has_many(foreign_key = \"author_id\", dependent = \"destroy\")]\n    pub comments: HasMany<Comment>,\n"],
+    );
+    app.contains("tests/fixtures/comments.yml", &["one:\n  body: MyText\n  commentable: one (Post)\n  author: one\n"]);
+    let migration = app.migration("create_comments");
+    assert!(migration.contains("t.references(\"commentable\").polymorphic().not_null();"), "{migration}");
+    assert!(migration.contains("t.references(\"author\").foreign_key(\"users\").not_null();"), "{migration}");
+
+    // Now it's known that photos have UUIDs, and one column has to do for both.
+    app.generate("scaffold Like liked:references{post,photo}");
+    app.contains("src/models/like.rs", &["pub liked_id: String,"]);
+    assert!(app.migration("create_likes").contains(".polymorphic().of_type(ColumnType::String(None)).not_null();"));
+    app.contains(
+        "app/views/likes/_form.html",
+        &["{{ f.select(\"liked_type\", [\"Post\", \"Photo\"]) }}", "{{ f.text_field(\"liked_id\") }}"],
+    );
+
+    // Nobody has to remember the fields to take it back.
+    for args in ["scaffold Like", "model Post", "model Photo", "model Comment"] {
+        app.destroy(args);
+    }
+    assert_eq!(app.files(), before);
+
+    // One can lead to the same model in several ways.
+    app.generate("model Letter sender:references{user,team} receiver:references{user,team} author:references{user}");
+    app.generate("model Team name:string");
+    app.contains("src/models/letter.rs", &["pub enum Sender {\n    User(User),\n    Team(Team),\n}", "pub enum Receiver {"]);
+    for path in ["src/models/user.rs", "src/models/team.rs"] {
+        app.contains(path, &["    #[has_many(as = \"sender\", dependent = \"destroy\")]\n    pub letters: HasMany<Letter>,\n"]);
+        assert_eq!(app.read(path).matches("HasMany<Letter>").count(), 1);
+    }
+    app.destroy("model Letter");
+    app.destroy("model Team");
+    assert_eq!(app.files(), before);
+
+    app.generate("model Comment commentable:references{post,photo}");
+    for (args, message) in [
+        ("model Reaction commentable:references{post,photo}", "there is one already in src/models/mod.rs: pub use comment::Commentable;"),
+        ("model Owner owner:references{user,team}", "an enum Owner, but that is one of the models"),
+        ("model Pet owner:references{user,owner}", "an enum Owner, but that is one of the models"),
+        ("model Pet record:references{user,team}", "an enum Record, but the code around it uses another one"),
+    ] {
+        let error = app.try_generate(args).expect_err(args).to_string();
+        assert!(error.contains(message), "generate {args}: {error}");
+    }
+}
+
+#[test]
 fn texts_come_with_an_editor() {
     let app = App::new("");
     let before = app.files();

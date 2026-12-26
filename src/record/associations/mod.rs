@@ -48,11 +48,167 @@
 //! }
 //! # Ok(()) }
 //! ```
+//!
+//! # Parents of several models
+//!
+//! If posts and photos can both have comments, a comment needs two columns for its parent: one for
+//! the key, and one for the name of the model. In migrations, that is
+//! `t.references("commentable").polymorphic()`. An enum says which models these can be:
+//!
+//! ```
+//! use noolara::prelude::*;
+//!
+//! #[derive(Polymorphic, Clone, Debug, Serialize)]
+//! #[serde(untagged)] // For templates, it's the post or the photo itself.
+//! pub enum Commentable {
+//!     Post(Post),
+//!     Photo(Photo),
+//! }
+//!
+//! #[derive(Model, Clone, Debug, Default, Serialize)]
+//! pub struct Comment {
+//!     pub id: Id,
+//!     pub body: String,
+//!     pub commentable_type: String,
+//!     pub commentable_id: i64,
+//!     #[belongs_to(polymorphic)]
+//!     pub commentable: BelongsTo<Commentable>,
+//! }
+//!
+//! #[derive(Model, Clone, Debug, Default, Serialize)]
+//! pub struct Post {
+//!     pub id: Id,
+//!     pub title: String,
+//!     #[has_many(as = "commentable", dependent = "destroy")]
+//!     pub comments: HasMany<Comment>,
+//! }
+//!
+//! #[derive(Model, Clone, Debug, Default, Serialize)]
+//! pub struct Photo {
+//!     pub id: Id,
+//!     pub caption: String,
+//!     #[has_many(as = "commentable", dependent = "destroy")]
+//!     pub comments: HasMany<Comment>,
+//! }
+//!
+//! # impl Model for Comment {} impl Model for Post {} impl Model for Photo {}
+//! # tokio::runtime::Runtime::new().unwrap().block_on(async {
+//! # let db = &Db::memory().await?;
+//! # db.execute_batch("CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT); CREATE TABLE photos (id INTEGER PRIMARY KEY, caption TEXT);
+//! #     CREATE TABLE comments (id INTEGER PRIMARY KEY, body TEXT, commentable_type TEXT, commentable_id INTEGER)").await?;
+//! # let post = Post::create(db, Post { title: "Hello".into(), ..Default::default() }).await?;
+//! # let photo = Photo::create(db, Photo { caption: "The sea".into(), ..Default::default() }).await?;
+//! post.comments().create(db, Comment { body: "Hi!".into(), ..Default::default() }).await?;
+//! Comment::create(db, Comment { body: "Nice!".into(), commentable: BelongsTo::of(photo), ..Default::default() }).await?;
+//!
+//! let mut lines = Vec::new();
+//! for comment in Comment::query().includes("commentable").all(db).await? {
+//!     let subject = match comment.commentable.required()? {
+//!         Commentable::Post(post) => &post.title,
+//!         Commentable::Photo(photo) => &photo.caption,
+//!     };
+//!     lines.push(format!("{} ({subject})", comment.body));
+//! }
+//! assert_eq!(lines, ["Hi! (Hello)", "Nice! (The sea)"]);
+//! # Ok::<(), noolara::Error>(()) }).unwrap();
+//! ```
+//!
+//! `noolara generate model Comment body:text commentable:references{post.photo}` writes all of this.
+//!
+//! Such an association can do what others can, and there is a bit more to know:
+//!
+//! * `includes("commentable.author, commentable.tags")` also works if only some of the models have
+//!   authors or tags.
+//! * `Comment::query().where_record("commentable", &photo)` finds the comments on a photo, and
+//!   `where_eq("commentable_type", "Photo")` those on all photos.
+//! * The database can't make sure that the parent exists, as a foreign key would.
+//!   `where_missing("commentable")` finds the comments that have lost theirs.
+//! * There is no table that `joins("commentable")` could be about. If a query needs the columns of
+//!   the photos, the model can have a second association with the same columns, for one of them:
+//!   `#[belongs_to(polymorphic, optional, foreign_key = "commentable_id", foreign_type =
+//!   "commentable_type")] pub photo: BelongsTo<Photo>`.
+//! * If some of the models have numbers for keys and others have UUIDs, the column for the key has
+//!   to be a text: `t.references("commentable").polymorphic().of_type(ColumnType::String(None))`
+//!   and `commentable_id: String`.
+//!
+//! # Delegated types
+//!
+//! The entries of a journal can be messages or notes. What all entries have, such as an author, is in
+//! the table `entries`, so that one query is enough for a list of them. The rest is in a table for
+//! each type, and Rails calls this `delegated_type`. It's the same kind of association, but here the
+//! parent is a part of the record:
+//!
+//! ```
+//! # use noolara::prelude::*;
+//! #[derive(Polymorphic, Clone, Debug, Serialize)]
+//! #[serde(untagged)]
+//! pub enum Entryable {
+//!     Message(Message),
+//!     Note(Note),
+//! }
+//!
+//! #[derive(Model, Clone, Debug, Default, Serialize)]
+//! pub struct Entry {
+//!     pub id: Id,
+//!     pub author: String,
+//!     pub entryable_type: String,
+//!     pub entryable_id: i64,
+//!     /// It's destroyed with the entry, and one form is enough for both.
+//!     #[belongs_to(polymorphic, dependent = "destroy", nested)]
+//!     pub entryable: BelongsTo<Entryable>,
+//!     pub updated_at: DateTime<Utc>,
+//! }
+//!
+//! #[derive(Model, Clone, Debug, Default, Serialize)]
+//! pub struct Message {
+//!     pub id: Id,
+//!     #[validates(presence)]
+//!     pub subject: String,
+//!     /// A change of the message is a change of the entry.
+//!     #[has_one(as = "entryable", touch)]
+//!     pub entry: HasOne<Entry>,
+//! }
+//!
+//! #[derive(Model, Clone, Debug, Default, Serialize)]
+//! pub struct Note {
+//!     pub id: Id,
+//!     pub text: String,
+//!     #[has_one(as = "entryable", touch)]
+//!     pub entry: HasOne<Entry>,
+//! }
+//!
+//! # impl Model for Entry {} impl Model for Message {} impl Model for Note {}
+//! # tokio::runtime::Runtime::new().unwrap().block_on(async {
+//! # let db = &Db::memory().await?;
+//! # db.execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY, subject TEXT); CREATE TABLE notes (id INTEGER PRIMARY KEY, text TEXT);
+//! #     CREATE TABLE entries (id INTEGER PRIMARY KEY, author TEXT, entryable_type TEXT, entryable_id INTEGER, updated_at TEXT)").await?;
+//! let message = Message { subject: "Hello".into(), ..Default::default() };
+//! let entry = Entry::create(db, Entry { author: "Ada".into(), entryable: BelongsTo::of(message), ..Default::default() }).await?;
+//! assert_eq!((entry.entryable_type.as_str(), Message::count(db).await?), ("Message", 1));
+//!
+//! entry.destroy(db).await?;
+//! assert_eq!(Message::count(db).await?, 0);
+//! # Ok::<(), noolara::Error>(()) }).unwrap();
+//! ```
+//!
+//! A form for an entry can have the fields of its message or note in it. The hidden field says which
+//! of them a new entry is going to be:
+//!
+//! ```html
+//! {% call(f) form_with(model=entry) %}
+//!   {{ f.text_field("author") }}
+//!   {{ f.hidden_field("entryable_type") }}
+//!   {% call(e) f.fields_for("entryable") %}
+//!     {% if entry.entryable.text is defined %}{{ e.text_area("text") }}{% else %}{{ e.text_field("subject") }}{% endif %}
+//!   {% endcall %}
+//! {% endcall %}
+//! ```
 
 mod fields;
 mod lifecycle;
 mod loading;
 mod nested;
+mod polymorphic;
 
 pub use fields::{BelongsTo, HasMany, HasOne};
 #[doc(hidden)]
@@ -61,6 +217,10 @@ pub use lifecycle::*;
 pub use loading::*;
 #[doc(hidden)]
 pub use nested::*;
+pub(crate) use polymorphic::find;
+pub use polymorphic::{AnyModel, Polymorphic};
+#[doc(hidden)]
+pub use polymorphic::{AnyRecord, Build, Fresh, Variant, copy_of, targets_of};
 
 use super::encryption::Encrypted;
 use super::model::ModelSchema;
@@ -94,12 +254,16 @@ pub enum Dependent {
 pub struct Association {
     pub name: &'static str,
     pub kind: AssociationKind,
-    pub target: Target,
+    /// The name of the model that has it.
+    pub owner: &'static str,
+    /// The other model. A polymorphic `belongs_to` can lead to several.
+    pub targets: Vec<Target>,
     /// The column holding the other side's key: in the owner's table for `belongs_to`, in the
     /// target's (or the join) table otherwise.
     pub foreign_key: String,
-    /// The type column of a polymorphic association and the owner's name in it.
-    pub polymorphic: Option<(String, &'static str)>,
+    /// The column next to it with the name of the model that the key is of, if the association is
+    /// polymorphic.
+    pub type_column: Option<String>,
     pub through: Option<Through>,
 }
 
@@ -120,7 +284,7 @@ pub struct Target {
 }
 
 impl Target {
-    pub fn of<M: ModelSchema>() -> Target {
+    pub const fn of<M: ModelSchema>() -> Target {
         Target {
             model: M::model_name,
             table: M::table_name,
@@ -134,6 +298,11 @@ impl Target {
         }
     }
 
+    /// Whether the column holds texts.
+    pub(crate) fn is_text(self, column: &str) -> bool {
+        matches!((self.cast)(column, Value::Int(1)), Ok(Value::Text(_)))
+    }
+
     /// The model behind a table that associations lead to from here. In queries, a table may also
     /// go by the name of the association.
     pub(crate) fn find(self, table: &str) -> Option<Target> {
@@ -141,12 +310,13 @@ impl Target {
         let mut next = 0;
         while let Some((_, model)) = found.get(next).copied() {
             for association in (model.associations)() {
-                let target = association.target;
-                if (target.table)() == table {
-                    return Some(target);
-                }
-                if !found.iter().any(|(name, known)| *name == association.name && (known.table)() == (target.table)()) {
-                    found.push((association.name, target));
+                for target in &association.targets {
+                    if (target.table)() == table {
+                        return Some(*target);
+                    }
+                    if !found.iter().any(|(name, known)| *name == association.name && (known.table)() == (target.table)()) {
+                        found.push((association.name, *target));
+                    }
                 }
             }
             next += 1;
@@ -178,6 +348,28 @@ pub(crate) struct Link {
 }
 
 impl Association {
+    /// The other model, if there is only one.
+    pub(crate) fn target(&self) -> Result<Target, String> {
+        match self.targets[..] {
+            [target] => Ok(target),
+            _ => {
+                let names: Vec<&str> = self.targets.iter().map(|target| (target.model)()).collect();
+                Err(format!(
+                    "`{}` of {} can be of several models, so there is no table to join: {}",
+                    self.name,
+                    self.owner,
+                    names.join(", ")
+                ))
+            }
+        }
+    }
+
+    /// The one of the other models with this name.
+    pub(crate) fn target_like(&self, model: &str) -> Result<Target, String> {
+        let target = self.targets.iter().find(|target| (target.model)() == model);
+        target.copied().ok_or_else(|| format!("`{}` of {} is never a {model}", self.name, self.owner))
+    }
+
     /// The two associations a `through` association is made of.
     pub(crate) fn through_parts<'a>(&self, siblings: &'a [Association]) -> Result<(&'a Association, &'static Association), String> {
         let Some(Through::Association { name, source }) = &self.through else {
@@ -191,16 +383,20 @@ impl Association {
             Some(source) => vec![source.to_string()],
             None => vec![singularize(self.name), pluralize(self.name)],
         };
-        let source = (via.target.associations)().iter().find(|a| candidates.iter().any(|c| c == a.name)).ok_or_else(|| {
+        let hop = via.target()?;
+        let source = (hop.associations)().iter().find(|a| candidates.iter().any(|c| c == a.name)).ok_or_else(|| {
             format!(
                 "`{}` goes through `{name}`, but {} has no association named {}",
                 self.name,
-                (via.target.model)(),
+                (hop.model)(),
                 candidates.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(" or ")
             )
         })?;
         if via.through.is_some() || source.through.is_some() {
             return Err(format!("`{}` goes through an association that is itself indirect, which is not supported", self.name));
+        }
+        if source.kind == AssociationKind::BelongsTo && source.type_column.is_some() {
+            source.target_like((self.target()?.model)())?;
         }
         Ok((via, source))
     }

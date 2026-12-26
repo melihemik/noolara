@@ -1,6 +1,7 @@
 //! Pieces of SQL: expressions, conditions, ordering and joins.
 
 use super::relation::Relation;
+use crate::record::associations::Target;
 use crate::record::db::{Db, Dialect};
 use crate::record::value::Value;
 
@@ -32,6 +33,13 @@ impl Sql {
     pub fn name(&mut self, name: &str) -> &mut Self {
         self.text.push_str(&self.dialect.quote(name));
         self
+    }
+
+    /// What is in a column, as a text. MySQL compares texts and numbers as floating point numbers, so
+    /// the text is on this side; and unlike a `CAST`, this has no collation of its own.
+    fn text_of(&mut self, name: &str) -> &mut Self {
+        let (before, after) = if self.dialect == Dialect::MySql { ("CONCAT(", ")") } else { ("CAST(", " AS TEXT)") };
+        self.push(before).name(name).push(after)
     }
 
     /// A placeholder and its value.
@@ -99,6 +107,8 @@ pub(crate) fn is_column(name: &str) -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Expr {
     Column(String),
+    /// A column with keys, to look for a text among them.
+    Text(String),
     Raw(String),
 }
 
@@ -116,6 +126,7 @@ impl Expr {
     pub fn write(&self, sql: &mut Sql) {
         match self {
             Expr::Column(name) => sql.name(name),
+            Expr::Text(name) => sql.text_of(name),
             Expr::Raw(raw) => sql.push(raw),
         };
     }
@@ -425,7 +436,33 @@ pub(crate) enum Join {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum JoinValue {
     Column(String),
+    /// A column, as a text.
+    Text(String),
     Value(Value),
+}
+
+/// A column with keys: `comments.post_id`.
+#[derive(Debug, Clone)]
+pub(crate) struct KeyColumn {
+    name: String,
+    is_text: bool,
+}
+
+impl KeyColumn {
+    /// The table goes by this name.
+    pub fn new(table: &str, column: &str, model: Target) -> Self {
+        KeyColumn { name: format!("{table}.{column}"), is_text: model.is_text(column) }
+    }
+
+    /// `comments.post_id = posts.id`. If the keys are of several models, they may be texts, whatever
+    /// they are in one of them.
+    pub fn equals(self, other: KeyColumn) -> (String, JoinValue) {
+        match (self.is_text, other.is_text) {
+            (true, false) => (self.name, JoinValue::Text(other.name)),
+            (false, true) => (other.name, JoinValue::Text(self.name)),
+            _ => (self.name, JoinValue::Column(other.name)),
+        }
+    }
 }
 
 impl Join {
@@ -443,6 +480,7 @@ impl Join {
                     sql.name(column).push(" = ");
                     match value {
                         JoinValue::Column(other) => sql.name(other),
+                        JoinValue::Text(other) => sql.text_of(other),
                         JoinValue::Value(v) => sql.bind(v),
                     };
                 });
