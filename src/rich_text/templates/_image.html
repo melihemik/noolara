@@ -1,0 +1,7 @@
+{#- An image of another site: its url, width and height, if they are known, and the caption. -#}
+<figure class="attachment attachment--preview">
+  {{ tag.img(src=url, alt=caption, width=width, height=height) }}
+  {%- if caption %}
+  <figcaption class="attachment__caption">{{ caption }}</figcaption>
+  {%- endif %}
+</figure>

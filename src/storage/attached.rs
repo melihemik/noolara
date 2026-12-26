@@ -6,6 +6,7 @@ use super::records::{self, AttachmentOptions};
 use crate::error::{Error, Result};
 use crate::http::{Param, UploadedFile};
 use crate::record::Db;
+use crate::record::key::Place;
 use crate::record::validations::Length;
 use crate::support::Blank;
 use serde::de::IgnoredAny;
@@ -85,6 +86,8 @@ pub struct State {
     pub(super) others: Others,
     /// Those that are loaded, but not among the items anymore.
     pub(super) replaced: Vec<Attachment>,
+    /// Where the loaded ones are stored.
+    pub(super) place: Option<Place>,
 }
 
 /// What becomes of stored files that aren't among the `items`.
@@ -117,13 +120,29 @@ impl State {
     }
 
     fn replace(&mut self, items: Vec<Attachment>) {
-        let before = std::mem::replace(self, State { items, others: Others::Go, is_unloaded: self.is_unloaded, ..Default::default() });
+        let (is_unloaded, place) = (self.is_unloaded, self.place.take());
+        let before = std::mem::replace(self, State { items, others: Others::Go, is_unloaded, place, ..Default::default() });
         self.replaced = before.replaced;
         self.replaced.extend(before.items.into_iter().filter(|item| item.id.is_some()));
     }
 
+    /// Whether this is a copy of another field, with the files that were loaded for that one.
+    pub(super) fn is_copy(&self, here: Option<&Place>) -> bool {
+        self.place.is_some() && self.place.as_ref() != here
+    }
+
+    /// The field is this one, or one of a new record. All files of a copy are new here, and they
+    /// are the only ones.
+    pub(super) fn move_to(&mut self, here: Option<&Place>) {
+        if self.is_copy(here) {
+            let items = std::mem::take(&mut self.items).into_iter().map(|item| item.file.into()).collect();
+            *self = State { items, others: Others::Go, ..Default::default() };
+        }
+    }
+
     /// The stored files, now that they are loaded.
-    pub(super) fn fill(&mut self, stored: Vec<Attachment>) {
+    pub(super) fn fill(&mut self, stored: Vec<Attachment>, place: Option<Place>) {
+        self.place = place;
         let is_removed = |item: &Attachment| item.id.is_some_and(|id| self.removed.contains(&id));
         let new = std::mem::take(&mut self.items).into_iter().filter(|item| item.id.is_none());
         self.items = stored.into_iter().filter(|item| !is_removed(item)).chain(new).collect();
@@ -486,10 +505,10 @@ mod tests {
         many.extend([Attachable::new("a.txt", "a"), Attachable::new("b.txt", "b")]);
         many.remove(2);
         assert!(many.get().is_err() && many.has_changes());
-        many.0.fill(vec![stored(1), stored(2), stored(3)]);
+        many.0.fill(vec![stored(1), stored(2), stored(3)], None);
         assert_eq!(names(many.get().unwrap()), "1 3 a b");
         // Loading once more doesn't add them twice.
-        many.0.fill(vec![stored(1), stored(2), stored(3), stored(4)]);
+        many.0.fill(vec![stored(1), stored(2), stored(3), stored(4)], None);
         assert_eq!(names(many.get().unwrap()), "1 3 4 a b");
         many.clear();
         assert_eq!((many.get().unwrap().len(), many.has_changes()), (0, true));
@@ -500,7 +519,7 @@ mod tests {
     /// What is left if the form names files by their ids, which are resolved to those blobs.
     fn assign(values: serde_json::Value) -> (String, Others) {
         let mut many = HasManyAttached::unloaded();
-        many.0.fill(vec![stored(1), stored(2)]);
+        many.0.fill(vec![stored(1), stored(2)], None);
         let mut params = Params::new();
         params.insert("photos", values);
         for _ in 0..2 {

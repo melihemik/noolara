@@ -12,6 +12,7 @@ use crate::error::{Error, Result};
 use crate::http::Format;
 use crate::i18n::I18n;
 use crate::monitoring;
+use crate::rich_text::{self, TextValue, as_json};
 use crate::routing::RouteTable;
 use crate::security::{MessageVerifier, sha256_hex};
 use crate::support::current::{self, Region};
@@ -22,6 +23,7 @@ use minijinja::{AutoEscape, Environment, Output, State, UndefinedBehavior, escap
 use regex::Regex;
 use serde::Serialize;
 use serde_json::json;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -48,8 +50,8 @@ pub(crate) struct RenderState {
     pub variant: Option<String>,
     /// `https://example.com`, for URLs.
     pub base_url: String,
-    /// Whether the page is shown elsewhere, as mails are, where paths lead nowhere.
-    pub is_mail: bool,
+    /// Whether it's shown elsewhere, as mails and feeds are. Paths lead nowhere there.
+    pub is_elsewhere: bool,
     /// The variables that partials see as well. The page itself isn't among them: it would keep
     /// itself alive, with everything that was rendered.
     pub base: OnceLock<Value>,
@@ -71,11 +73,38 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
     value.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+thread_local! {
+    /// The pages that are being rendered. The last one is the innermost.
+    static PAGES: RefCell<Vec<Arc<RenderState>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Makes a page the current one while its templates are rendered.
+struct Current;
+
+impl Current {
+    fn new(page: &Arc<RenderState>) -> Current {
+        PAGES.with_borrow_mut(|pages| pages.push(page.clone()));
+        Current
+    }
+}
+
+impl Drop for Current {
+    fn drop(&mut self) {
+        let page = PAGES.with_borrow_mut(Vec::pop);
+        drop(page);
+    }
+}
+
 impl RenderState {
     /// The page that a template belongs to.
     pub fn of(state: &State) -> std::result::Result<Arc<RenderState>, minijinja::Error> {
         let page = state.lookup("__noolara").and_then(|page| page.downcast_object::<RenderState>());
         page.ok_or_else(|| error("this only works in templates of the app"))
+    }
+
+    /// The page that is being rendered, for values that become text without knowing where.
+    pub fn current() -> Option<Arc<RenderState>> {
+        PAGES.with_borrow(|pages| pages.last().cloned())
     }
 
     /// The token for forms. The session only starts if a page asks for it.
@@ -109,9 +138,9 @@ impl RenderState {
         if path.starts_with('/') && !path.starts_with("//") { format!("{}{path}", self.base_url) } else { path }
     }
 
-    /// The path itself, or in mails its URL.
+    /// The path itself, or in mails and feeds its URL.
     pub fn reachable(&self, path: String) -> String {
-        if self.is_mail { self.absolute(path) } else { path }
+        if self.is_elsewhere { self.absolute(path) } else { path }
     }
 
     pub fn content_for(&self) -> MutexGuard<'_, HashMap<String, String>> {
@@ -132,9 +161,20 @@ impl RenderState {
         crate::context! { __noolara => Value::from_dyn_object(self.clone()) }
     }
 
+    /// Render a partial for HTML: `posts/post` is in `posts/_post.html`.
+    pub fn render_partial(self: &Arc<Self>, name: &str, locals: Value) -> std::result::Result<String, minijinja::Error> {
+        let name = match name.rsplit_once('/') {
+            Some((dir, name)) => format!("{dir}/_{name}"),
+            None => format!("_{name}"),
+        };
+        let file = self.templates.file(&name, "html", &self.locale, self.variant.as_deref());
+        self.render_template(&file.unwrap_or_else(|| format!("{name}.html")), locals)
+    }
+
     /// Render a template with these variables, and those that the page was rendered with.
     pub fn render_template(self: &Arc<Self>, file: &str, locals: Value) -> std::result::Result<String, minijinja::Error> {
         let template = self.templates.environment.get_template(file)?;
+        let _current = Current::new(self);
         *lock(&self.depth) += 1;
         let result = if *lock(&self.depth) > MAX_DEPTH {
             Err(error(format!("{file} is rendered inside of {MAX_DEPTH} other partials: does it render itself?")))
@@ -151,9 +191,12 @@ impl RenderState {
 /// HTML only what is needed escaped, so that addresses stay legible.
 fn write_value(out: &mut Output, state: &State, value: &Value) -> std::result::Result<(), minijinja::Error> {
     Unloaded::check(value)?;
+    if let Some(text) = TextValue::of(value) {
+        return text.write(out, state);
+    }
     let is_html = matches!(state.auto_escape(), AutoEscape::Html) && !value.is_safe();
     let written = match value.kind() {
-        _ if matches!(state.auto_escape(), AutoEscape::Json) => return escape_formatter(out, state, value),
+        _ if matches!(state.auto_escape(), AutoEscape::Json) => return as_json(|| escape_formatter(out, state, value)),
         ValueKind::None => Ok(()),
         ValueKind::Bool => out.write_str(if value.is_true() { "true" } else { "false" }),
         ValueKind::String if is_html => out.write_str(&escape_html(value.as_str().unwrap_or_default())),
@@ -194,6 +237,7 @@ pub(crate) struct Services {
     pub mark_errors: bool,
     /// Whether templates fail that ask for something that isn't loaded.
     pub strict_loading: bool,
+    pub rich_text: Arc<rich_text::Settings>,
     pub extensions: Vec<Extension>,
 }
 
@@ -210,7 +254,9 @@ pub(crate) struct Templates {
 impl Templates {
     fn new(dir: &Path, reload: bool, services: &Arc<Services>) -> Self {
         let mut environment = Environment::new();
-        environment.set_loader(minijinja::path_loader(dir));
+        let of_app = minijinja::path_loader(dir);
+        let of_framework = |name: &str| rich_text::TEMPLATES.iter().find(|(known, _)| *known == name).map(|(_, source)| source.to_string());
+        environment.set_loader(move |name| Ok(of_app(name)?.or_else(|| of_framework(name))));
         environment.set_undefined_behavior(UndefinedBehavior::Chainable);
         environment.set_auto_escape_callback(|name| match name.rsplit('.').next().unwrap_or_default() {
             "html" | "turbo_stream" | "xml" | "svg" | "atom" | "rss" => AutoEscape::Html,
@@ -231,11 +277,18 @@ impl Templates {
     /// The file of a template. `about` is `about.tr+phone.html`, `about.tr.html`,
     /// `about+phone.html` or `about.html`.
     pub fn file(&self, name: &str, extension: &str, locale: &str, variant: Option<&str>) -> Option<String> {
+        // Plain text goes by both names.
+        let extensions = if ["text", "txt"].contains(&extension) { vec!["text", "txt"] } else { vec![extension] };
         let variants = variant.map(|variant| format!("+{variant}")).into_iter().chain([String::new()]).collect::<Vec<_>>();
-        let files = [format!(".{locale}"), String::new()]
-            .into_iter()
-            .flat_map(|locale| variants.iter().map(move |variant| format!("{name}{locale}{variant}.{extension}")).collect::<Vec<_>>());
-        files.into_iter().find(|file| self.files.contains(file))
+        for locale in [format!(".{locale}"), String::new()] {
+            for variant in &variants {
+                let mut files = extensions.iter().map(|extension| format!("{name}{locale}{variant}.{extension}"));
+                if let Some(file) = files.find(|file| self.files.contains(file)) {
+                    return Some(file);
+                }
+            }
+        }
+        None
     }
 
     /// Whether a template says itself what goes around it: `{% extends "layouts/plain.html" %}`.
@@ -361,7 +414,7 @@ impl ViewEngine {
             zone: region.zone,
             variant: request.and_then(|c| c.variant()),
             base_url: request.map_or_else(|| self.default_base_url.clone(), |c| c.request().base_url()),
-            is_mail: false,
+            is_elsewhere: false,
             request: request.cloned(),
             base: OnceLock::new(),
             content_for: Mutex::default(),
@@ -404,7 +457,7 @@ impl ViewEngine {
 
     /// Render a part of a mail, or nothing if it has no such template.
     pub(crate) fn render_mail(&self, template: &str, format: &str, data: &Value, region: &Region) -> Result<Option<String>> {
-        let page = RenderState { is_mail: true, ..self.page(None, region.clone()) };
+        let page = RenderState { is_elsewhere: true, ..self.page(None, region.clone()) };
         if page.templates.file(template, format, &page.locale, None).is_none() {
             return Ok(None);
         }
@@ -424,6 +477,13 @@ impl ViewEngine {
         self.render_in(page, std::slice::from_ref(&format), template, data, globals, layout, &format).map(|page| page.body)
     }
 
+    /// A page without a template, for values that become HTML outside of one.
+    pub(crate) fn blank_page(&self) -> Arc<RenderState> {
+        let page = self.page(None, current::region());
+        let _ = page.base.set(self.globals(&page));
+        Arc::new(page)
+    }
+
     /// The variables of all pages that aren't rendered for a request.
     fn globals(&self, page: &RenderState) -> Value {
         crate::context! { locale => page.locale, time_zone => page.zone, env => self.env, app_name => self.app_name }
@@ -432,7 +492,7 @@ impl ViewEngine {
     #[allow(clippy::too_many_arguments)]
     fn render_in<S: Serialize>(
         &self,
-        page: RenderState,
+        mut page: RenderState,
         formats: &[Format],
         template: &str,
         data: &S,
@@ -441,6 +501,7 @@ impl ViewEngine {
         layout_format: &Format,
     ) -> Result<Page> {
         let (file, format) = self.find(&page, template, formats)?;
+        page.is_elsewhere |= ["atom", "rss"].contains(&format.extension());
         let page = Arc::new(page);
         let render = |event: &'static str, file: &str, variables: Value| {
             let started = Instant::now();
@@ -474,6 +535,7 @@ impl ViewEngine {
         let page = Arc::new(self.page(None, current::region()));
         let base = merge([to_value(data), self.globals(&page)]);
         let _ = page.base.set(base.clone());
+        let _current = Current::new(&page);
         let render = || page.templates.environment.render_named_str("inline.html", source, merge([page.variable(), base]));
         Ok(Unloaded::watch("inline.html", self.services.strict_loading, render)?)
     }

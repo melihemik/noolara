@@ -1,14 +1,15 @@
 //! What happens to files when their records are loaded, saved and destroyed.
 
 use super::attachable::{Source, Uploaded};
-use super::attached::{Attachment, Others, State};
+use super::attached::{AttachedField, Attachment, Others, State};
 use super::blob::Blob;
 use super::jobs::{PurgeJob, TransformJob};
 use super::migrations::{ATTACHMENTS, BLOBS};
 use super::variants::NamedVariant;
 use crate::app::App;
 use crate::error::{Error, Result};
-use crate::record::{BoxFuture, Db, Errors, Id, Model, ModelSchema, Query, Record};
+use crate::record::key::Place;
+use crate::record::{BoxFuture, Db, Errors, Id, Model, ModelSchema, Query, Record, dirty};
 use chrono::{DateTime, Utc};
 use futures_util::stream::{self, StreamExt};
 use noolara_macros::Model;
@@ -54,7 +55,7 @@ struct Link {
 impl Model for Link {}
 
 /// The database with the tables for files. That's the main one, also if the record is in another.
-pub(super) fn home(db: &Db) -> Cow<'_, Db> {
+pub(crate) fn home(db: &Db) -> Cow<'_, Db> {
     let main = db.app().and_then(|app| app.database().cloned());
     main.filter(|main| !main.is_same(db)).map_or(Cow::Borrowed(db), Cow::Owned)
 }
@@ -102,7 +103,7 @@ async fn stored<M: ModelSchema>(db: &Db, options: &'static AttachmentOptions, ke
 pub async fn attached<M: ModelSchema>(record: &M, db: &Db, field: usize) -> Result<Vec<Attachment>> {
     let mut state = record.attached()[field].state().clone();
     if !state.is_known() {
-        state.fill(stored::<M>(db, &M::attachments()[field], key_of(record)).await?);
+        state.fill(stored::<M>(db, &M::attachments()[field], key_of(record)).await?, None);
         state.settle();
     }
     Ok(state.items)
@@ -120,13 +121,23 @@ pub(crate) async fn preload<M: ModelSchema>(db: &Db, records: &mut [M], field: u
     }
     for record in records {
         let files = found.get(&key_of(record)).cloned().unwrap_or_default();
-        record.attached_mut()[field].state_mut().fill(latest(options, files));
+        let place = record.id().is_some().then(|| Place::new(record, options.name));
+        record.attached_mut()[field].state_mut().fill(latest(options, files), place);
     }
     Ok(())
 }
 
+/// Where the files of a record are, in the order of its fields. A new one has none yet.
+fn places<M: ModelSchema>(record: &M, is_new: bool) -> Vec<Option<Place>> {
+    M::attachments().iter().map(|options| (!is_new).then(|| Place::new(record, options.name))).collect()
+}
+
 pub(crate) fn has_changes<M: ModelSchema>(record: &M) -> bool {
-    record.attached().iter().any(|field| field.state().has_changes())
+    let is_changed = |(field, place): (&dyn AttachedField, Option<Place>)| {
+        let state = field.state();
+        state.has_changes() || state.is_copy(place.as_ref())
+    };
+    !M::attachments().is_empty() && record.attached().into_iter().zip(places(record, dirty::is_new(record))).any(is_changed)
 }
 
 /// A copy of a record is a new one, which has no files.
@@ -152,14 +163,15 @@ async fn identify(db: &Db, state: &mut State) -> Result<bool> {
 /// their number matters.
 pub(crate) fn prepare<'a, M: ModelSchema>(record: &'a mut M, db: &'a Db, errors: &'a mut Errors) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
-        let key = key_of(record);
-        for (field, options) in record.attached_mut().into_iter().zip(M::attachments()) {
+        let (key, places) = (key_of(record), places(record, dirty::is_new(record)));
+        for ((field, options), place) in record.attached_mut().into_iter().zip(M::attachments()).zip(places) {
             let state = field.state_mut();
+            state.move_to(place.as_ref());
             if !identify(db, state).await? {
                 errors.add_kind(options.name, "invalid");
             }
             if options.is_counted && !state.is_known() {
-                state.fill(stored::<M>(db, options, key.clone()).await?);
+                state.fill(stored::<M>(db, options, key.clone()).await?, place);
             }
             state.settle();
         }
@@ -184,10 +196,17 @@ impl Uploads {
 const PARALLEL_UPLOADS: usize = 8;
 
 /// Give new files to their services, before a transaction would have to wait for that.
-pub(crate) fn upload<'a, M: ModelSchema>(record: &'a mut M, db: &'a Db, uploads: &'a mut Uploads) -> BoxFuture<'a, Result<()>> {
+pub(crate) fn upload<'a, M: ModelSchema>(
+    record: &'a mut M,
+    db: &'a Db,
+    uploads: &'a mut Uploads,
+    is_new: bool,
+) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
-        for (field, options) in record.attached_mut().into_iter().zip(M::attachments()) {
+        let places = places(record, is_new);
+        for ((field, options), place) in record.attached_mut().into_iter().zip(M::attachments()).zip(places) {
             let state = field.state_mut();
+            state.move_to(place.as_ref());
             if !identify(db, state).await? {
                 return Err(Error::RecordNotFound(format!("the file for {}", options.name)));
             }
@@ -210,9 +229,9 @@ pub(crate) fn upload<'a, M: ModelSchema>(record: &'a mut M, db: &'a Db, uploads:
 pub(crate) fn save<'a, M: ModelSchema>(record: &'a mut M, db: &'a Db, is_new: bool) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
         // Those that `before_save` has attached.
-        upload(record, db, &mut Uploads::default()).await?;
-        let (links, key) = (links_of(record), key_of(record));
-        for (field, options) in record.attached_mut().into_iter().zip(M::attachments()) {
+        upload(record, db, &mut Uploads::default(), is_new).await?;
+        let (links, key, places) = (links_of(record), key_of(record), places(record, false));
+        for ((field, options), place) in record.attached_mut().into_iter().zip(M::attachments()).zip(places) {
             let state = field.state_mut();
             if state.has_changes() {
                 state.settle();
@@ -220,6 +239,7 @@ pub(crate) fn save<'a, M: ModelSchema>(record: &'a mut M, db: &'a Db, is_new: bo
                 let new =
                     Link { name: options.name.into(), record_type: M::model_name().into(), record_id: key.clone(), ..Default::default() };
                 write(db, state, options, links, new).await?;
+                state.place = place.filter(|_| !state.is_unloaded);
             }
         }
         Ok(())

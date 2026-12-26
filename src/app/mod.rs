@@ -110,6 +110,7 @@ pub(crate) struct AppInner {
     mailer: crate::mailer::Mailer,
     cable: crate::cable::Cable,
     storage: crate::storage::Storage,
+    rich_text: Arc<crate::rich_text::Settings>,
     watchers: Watchers,
     /// Whether the server has been asked to stop.
     ending: watch::Sender<bool>,
@@ -196,6 +197,10 @@ impl App {
 
     pub fn storage(&self) -> &crate::storage::Storage {
         &self.0.storage
+    }
+
+    pub(crate) fn rich_text(&self) -> &Arc<crate::rich_text::Settings> {
+        &self.0.rich_text
     }
 
     pub fn migrations(&self) -> &[Box<dyn Migration>] {

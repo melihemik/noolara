@@ -30,7 +30,7 @@
 //! | Forms | `form_with`, `fields`, `fields_for`, `options_for_select`, `text_field_tag` and the like |
 //! | Tags | `tag.div("...", class="...")`, `class_names`, `dom_id`, `dom_class` |
 //! | Assets | `stylesheet_link_tag`, `javascript_importmap_tags`, `javascript_include_tag`, `javascript_tag`, `image_tag`, `picture_tag`, `video_tag`, `audio_tag`, `favicon_link_tag`, `preload_link_tag`, `auto_discovery_link_tag`, `asset_path`, `asset_url` |
-//! | Text | `truncate`, `truncate_words`, `simple_format`, `highlight`, `excerpt`, `word_wrap`, `sanitize`, `strip_tags`, `strip_links`, `to_sentence`, `pluralize`, `safe_join` |
+//! | Text | `truncate`, `truncate_words`, `simple_format`, `highlight`, `excerpt`, `word_wrap`, `sanitize`, `strip_tags`, `strip_links`, `to_sentence`, `pluralize`, `safe_join`, `escape_once`, `forceescape` |
 //! | Numbers | `number_to_currency`, `number_with_delimiter`, `number_with_precision`, `number_to_percentage`, `number_to_human`, `number_to_human_size`, `number_to_phone` |
 //! | Dates | `l`, `time_ago_in_words`, `distance_of_time_in_words`, `time_tag`, `strftime` |
 //! | Languages | `t`, `human_model_name`, `human_attribute_name` |
@@ -57,11 +57,11 @@ mod turbo;
 mod value;
 
 pub use crate::context;
-pub(crate) use engine::{Extension, Services, render_own};
+pub(crate) use engine::{Extension, RenderState, Services, render_own};
 pub use engine::{Page, ViewEngine};
 pub(crate) use turbo::PageRequest;
 pub use turbo::TurboStream;
-pub(crate) use value::{Unsaved, merge, offer, report_key, report_unloaded, report_unsaved};
+pub(crate) use value::{Unsaved, fail, merge, offer, report_key, report_unloaded, report_unsaved};
 pub use value::{to_value, variables};
 
 #[cfg(test)]
@@ -91,6 +91,7 @@ mod tests {
             cable_path: "/cable".into(),
             mark_errors: true,
             strict_loading: true,
+            rich_text: Arc::default(),
             extensions: Vec::new(),
         };
         ViewEngine::new(&config, services)

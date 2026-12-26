@@ -4,6 +4,7 @@ use super::Run;
 use super::controller::{declare, route};
 use super::model::Blueprint;
 use super::name::Name;
+use super::rich_text::ensure_editor;
 use crate::error::Result;
 use crate::support::camelize;
 use minijinja::context;
@@ -44,7 +45,8 @@ fn write_controller(run: &Run, blueprint: &Blueprint) -> Result<()> {
         None => ("c.db()?".to_string(), "client.db()".to_string()),
         Some(name) => (format!("c.db_of(\"{name}\")?"), format!("client.app().db_of(\"{name}\").unwrap()")),
     };
-    let files: Vec<&str> = blueprint.fields.iter().filter(|field| field.is_file()).map(|field| field.name.as_str()).collect();
+    // What isn't in the table has to be loaded.
+    let includes: Vec<&str> = blueprint.fields.iter().filter(|field| !field.has_column()).map(|field| field.name.as_str()).collect();
     let human = blueprint.name.human();
     let humans = blueprint.name.humans();
     let values = context! {
@@ -61,7 +63,7 @@ fn write_controller(run: &Run, blueprint: &Blueprint) -> Result<()> {
         library => run.library(),
         fields => blueprint.fields.iter().map(|field| field.to_value(&one)).collect::<Vec<_>>(),
         params => blueprint.fields.iter().flat_map(|field| field.params()).collect::<Vec<_>>(),
-        files => files.join(", "),
+        includes => includes.join(", "),
         has_uuids => blueprint.has_uuids(run),
         has_parents => blueprint.fields.iter().any(|field| field.is_reference()),
         // Each parent can only have one, and those of the fixtures have theirs.
@@ -78,6 +80,9 @@ fn write_controller(run: &Run, blueprint: &Blueprint) -> Result<()> {
     }
     if !is_api {
         run.create(&format!("app/views/{}/_{one}.html", name.path(&many)), "scaffold/_record.html", values.clone())?;
+        if blueprint.fields.iter().any(|field| field.is_rich_text()) {
+            ensure_editor(run)?;
+        }
     }
     let test = if is_api { "scaffold/api_test.rs" } else { "scaffold/test.rs" };
     run.test(&format!("{}_controller", name.prefixed(&many)), test, values)

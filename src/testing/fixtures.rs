@@ -327,8 +327,10 @@ impl Table {
                 };
                 let of_key = self.foreign_keys.iter().find(|key| key.column == reference).map(|key| key.to_table.clone());
                 let table = of_key.unwrap_or_else(|| model.map_or_else(|| pluralize(name), |model| tableize(model).replace('/', "_")));
-                let key = all.key(&table, label, ty).map_err(|e| self.problem(fixture, name, e))?;
-                row.push((reference, key));
+                // Files and texts belong to records with keys of any kind, and most are numbers.
+                let is_for_any = model.is_some() && !all.0.contains_key(&table) && matches!(ty, ColumnType::String(_));
+                let key = if is_for_any { Ok(Value::Int(identify(label))) } else { all.key(&table, label, ty) };
+                row.push((reference, key.and_then(|key| ty.cast(key)).map_err(|e| self.problem(fixture, name, e))?));
                 if let Some(model) = model {
                     row.push((format!("{name}_type"), model.into()));
                 }

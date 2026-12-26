@@ -1,6 +1,8 @@
 <div id="{{ dom_id(<%= one %>) }}">
 <% for field in fields if field.is_shown %>
-  <p>
+<%# Paragraphs can't have others in them. %>
+<% set element = "div" if field.is_rich_text else "p" %>
+  <<%= element %>>
     <strong><%= field.human %>:</strong>
 <% if field.is_list %>
     {% for file in <%= one %>.<%= field.name %> %}
@@ -13,7 +15,7 @@
 <% else %>
     {{ <%= one %>.<%= field.column %> }}
 <% endif %>
-  </p>
+  </<%= element %>>
 
 <% endfor %>
 </div>

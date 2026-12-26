@@ -67,6 +67,15 @@ thread_local! {
     static UNLOADED: Cell<bool> = const { Cell::new(false) };
     /// What the template that is being rendered wanted to know, but can't.
     static ASKED: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// What went wrong while a value became text, where nobody could be told.
+    static FAILED: RefCell<Option<Error>> = const { RefCell::new(None) };
+}
+
+/// Let the template fail that is being rendered, once it's through.
+pub(crate) fn fail(error: Error) {
+    FAILED.with_borrow_mut(|failed| {
+        failed.get_or_insert(error);
+    });
 }
 
 /// What a form has changed about associated records, but isn't saved yet. If the owner is invalid,
@@ -101,9 +110,12 @@ impl Unloaded {
     /// warning in the log.
     pub fn watch(template: &str, is_strict: bool, render: impl FnOnce() -> Result<String, Error>) -> Result<String, Error> {
         static KNOWN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-        let outer = ASKED.take();
+        let (outer, outer_failure) = (ASKED.take(), FAILED.take());
         let result = render();
         let asked = ASKED.replace(outer).filter(|_| result.is_ok()).map(|question| format!("{question} (in {template})"));
+        if let Some(error) = FAILED.replace(outer_failure).filter(|_| result.is_ok()) {
+            return Err(error);
+        }
         match asked {
             Some(message) if is_strict => return Err(Error::new(ErrorKind::InvalidOperation, message)),
             Some(message) if KNOWN.lock().unwrap_or_else(|e| e.into_inner()).insert(message.clone()) => log::warn!("{message}"),

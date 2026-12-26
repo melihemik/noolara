@@ -19,7 +19,7 @@ pub(super) fn job(run: &Run) -> Result<()> {
 
 /// `order:references` is `order_id: i64`: jobs look for records when it's their turn.
 fn field(field: Field) -> Result<String> {
-    if field.is_polymorphic || field.is_file() || matches!(field.kind, Kind::Digest | Kind::Token) {
+    if field.is_polymorphic || !field.has_column() || matches!(field.kind, Kind::Digest | Kind::Token) {
         return Err(Error::msg(format!("{} can't be a field of a job; give it the id of the record", field.name)));
     }
     // Unlike a form, whoever enqueues a job has all of it.

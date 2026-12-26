@@ -32,6 +32,7 @@ mod mailer;
 mod migration;
 mod model;
 mod name;
+mod rich_text;
 mod scaffold;
 mod stimulus;
 mod task;
@@ -122,6 +123,21 @@ Examples:
         run: authentication::authentication,
     },
     Generator {
+        name: "rich_text",
+        arguments: "",
+        about: "An editor for texts with formatting, pictures and files",
+        options: &[],
+        details: "
+The editor is Trix. It's added to app/javascript/application.js and to the layout, and what the
+texts look like is in app/assets/stylesheets/rich_text.css and app/views/rich_text. The first
+scaffold with such a field does the same.
+
+Example:
+  generate scaffold Post title:string! body:rich_text
+",
+        run: rich_text::rich_text,
+    },
+    Generator {
         name: "mailer",
         arguments: "NAME [mail ...]",
         about: "Mails with their templates and previews",
@@ -205,10 +221,11 @@ Fields are a name and a type, and can have more to them:
   password:digest              asked for twice, and only its digest is saved
   api_key:token                a random secret
   cover:attachment             a file; photos:attachments are several
+  body:rich_text               written in an editor, with formatting, pictures and files
 
 Types:
   string text email integer smallint bigint float decimal boolean datetime date time
-  binary json uuid references digest token attachment attachments
+  binary json uuid references digest token attachment attachments rich_text
 
 Example:
   generate model Post title:string! body:text user:references
@@ -219,7 +236,7 @@ Fields are a name and a type: title:string! price:decimal{10,2} user:references 
 `generate model --help` lists all types.
 
 Examples:
-  generate scaffold Post title:string! body:text user:references
+  generate scaffold Post title:string! body:rich_text user:references
   generate scaffold admin/post title:string! --api
 ";
 

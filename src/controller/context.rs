@@ -175,6 +175,10 @@ impl Context {
 
     /// The format to answer in: the one chosen by [`Context::respond_to`], or else what the client
     /// prefers (a `.json` extension, `?format=` or `Accept`).
+    ///
+    /// Browsers don't only prefer HTML: after a form, Turbo asks for a stream first, and HTML will
+    /// do as well. This is so for the page that the form redirects to, too. So better ask for what
+    /// is special, as in `c.wants_json()`, than whether it's [`Format::Html`].
     pub fn format(&self) -> Format {
         self.state().format.clone().or_else(|| self.formats.first().cloned()).unwrap_or(Format::Html)
     }

@@ -7,6 +7,7 @@ use super::records::home;
 use super::service::{Access, Destination, FileInfo};
 use super::variants::{Variant, supported};
 use super::variation::Variation;
+use crate::app::App;
 use crate::config::Serve;
 use crate::controller::{Context, Target, settle};
 use crate::error::{Error, Result};
@@ -14,6 +15,7 @@ use crate::http::file::{Wanted, wanted};
 use crate::http::url::encode_segment;
 use crate::http::{Body, Request, Response};
 use crate::record::{Db, Record};
+use crate::rich_text::sgid_of;
 use crate::routing::{Handler, handler};
 use crate::support::time::now;
 use base64::Engine;
@@ -39,6 +41,8 @@ const PAGES_LAST: Duration = Duration::days(2);
 pub struct DirectUpload {
     /// What the form has to send instead of the file.
     pub signed_id: String,
+    /// What stands for the file in a [text](crate::rich_text).
+    pub attachable_sgid: String,
     pub filename: String,
     pub content_type: String,
     pub byte_size: i64,
@@ -75,6 +79,12 @@ impl Storage {
     /// The same, but browsers save the file instead of showing it.
     pub fn download_url(&self, blob: &Blob) -> Result<String> {
         self.url_with(blob, true)
+    }
+
+    /// The URLs of all files, with `:signed_id` and `:filename` in the place of what differs, for
+    /// scripts that have just sent one.
+    pub(crate) fn url_template(&self) -> String {
+        format!("{}{BLOBS}:signed_id/:filename", self.config.host.trim_end_matches('/'))
     }
 
     pub(super) fn url_with(&self, blob: &Blob, is_download: bool) -> Result<String> {
@@ -216,9 +226,9 @@ impl Storage {
                 Destination { url: format!("{UPLOADS}{token}"), headers }
             }
         };
-        let signed_id = self.signed_id(&blob)?;
+        let (signed_id, attachable_sgid) = (self.signed_id(&blob)?, sgid_of(&App::of(db)?, &blob)?);
         let Blob { filename, content_type, byte_size, checksum, .. } = blob;
-        Ok(DirectUpload { signed_id, filename, content_type, byte_size, checksum, destination })
+        Ok(DirectUpload { signed_id, attachable_sgid, filename, content_type, byte_size, checksum, destination })
     }
 }
 

@@ -91,6 +91,7 @@ impl Databases {
 pub(crate) fn migrator<'a>(config: &Config, name: &str, db: &'a Db, own: &'a Migrations) -> Migrator<'a> {
     let of_framework = [
         (None, crate::storage::migrations()),
+        (None, crate::rich_text::migrations()),
         (config.jobs.database.as_deref(), crate::jobs::migrations()),
         (config.cable.database.as_deref(), crate::cable::migrations()),
         (config.cache.database.as_deref(), crate::cache::migrations()),

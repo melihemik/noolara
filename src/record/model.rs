@@ -12,6 +12,7 @@ use super::validations::UniquenessRule;
 use super::value::{ToValue, Value};
 use crate::error::Result;
 use crate::http::Param;
+use crate::rich_text::{HasRichText, RichTextOptions};
 use crate::storage::{AttachedField, AttachmentOptions};
 use crate::support::time::format_db_timestamp;
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Utc};
@@ -174,6 +175,20 @@ pub trait ModelSchema: Sized + Send + Sync + Unpin + Clone + 'static {
     }
     #[doc(hidden)]
     fn attached_mut(&mut self) -> Vec<&mut dyn AttachedField> {
+        Vec::new()
+    }
+
+    /// The fields for texts with formatting.
+    #[doc(hidden)]
+    fn rich_text_options() -> &'static [RichTextOptions] {
+        &[]
+    }
+    #[doc(hidden)]
+    fn rich_texts(&self) -> Vec<&HasRichText> {
+        Vec::new()
+    }
+    #[doc(hidden)]
+    fn rich_texts_mut(&mut self) -> Vec<&mut HasRichText> {
         Vec::new()
     }
 }

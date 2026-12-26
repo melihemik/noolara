@@ -83,6 +83,7 @@ fn everything_can_be_taken_back() {
         "controller Pages about contact",
         "controller admin/dashboard index",
         "authentication",
+        "rich_text",
         "mailer User welcome receipt",
         "job WeeklyReport --queue=low",
         "job SendInvoice order:references copies:integer note:text at:datetime",
@@ -232,6 +233,43 @@ fn parents_know_their_children() {
 }
 
 #[test]
+fn texts_come_with_an_editor() {
+    let app = App::new("");
+    let before = app.files();
+    app.generate("model Note body:rich_text");
+    app.contains("src/models/note.rs", &["pub body: HasRichText,"]);
+    app.destroy("model Note");
+    assert_eq!(app.files(), before);
+
+    app.generate("scaffold Post title:string! body:rich_text! cover:attachment");
+    app.contains("src/models/post.rs", &["    #[validates(presence)]\n    pub body: HasRichText,"]);
+    assert!(!app.migration("create_posts").contains("body") && !app.read("tests/fixtures/posts.yml").contains("body"));
+    app.contains("src/controllers/posts_controller.rs", &["Post::query().includes(\"body, cover\").find(c.db()?", "\"body\""]);
+    app.contains("app/views/posts/_form.html", &["{{ f.rich_text_area(\"body\") }}"]);
+    app.contains("app/views/posts/_post.html", &["  <div>\n    <strong>Body:</strong>\n    {{ post.body }}\n  </div>\n"]);
+    app.contains("tests/app/posts_controller.rs", &["(\"post[body]\", \"<p>MyText</p>\")"]);
+    app.contains("app/javascript/application.js", &["import \"controllers\"\nimport \"trix\"\nimport \"@rails/actiontext\"\n"]);
+    let styles = "    {{ stylesheet_link_tag(\"trix\", \"rich_text\", data_turbo_track=\"reload\") }}
+    {{ stylesheet_link_tag(\"application\", data_turbo_track=\"reload\") }}\n";
+    app.contains("app/views/layouts/application.html", &[styles]);
+    app.contains("app/views/rich_text/_text.html", &["trix-content"]);
+
+    // It stays for the other models.
+    app.destroy("scaffold Post");
+    let after = app.files();
+    app.generate("scaffold Article body:rich_text");
+    app.destroy("scaffold Article");
+    assert_eq!(app.files(), after);
+    app.destroy("rich_text");
+    assert_eq!(app.files(), before);
+
+    let app = App::new("--api");
+    app.generate("scaffold Post body:rich_text");
+    app.contains("src/controllers/posts_controller.rs", &["Post::query().includes(\"body\")"]);
+    assert!(app.try_generate("rich_text").unwrap_err().to_string().contains("there is no app/javascript/application.js"));
+}
+
+#[test]
 fn mistakes_are_explained() {
     let app = App::new("");
     for (args, message) in [
@@ -244,6 +282,7 @@ fn mistakes_are_explained() {
         ("stimulus clipboard copy", "stimulus doesn't know what to do with copy"),
         ("authentication User", "doesn't know what to do with User"),
         ("job Resize photo:attachment", "photo can't be a field of a job"),
+        ("job Publish body:rich_text", "body can't be a field of a job"),
     ] {
         let error = app.try_generate(args).expect_err(args).to_string();
         assert!(error.contains(message), "generate {args}: {error}");

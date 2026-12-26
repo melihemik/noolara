@@ -855,6 +855,30 @@ async fn cached_fragments() {
 }
 
 #[tokio::test]
+async fn pages_that_are_shown_elsewhere() {
+    let files = [
+        ("show.html", "{{ render('link') }}"),
+        ("show.atom", "<content type=\"html\">{{ render('link') | forceescape }}</content>"),
+        ("show.xml", "<path>{{ root_path() }}</path>"),
+        ("_link.html", "{% call cache('link') %}{{ link_to('Home', '/') }} {{ root_path() }}{% endcall %}"),
+    ];
+    let show = |c: Context| async move { c.render("show", context! {}) };
+    let change = |app: Application| {
+        app.configure(|config| config.cache.store = "memory".into()).routes(move |r| {
+            r.root(show);
+            r.get("/show", show);
+        })
+    };
+    let site = Site::new(&files, context! {}, change).await;
+    let get = async |path: &str| site.get(path).await.assert_ok().body;
+    let here = "<a href=\"/\">Home</a> /";
+    assert_eq!(get("/show").await, here);
+    let feed = "<content type=\"html\">&lt;a href=&quot;http://localhost/&quot;&gt;Home&lt;/a&gt; http://localhost/</content>";
+    assert_eq!(get("/show.atom").await, feed, "readers of feeds don't know what paths are about");
+    assert_eq!((get("/show").await.as_str(), get("/show.xml").await.as_str()), (here, "<path>/</path>"));
+}
+
+#[tokio::test]
 async fn turbo() {
     let new = Comment { body: "New".into(), ..Default::default() };
     let post = post();
@@ -941,6 +965,23 @@ async fn languages_and_devices() {
 }
 
 #[tokio::test]
+async fn plain_text_goes_by_two_names() {
+    let files = [("a.text", "a & {{ '<b>' }}"), ("b.txt", "b"), ("b.tr.text", "be"), ("c.html", "c")];
+    let page = |c: Context| async move {
+        c.set_locale(&c.param("locale").unwrap_or_else(|| "en".into()));
+        c.render(&c.param("page").unwrap_or_default(), context! {})
+    };
+    let site = Site::new(&files, context! {}, |app| app.routes(move |r| _ = r.get("/:page", page))).await;
+    for (path, body) in [("/a.txt", "a & <b>"), ("/a.text", "a & <b>"), ("/b.txt", "b"), ("/b.text", "b"), ("/b.txt?locale=tr", "be")] {
+        let answer = site.get(path).await.assert_ok().assert_header("content-type", "text/plain; charset=utf-8");
+        assert_eq!(answer.body, body, "{path}");
+    }
+    let asked = Request::new("GET", "/a").with_header("accept", "text/plain");
+    assert_eq!(site.request(asked).await.assert_ok().body, "a & <b>");
+    site.get("/c.txt").await.assert_status(406);
+}
+
+#[tokio::test]
 async fn scripts() {
     let files = [
         (
@@ -983,11 +1024,13 @@ async fn scripts() {
         "@hotwired/turbo",
         "@hotwired/turbo-rails",
         "@rails/actioncable",
+        "@rails/actiontext",
         "@rails/activestorage",
         "application",
         "chart.js",
         "controllers",
         "controllers/hello_controller",
+        "trix",
     ];
     assert_eq!(names, expected);
     assert!(lines.contains(&format!("<script type=\"module\" nonce=\"{nonce}\">import \"application\"</script>").as_str()));
@@ -995,9 +1038,10 @@ async fn scripts() {
 
     // Each of them is there, and may be kept for as long as its content is the same. Those that
     // no script of the app imports aren't loaded early.
+    let unused = ["chart.js", "@rails/actioncable", "@rails/activestorage", "@rails/actiontext", "trix"];
     for (name, url) in modules {
         let is_preloaded = page.body.contains(&format!("<link rel=\"modulepreload\" href=\"{url}\" nonce=\"{nonce}\">"));
-        assert_eq!(is_preloaded, !["chart.js", "@rails/actioncable", "@rails/activestorage"].contains(&name), "{name}");
+        assert_eq!(is_preloaded, !unused.contains(&name), "{name}");
         if name != "chart.js" {
             let script = site.get(url).await.assert_ok();
             assert!(script.header("content-type").unwrap().starts_with("text/javascript"), "{name}");

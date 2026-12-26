@@ -36,6 +36,7 @@ pub mod mailer;
 pub mod mongo;
 pub mod monitoring;
 pub mod record;
+pub mod rich_text;
 pub mod routing;
 pub mod security;
 pub mod server;
@@ -72,6 +73,7 @@ pub mod prelude {
         BelongsTo, ColumnType, Db, Errors, FromValue, HasMany, HasOne, HasSecurePassword, Id, Migration, Model, ModelSchema, Order, Page,
         Query, Record, Schema, ToValue, Value,
     };
+    pub use crate::rich_text::{Embeddable, HasRichText, RichText};
     pub use crate::routing::{Router, ScopeOptions};
     pub use crate::storage::{Attachable, Attachment, Blob, HasManyAttached, HasOneAttached};
     pub use crate::support::time::{DurationExt, NumericDuration, TimeExt, Tz, now, today};

@@ -219,6 +219,19 @@ impl Object for FileValue {
     }
 }
 
+/// What a page can show of a file, not larger than this. Nothing if browsers don't show such files
+/// as images.
+pub(crate) fn preview(blob: &Blob, width: u32, height: u32) -> Option<Value> {
+    const FOR_BROWSERS: [&str; 5] = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"];
+    // Animations stay as they are: a variant would only be the first picture.
+    let is_variable = cfg!(feature = "images") && blob.is_variable() && blob.content_type != "image/gif";
+    if !is_variable && !FOR_BROWSERS.contains(&blob.content_type.as_str()) {
+        return None;
+    }
+    let variation = is_variable.then(|| Variation::new().resize_to_limit(width, height));
+    Some(Value::from_object(FileValue { id: *blob.id, blob: blob.clone(), variants: &[], variation }))
+}
+
 /// `signed_id` and `url` need the app, so they are null where there is none.
 fn serialize_file<S: Serializer>(
     id: Option<i64>,

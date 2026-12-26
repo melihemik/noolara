@@ -21,7 +21,7 @@ h1 { line-height: 1.2; }
 a { color: var(--accent); }
 pre { padding: 1rem; overflow-x: auto; border: 1px solid var(--line); border-radius: 0.4rem; }
 
-form div { margin-bottom: 1rem; }
+form > div { margin-bottom: 1rem; }
 label { display: block; font-weight: 600; }
 
 input:not([type=checkbox], [type=radio], [type=submit], [type=file]), select, textarea {
@@ -46,4 +46,4 @@ button, input[type=submit] {
 .notice { background: var(--good); }
 .alert, #error_explanation { background: var(--bad); }
 .field_with_errors { display: contents; }
-.field_with_errors input, .field_with_errors textarea, .field_with_errors select { border-color: var(--accent); }
+.field_with_errors :is(input, textarea, select, trix-editor) { border-color: var(--accent); }

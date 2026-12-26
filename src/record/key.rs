@@ -1,6 +1,7 @@
 //! Primary keys, and the memory of how a record looked when it was loaded.
 
 use super::db::Row;
+use super::model::ModelSchema;
 use super::value::{FromValue, ToValue, Value};
 use crate::error::{Error, Result};
 use serde::de::DeserializeOwned;
@@ -362,6 +363,21 @@ impl LookupKey {
             Value::Text(s) => Some(LookupKey::Text(s.clone())),
             other => Some(LookupKey::Text(other.to_string())),
         }
+    }
+}
+
+/// A field of a stored record. What is in it remembers that, because it could be copied to another
+/// one: `copy.body = post.body.clone()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Place {
+    model: &'static str,
+    key: Arc<str>,
+    field: &'static str,
+}
+
+impl Place {
+    pub fn new<M: ModelSchema>(record: &M, field: &'static str) -> Place {
+        Place { model: M::model_name(), key: record.id_value().to_string().into(), field }
     }
 }
 

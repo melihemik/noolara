@@ -1,10 +1,12 @@
 //! Text: shortening, highlighting, cleaning, and names in all their forms.
 
 use super::super::engine::RenderState;
-use super::super::tags::{Attributes, element, html_of, is_nothing, safe, text_of};
+use super::super::tags::{Attributes, element, html_of, is_html, is_nothing, markup_of, safe, text_of};
 use super::functions_and_filters;
+use crate::rich_text::as_json;
 use crate::support::html::escape_once;
 use crate::support::{self, Sanitizer, StringExt, escape_html};
+use minijinja::filters::tojson;
 use minijinja::value::{Kwargs, Value, ValueKind};
 use minijinja::{Environment, Error, State};
 
@@ -17,16 +19,19 @@ pub(super) fn register(env: &mut Environment<'static>) {
         "excerpt" => excerpt,
         "word_wrap" => word_wrap,
         "sanitize" => sanitize,
-        "strip_tags" => |html: Value| support::strip_tags(&text_of(&html)),
+        "strip_tags" => |html: Value| support::strip_tags(&markup_of(&html)),
         "strip_links" => strip_links,
         "to_sentence" => to_sentence,
         "pluralize" => pluralize,
-        "escape_once" => |html: Value| safe(escape_once(&text_of(&html))),
-        "escape_javascript" => |text: Value| safe(escape_javascript(&text_of(&text))),
-        "j" => |text: Value| safe(escape_javascript(&text_of(&text))),
-        "raw" => |html: Value| safe(text_of(&html)),
+        "escape_once" => |html: Value| safe(escape_once(&markup_of(&html))),
+        // For feeds: `<content type="html">{{ render("post") | forceescape }}</content>`
+        "forceescape" => |html: Value| safe(escape_html(&markup_of(&html))),
+        "escape_javascript" => |text: Value| safe(escape_javascript(&markup_of(&text))),
+        "j" => |text: Value| safe(escape_javascript(&markup_of(&text))),
+        "raw" => |html: Value| safe(markup_of(&html)),
         "safe_join" => safe_join,
     );
+    env.add_filter("tojson", |value: &Value, indent: Option<Value>, kwargs: Kwargs| as_json(|| tojson(value, indent, kwargs)));
     for (name, change) in FORMS {
         env.add_filter(name, move |word: Value| change(&text_of(&word)));
     }
@@ -89,7 +94,8 @@ fn truncate_words(text: Value, count: Option<usize>, kwargs: Kwargs) -> Result<S
 fn simple_format(text: Value, kwargs: Kwargs) -> Result<Value, Error> {
     let wrapper = kwargs.get::<Option<String>>("wrapper_tag")?.unwrap_or_else(|| "p".into());
     let attributes = Attributes::default().with(&kwargs, &["wrapper_tag"])?;
-    let html = html_of(&text).replace("\r\n", "\n");
+    let html = if text.is_safe() { text.to_string() } else { escape_html(&text_of(&text)) };
+    let html = html.replace("\r\n", "\n");
     let mut paragraphs: Vec<String> = Vec::new();
     let mut is_new = true;
     for line in html.trim_matches('\n').split('\n') {
@@ -138,7 +144,7 @@ fn highlight(text: Value, phrases: Value, kwargs: Kwargs) -> Result<Value, Error
         _ => vec![text_of(&phrases)],
     };
     let phrases: Vec<String> = phrases.into_iter().filter(|phrase| !phrase.trim().is_empty()).collect();
-    if !text.is_safe() {
+    if !is_html(&text) {
         return Ok(safe(mark(&text_of(&text), &phrases, |found| element(&tag, &attributes, &escape_html(found)), escape_html)));
     }
     // In HTML only what is between the tags is meant.
@@ -217,14 +223,14 @@ fn sanitize(html: Value, kwargs: Kwargs) -> Result<Value, Error> {
     sanitizer.tags = kwargs.get::<Option<Vec<String>>>("tags")?.unwrap_or(sanitizer.tags);
     sanitizer.attributes = kwargs.get::<Option<Vec<String>>>("attributes")?.unwrap_or(sanitizer.attributes);
     kwargs.assert_all_used()?;
-    Ok(safe(sanitizer.clean(&text_of(&html))))
+    Ok(safe(sanitizer.clean(&markup_of(&html))))
 }
 
 /// The text of links instead of the links. The rest is cleaned as well.
 fn strip_links(html: Value) -> Value {
     let mut sanitizer = Sanitizer::default();
     sanitizer.tags.retain(|tag| tag != "a");
-    safe(sanitizer.clean(&text_of(&html)))
+    safe(sanitizer.clean(&markup_of(&html)))
 }
 
 /// `names | to_sentence`: "Ada, Grace, and Linus" in the language of the page. HTML in the list

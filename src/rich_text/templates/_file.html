@@ -1,0 +1,22 @@
+{#-
+  A file in a text.
+    file        the file itself
+    image       what to show of it: a smaller version, or nothing if it isn't an image
+    extension   of its name: "pdf"
+    caption     what the author has written below it, if anything
+    in_gallery  whether it's next to other files
+-#}
+<figure class="attachment attachment--{{ "preview" if image else "file" }}{% if extension %} attachment--{{ extension }}{% endif %}">
+  {%- if image %}
+  {{ image_tag(image, alt=caption or file.filename, width=image.width, height=image.height) }}
+  {%- endif %}
+  <figcaption class="attachment__caption">
+    {%- if caption %}
+    {{ caption }}
+    {%- elif image %}
+    <span class="attachment__name">{{ file.filename }}</span> <span class="attachment__size">{{ file.byte_size | number_to_human_size }}</span>
+    {%- else %}
+    {{ link_to(file.filename, file, class="attachment__name") }} <span class="attachment__size">{{ file.byte_size | number_to_human_size }}</span>
+    {%- endif %}
+  </figcaption>
+</figure>

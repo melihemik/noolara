@@ -72,6 +72,33 @@ impl Migration for CreateCats {
     }
 }
 
+/// Has a text, which is in the main database, too, and can be in the texts of others.
+#[derive(Model, Debug, Clone, Default, Serialize)]
+struct Bird {
+    id: Id,
+    name: String,
+    #[validates(presence)]
+    song: HasRichText,
+}
+impl Model for Bird {}
+impl Embeddable for Bird {
+    fn plain_text(&self) -> String {
+        self.name.clone()
+    }
+}
+
+struct CreateBirds;
+impl Migration for CreateBirds {
+    fn version(&self) -> &'static str {
+        "20260104000000"
+    }
+    fn change(&self, s: &mut Schema) {
+        s.create_table("birds", |t| {
+            t.string("name").not_null();
+        });
+    }
+}
+
 fn dog(name: &str) -> Dog {
     Dog { name: name.into(), ..Default::default() }
 }
@@ -434,6 +461,50 @@ async fn files_of_records_elsewhere() -> Result<()> {
     assert_eq!(count("active_storage_attachments").await?, 0);
     // What was undone is somewhere, until nobody can want it anymore.
     assert_eq!(noolara::storage::Blob::unattached().pluck::<String>(main, "filename").await?, ["running.txt"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn texts_of_records_elsewhere() -> Result<()> {
+    let root = TempDir::new()?;
+    for (path, content) in [
+        ("tests/fixtures/animals/birds.yml", "robin:\n  name: Robin"),
+        ("tests/fixtures/action_text/rich_texts.yml", "song:\n  record: robin (Bird)\n  name: song\n  body: <p>Twiddle</p>"),
+        ("app/views/birds/_bird.html", "<i>{{ bird.name }}</i>"),
+    ] {
+        let path = root.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, content)?;
+    }
+    let app = with_animals(&root, &main_place(&root, "texts").await)
+        .migrations_of("animals", vec![Box::new(CreateBirds)])
+        .embeds_of::<Bird>("animals");
+    let client = TestClient::build(app).await?;
+    let (main, animals) = (client.db(), client.app().db_of("animals")?);
+    let count = async || Query::<()>::table("action_text_rich_texts").count(main).await;
+    let robin: Bird = client.fixture("robin").await;
+    assert_eq!(robin.song(animals).await?.source(), "<p>Twiddle</p>");
+
+    let mut wren = Bird { name: "Wren".into(), ..Default::default() };
+    assert!(matches!(wren.save(animals).await, Err(Error::RecordInvalid(_))));
+    wren.song.set(format!("<p>like {}</p>", robin.attachment_html()?));
+    wren.save(animals).await?;
+    let song = async || Bird::query().includes("song").find(animals, wren.id.required()?).await?.song.get()?.render();
+    assert_eq!((song().await?.as_str(), count().await?), ("<p>like <i>Robin</i></p>", 2));
+
+    // Nothing is written if the record isn't.
+    let failed = animals.transaction(async |tx| {
+        let mut wren = Bird::query().includes("song").find(&tx, wren.id.required()?).await?;
+        wren.song.set("silence");
+        wren.save(&tx).await?;
+        Bird::create(&tx, Bird { name: "Owl".into(), song: "hoo".into(), ..Default::default() }).await?;
+        Err::<(), _>(Error::msg("no"))
+    });
+    assert!(failed.await.is_err());
+    assert_eq!((song().await?.as_str(), count().await?, Bird::count(animals).await?), ("<p>like <i>Robin</i></p>", 2, 2));
+
+    robin.destroy(animals).await?;
+    assert_eq!((song().await?.as_str(), count().await?), ("<p>like ☒</p>", 1));
     Ok(())
 }
 

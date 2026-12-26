@@ -221,8 +221,8 @@ pub use records::{AttachmentOptions, Dependent, attached};
 pub use variants::NamedVariant;
 
 pub(crate) use jobs::register as register_jobs;
-pub(crate) use records::{Uploads, destroy, has_changes, preload, prepare, reset, save, upload};
-pub(crate) use view::FileValue;
+pub(crate) use records::{Uploads, destroy, has_changes, home, preload, prepare, reset, save, upload};
+pub(crate) use view::{FileValue, preview};
 
 use crate::app::{App, AppInner};
 use crate::config::{Config, ServiceConfig, StorageConfig};
@@ -235,7 +235,6 @@ use attachable::Source;
 use bytes::Bytes;
 use chrono::Duration;
 use identify::HEAD;
-use records::home;
 use service::{Mirror, SharedService, Watched};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -427,7 +426,21 @@ impl Storage {
     /// The file that a form names. If the browser has sent it to the service itself, it's looked
     /// at now, since nobody has done that yet.
     async fn find_sent(&self, db: &Db, signed_id: &str) -> Result<Option<Blob>> {
-        let Some(mut blob) = self.find_signed(db, signed_id).await? else { return Ok(None) };
+        let Some(blob) = self.find_signed(db, signed_id).await? else { return Ok(None) };
+        self.receive(db, blob).await
+    }
+
+    /// The files with these ids, without those that a browser has announced but not sent.
+    pub(crate) async fn find_all(&self, db: &Db, ids: &[i64]) -> Result<Vec<Blob>> {
+        let mut found = Vec::new();
+        for blob in Blob::query().where_in("id", ids).all(&home(db)).await? {
+            found.extend(self.receive(db, blob).await?);
+        }
+        Ok(found)
+    }
+
+    /// Look at a file that a browser has sent, if nobody has done that yet.
+    async fn receive(&self, db: &Db, mut blob: Blob) -> Result<Option<Blob>> {
         if blob.is_awaited() {
             let head = match self.open(&blob, Some(0..HEAD as u64)).await {
                 Ok(head) => head.into_bytes().await?,

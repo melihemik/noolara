@@ -213,6 +213,10 @@ fn cached(
 /// records that it is about.
 fn fragment_key(page: &RenderState, template: &str, keys: &[Value]) -> Result<String, Error> {
     let mut key = format!("views/{template}:{}/{}/{}", page.templates.version(), page.locale, page.zone);
+    if page.is_elsewhere {
+        // It has URLs where others have paths.
+        key.push_str(&format!("@{}", page.base_url));
+    }
     for part in keys {
         key.push('/');
         key.push_str(&key_of(part)?);

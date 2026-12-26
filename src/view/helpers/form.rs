@@ -22,8 +22,9 @@ use super::super::tags::{Attributes, block, element, error, hidden_input, html_o
 use super::super::value::{Struct, Unloaded};
 use super::dates::Moment;
 use super::options::{self, Choices, collection, pluck};
-use super::urls::{direct_uploads_url, url_of};
+use super::urls::{direct_uploads_url, file_url_template, url_of};
 use crate::record::Errors;
+use crate::rich_text::TextValue;
 use crate::storage::FileValue;
 use crate::support::time::Tz;
 use crate::support::{escape_html, humanize, singularize};
@@ -95,6 +96,12 @@ pub(super) fn register(env: &mut Environment<'static>) {
     env.add_function("text_area_tag", |name: String, content: Option<Value>, kwargs: Kwargs| {
         text_area(&name, &id_for(&name), &content.unwrap_or_default(), &kwargs).map(safe)
     });
+    for helper in ["rich_text_area_tag", "rich_textarea_tag"] {
+        env.add_function(helper, |state: &State, name: String, content: Option<Value>, kwargs: Kwargs| {
+            let (page, id) = (RenderState::of(state)?, id_for(&name));
+            rich_text_area(&page, &name, &id, &format!("{id}_trix_input"), &content.unwrap_or_default(), &kwargs).map(safe)
+        });
+    }
     env.add_function("check_box_tag", |name: String, value: Option<Value>, checked: Option<bool>, kwargs: Kwargs| {
         button_of("checkbox", &name, &id_for(&name), &value.unwrap_or_else(|| "1".into()), checked.unwrap_or_default(), &kwargs).map(safe)
     });
@@ -345,7 +352,12 @@ impl FormBuilder {
         self.form.namespace.as_ref().map_or_else(|| id.clone(), |namespace| format!("{namespace}_{id}"))
     }
 
+    /// What the field for an attribute shows.
     fn value(&self, attribute: &str) -> Result<Value, Error> {
+        self.attribute(attribute).and_then(in_field)
+    }
+
+    fn attribute(&self, attribute: &str) -> Result<Value, Error> {
         if attribute == "_destroy" {
             return Ok(self.is_destroyed.into());
         }
@@ -705,6 +717,15 @@ impl Object for FormBuilder {
                 let html = text_area(&self.name(&attribute), &self.id(&attribute), &self.value(&attribute)?, &kwargs)?;
                 Ok(self.mark(page, &attribute, html))
             }
+            "rich_text_area" | "rich_textarea" => {
+                let (attribute, kwargs): (String, Kwargs) = from_args(args)?;
+                let kwargs = self.with_placeholder(page, &attribute, kwargs)?;
+                let (id, value) = (self.id(&attribute), self.attribute(&attribute)?);
+                let record = Struct::of(&self.object).and_then(|record| record.id().map(|id| format!("_{id}"))).unwrap_or_default();
+                let input = format!("{id}_trix_input_{}{record}", self.model);
+                let html = rich_text_area(page, &self.name(&attribute), &id, input.trim_end_matches('_'), &value, &kwargs)?;
+                Ok(self.mark(page, &attribute, html))
+            }
             "check_box" | "checkbox" => self.check_box(page, args),
             "radio_button" => self.radio_button(page, args),
             "select" => {
@@ -860,7 +881,7 @@ fn written(kind: &str, value: &Value, zone: Tz) -> Value {
 /// `<input>`, with the value of the argument `value` or this one.
 fn input(page: &RenderState, kind: &str, name: &str, id: &str, value: &Value, kwargs: &Kwargs) -> Result<String, Error> {
     let mut input = Attributes::new([("type", kind), ("name", name), ("id", id)]);
-    let value = kwargs.get::<Option<Value>>("value")?.unwrap_or_else(|| value.clone());
+    let value = in_field(kwargs.get::<Option<Value>>("value")?.unwrap_or_else(|| value.clone()))?;
     if !is_nothing(&value) {
         input.set_text("value", &written(kind, &value, page.zone));
     }
@@ -889,8 +910,34 @@ fn file_input(page: &RenderState, name: &str, id: &str, kwargs: &Kwargs) -> Resu
     Ok(void_element("input", &input.with(kwargs, &["direct_upload", "service"])?))
 }
 
-fn text_area(name: &str, id: &str, value: &Value, kwargs: &Kwargs) -> Result<String, Error> {
+/// A value as a field has it: of a text with formatting, that's the HTML that is stored.
+fn in_field(value: Value) -> Result<Value, Error> {
+    match TextValue::of(&value) {
+        Some(text) => text.for_form().map(Value::from),
+        None => Ok(value),
+    }
+}
+
+/// The editor for [texts with formatting](crate::rich_text), and the hidden field `input` with the
+/// HTML that the form sends. Files go to the storage at once, or to `service="amazon"` if that
+/// isn't the usual one.
+fn rich_text_area(page: &RenderState, name: &str, id: &str, input: &str, value: &Value, kwargs: &Kwargs) -> Result<String, Error> {
     let value = kwargs.get::<Option<Value>>("value")?.unwrap_or_else(|| value.clone());
+    Unloaded::check(&value)?;
+    // A visitor's text that isn't in such a field is the editor's own HTML already.
+    let html = TextValue::of(&value).map_or_else(|| Ok(text_of(&value)), |text| text.for_editor())?;
+    let hidden = [("type", "hidden"), ("name", name), ("id", input), ("value", &html), ("autocomplete", "off")];
+    let mut editor = Attributes::new([("id", id), ("input", input)]);
+    let service: Option<String> = kwargs.get("service")?;
+    editor.set_default("data-direct-upload-url", &direct_uploads_url(page, service.as_deref())?);
+    editor.set_default("data-blob-url-template", &file_url_template(page)?);
+    let mut editor = editor.with(kwargs, &["value", "service"])?;
+    editor.set_default("class", "trix-content");
+    Ok(void_element("input", &Attributes::new(hidden)) + &element("trix-editor", &editor, ""))
+}
+
+fn text_area(name: &str, id: &str, value: &Value, kwargs: &Kwargs) -> Result<String, Error> {
+    let value = in_field(kwargs.get::<Option<Value>>("value")?.unwrap_or_else(|| value.clone()))?;
     let mut area = Attributes::new([("name", name), ("id", id)]);
     if let Some(size) = kwargs.get::<Option<String>>("size")?
         && let Some((columns, rows)) = size.split_once('x')

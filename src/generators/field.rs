@@ -28,6 +28,7 @@ pub(super) enum Kind {
     Token,
     Attachment,
     Attachments,
+    RichText,
 }
 
 const KINDS: &[(&str, Kind)] = &[
@@ -53,6 +54,7 @@ const KINDS: &[(&str, Kind)] = &[
     ("token", Kind::Token),
     ("attachment", Kind::Attachment),
     ("attachments", Kind::Attachments),
+    ("rich_text", Kind::RichText),
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -117,6 +119,9 @@ impl Field {
         if field.is_file() && (field.is_required || field.is_indexed || field.is_unique) {
             return Err(wrong("files have no column; add `#[validates(presence)]` to the model instead"));
         }
+        if field.is_rich_text() && (field.is_indexed || field.is_unique) {
+            return Err(wrong("texts with formatting have no column, and nobody looks for a whole one"));
+        }
         Ok(field)
     }
 
@@ -141,6 +146,15 @@ impl Field {
 
     pub fn is_file(&self) -> bool {
         matches!(self.kind, Kind::Attachment | Kind::Attachments)
+    }
+
+    pub fn is_rich_text(&self) -> bool {
+        self.kind == Kind::RichText
+    }
+
+    /// Files and texts with formatting are in tables of the framework.
+    pub fn has_column(&self) -> bool {
+        !self.is_file() && !self.is_rich_text()
     }
 
     /// Whether people can fill it in.
@@ -181,6 +195,7 @@ impl Field {
             Kind::Digest => "Option<String>",
             Kind::Attachment => "HasOneAttached",
             Kind::Attachments => "HasManyAttached",
+            Kind::RichText => "HasRichText",
         }
     }
 
@@ -290,9 +305,11 @@ pub password_confirmation: Option<String>,";
 
     /// `t.string("title").not_null();`, unless it has no column.
     pub fn table_line(&self) -> Option<String> {
+        if !self.has_column() {
+            return None;
+        }
         let options = self.column_options();
         let (method, limits) = match (self.kind, &self.limits[..]) {
-            (Kind::Attachment | Kind::Attachments, _) => return None,
             (Kind::References, _) => return Some(format!("t.references(\"{}\"){options};", self.name)),
             (Kind::String | Kind::Email, [limit]) => ("string", format!(".limit({limit})")),
             (Kind::Decimal, [precision, scale]) => ("decimal", format!(".precision({precision}, {scale})")),
@@ -345,6 +362,7 @@ pub password_confirmation: Option<String>,";
             Kind::Text | Kind::Json => vec![(column.clone(), format!("f.text_area(\"{column}\", rows=4)"))],
             Kind::Attachments => vec![(column.clone(), format!("f.file_field(\"{column}\", multiple=true)"))],
             Kind::Attachment => vec![input(&column, "file_field")],
+            Kind::RichText => vec![input(&column, "rich_text_area")],
             Kind::Email => vec![input(&column, "email_field")],
             Kind::Boolean => vec![input(&column, "check_box")],
             Kind::DateTime => vec![input(&column, "datetime_field")],
@@ -365,6 +383,7 @@ pub password_confirmation: Option<String>,";
                 "MyString".chars().take(limit).collect()
             }
             Kind::Text => "MyText".into(),
+            Kind::RichText => "<p>MyText</p>".into(),
             Kind::Integer | Kind::SmallInt | Kind::BigInt if self.is_unique => match label {
                 "one" => "1".into(),
                 "two" => "2".into(),
@@ -397,7 +416,7 @@ pub password_confirmation: Option<String>,";
             Kind::Uuid => vec![format!("{name}: {{{{ uuid(\"{label}\") }}}}")],
             Kind::Digest => vec![format!("password: {sample}")],
             Kind::Time | Kind::DateTime => vec![format!("{name}: \"{sample}\"")],
-            _ if sample.is_empty() => Vec::new(),
+            _ if sample.is_empty() || !self.has_column() => Vec::new(),
             _ => vec![format!("{name}: {sample}")],
         }
     }
@@ -443,6 +462,7 @@ pub password_confirmation: Option<String>,";
             human => humanize(&self.name),
             is_file => self.is_file(),
             is_list => self.kind == Kind::Attachments,
+            is_rich_text => self.is_rich_text(),
             is_boolean => self.kind == Kind::Boolean,
             is_time => matches!(self.kind, Kind::DateTime | Kind::Date | Kind::Time),
             is_shown => self.is_editable() && self.kind != Kind::Digest,
@@ -492,7 +512,7 @@ mod tests {
         ] {
             assert_eq!(field(spec).table_line().as_deref(), Some(line), "{spec}");
         }
-        assert_eq!(field("photos:attachments").table_line(), None);
+        assert!(["photos:attachments", "body:rich_text!"].iter().all(|spec| field(spec).table_line().is_none()));
         assert_eq!(field("price:decimal{10,2}").column_type(), "ColumnType::Decimal(Some((10, 2)))");
     }
 
@@ -507,6 +527,8 @@ mod tests {
             ("user:references", vec!["pub user_id: i64,", "pub user: BelongsTo<User>,"]),
             ("owner:references{polymorphic}", vec!["pub owner_type: String,", "pub owner_id: i64,"]),
             ("cover:attachment", vec!["pub cover: HasOneAttached,"]),
+            ("body:rich_text", vec!["pub body: HasRichText,"]),
+            ("body:rich_text!", vec!["#[validates(presence)]", "pub body: HasRichText,"]),
             ("data:json", vec!["pub data: serde_json::Value,"]),
         ] {
             assert_eq!(field(spec).declaration(), lines, "{spec}");
@@ -523,6 +545,8 @@ mod tests {
             ("price:decimal{10", "no `}`"),
             ("id:integer", "has this one already"),
             ("pin:digest", "only `password:digest`"),
+            ("cover:attachment!", "files have no column"),
+            ("body:rich_text:uniq", "have no column"),
             ("9lives", "can't be a name"),
         ] {
             let error = Field::parse(spec).unwrap_err().to_string();

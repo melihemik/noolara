@@ -18,7 +18,7 @@ use std::ops::{Deref, DerefMut};
 /// Its methods without a `db` belong to [`App::current`], so they work in requests, jobs and
 /// `app.scope`. Elsewhere there are those of [`Storage`](super::Storage).
 #[derive(Model, Debug, Clone, Default, PartialEq)]
-#[model(table = "active_storage_blobs")]
+#[model(table = "active_storage_blobs", name = "ActiveStorage::Blob")]
 pub struct Blob {
     pub id: Id,
     /// What the service calls it.

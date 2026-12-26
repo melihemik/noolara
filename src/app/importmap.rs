@@ -2,8 +2,8 @@
 //!
 //! `import "controllers/hello_controller"` works for every file in `app/javascript`. The names
 //! `@hotwired/turbo-rails`, `@hotwired/stimulus`, `@hotwired/stimulus-loading`,
-//! `@rails/actioncable` and `@rails/activestorage` stand for what comes with the framework. Others
-//! are listed in `config/importmap.toml`:
+//! `@rails/actioncable`, `@rails/activestorage`, `trix` and `@rails/actiontext` stand for what
+//! comes with the framework. Others are listed in `config/importmap.toml`:
 //!
 //! ```toml
 //! "lodash" = "lodash.js"                                    # in vendor/javascript
@@ -18,13 +18,15 @@ use crate::error::{Error, Result};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-const BUILT_IN: [(&str, &str); 6] = [
+const BUILT_IN: [(&str, &str); 8] = [
     ("@hotwired/turbo-rails", "turbo.js"),
     ("@hotwired/turbo", "turbo.js"),
     ("@hotwired/stimulus", "stimulus.js"),
     ("@hotwired/stimulus-loading", "stimulus-loading.js"),
     ("@rails/actioncable", "actioncable.js"),
     ("@rails/activestorage", "activestorage.js"),
+    ("trix", "trix.js"),
+    ("@rails/actiontext", "actiontext.js"),
 ];
 
 /// A module that scripts can import.
@@ -177,6 +179,8 @@ mod tests {
                 ("@hotwired/stimulus-loading", "/assets/stimulus-loading.js", false),
                 ("@rails/actioncable", "/assets/actioncable.js", false),
                 ("@rails/activestorage", "/assets/activestorage.js", false),
+                ("trix", "/assets/trix.js", false),
+                ("@rails/actiontext", "/assets/actiontext.js", false),
                 ("application", "/assets/application.js", true),
                 ("controllers/admin/map_controller", "/assets/controllers/admin/map_controller.js", false),
                 ("controllers", "/assets/controllers/index.js", true),

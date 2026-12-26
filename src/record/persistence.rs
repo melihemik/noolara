@@ -6,6 +6,7 @@ use super::db::{Db, RecordEvent};
 use super::dirty::{self, LOCK_VERSION, overwrite};
 use super::encryption::conceal;
 use super::errors::Errors;
+use super::global_id::GlobalId;
 use super::insert::{Conflict, insert, insert_all};
 use super::key::{Change, saved_key};
 use super::model::{Model, ModelSchema};
@@ -17,6 +18,7 @@ use crate::app::App;
 use crate::error::{Error, Result};
 use crate::http::Params;
 use crate::monitoring::fault;
+use crate::rich_text;
 use crate::security::password;
 use crate::storage;
 use crate::support::time::now;
@@ -421,7 +423,8 @@ pub trait Record: Model {
 
     /// Whether there is anything to save (`changed?`).
     fn has_changes(&self) -> bool {
-        self.is_new_record() || self.has_unsaved_associations() || storage::has_changes(self) || !self.changes().is_empty()
+        let is_changed = || self.has_unsaved_associations() || storage::has_changes(self) || rich_text::has_changes(self);
+        self.is_new_record() || is_changed() || !self.changes().is_empty()
     }
 
     /// Whether an attribute differs from the database (`title_changed?`).
@@ -472,6 +475,7 @@ pub trait Record: Model {
         }
         copy.reset_associations();
         storage::reset(&mut copy);
+        rich_text::reset(&mut copy);
         copy.timestamps().into_iter().for_each(|(_, field)| field.unset());
         copy
     }
@@ -526,6 +530,12 @@ pub trait Record: Model {
     /// The record that a [`signed_id`](Record::signed_id) stands for, if it's (still) valid.
     fn find_signed(db: &Db, purpose: &str, token: &str) -> impl Future<Output = Result<Option<Self>>> + Send {
         async move { tokens::find(db, purpose, token, |record: &Self| record.token_state(purpose)).await }
+    }
+
+    /// A name for this record that also says what model it is of: `gid://blog/User/1`. Needs an
+    /// app, see [`App::current`](crate::app::App::current).
+    fn to_global_id(&self) -> Result<GlobalId> {
+        GlobalId::of(&App::current()?, self)
     }
 
     // ----- names ----------------------------------------------------------
@@ -646,6 +656,9 @@ pub(crate) async fn validate<M: Model>(record: &mut M, db: &Db, validation: Vali
     if !M::attachments().is_empty() {
         storage::prepare(record, db, &mut errors).await?;
     }
+    if !M::rich_text_options().is_empty() {
+        rich_text::prepare(record, db).await?;
+    }
     record.run_declared_validations(&mut errors);
     for rule in record.uniqueness_rules(context) {
         if !errors.includes(rule.attribute) && is_taken(record, db, &rule).await? {
@@ -715,7 +728,10 @@ async fn save<M: Model>(record: &mut M, db: &Db, creating: bool) -> Result<()> {
     let work = async {
         // Before the transaction, which would have to wait for it.
         if storage::has_changes(target) {
-            storage::upload(target, db, &mut uploads).await?;
+            storage::upload(target, db, &mut uploads, creating).await?;
+        }
+        if rich_text::has_changes(target) {
+            rich_text::prepare_changes(target, db, creating).await?;
         }
         db.join_transaction(|tx| async move { write(target, &tx, creating, is_written_now).await }).await
     };
@@ -764,6 +780,9 @@ async fn write<M: Model>(record: &mut M, db: &Db, creating: bool, is_written: &m
     if storage::has_changes(record) {
         storage::save(record, db, creating).await?;
     }
+    if rich_text::has_changes(record) {
+        rich_text::save(record, db, creating).await?;
+    }
     if creating {
         boxed(record.after_create(db)).await?;
     } else {
@@ -772,11 +791,12 @@ async fn write<M: Model>(record: &mut M, db: &Db, creating: bool, is_written: &m
     boxed(record.after_save(db)).await
 }
 
-/// Update the columns that changed; `false` if there are none. New files change the record, too.
+/// Update the columns that changed; `false` if there are none. New files and texts change the
+/// record, too.
 async fn update<M: Model>(record: &mut M, db: &Db) -> Result<bool> {
     let writable = |change: &Change| !M::readonly_columns().contains(&change.attribute);
     let mut changes: Vec<Change> = dirty::unsaved_changes(record).into_iter().filter(writable).collect();
-    if changes.is_empty() && !storage::has_changes(record) {
+    if changes.is_empty() && !storage::has_changes(record) && !rich_text::has_changes(record) {
         return Ok(false);
     }
     let remembers = record.history().is_some();
@@ -839,6 +859,9 @@ async fn destroy<M: Model>(record: &M, db: &Db) -> Result<()> {
             record.destroy_dependents(&tx).await?;
             if !M::attachments().is_empty() {
                 storage::destroy(record, &tx).await?;
+            }
+            if !M::rich_text_options().is_empty() {
+                rich_text::destroy(record, &tx).await?;
             }
             let version = record.attribute(LOCK_VERSION);
             let row = match &version {

@@ -251,6 +251,9 @@ impl Rule {
 
     fn uniqueness(&self, model: &Model, field: &Field) -> Result<Option<TokenStream>> {
         let Kind::Uniqueness { scope, case_sensitive } = &self.kind else { return Ok(None) };
+        if !field.is_column() {
+            return attr::error(field.ident.span(), "only what is in a column can be unique");
+        }
         for column in scope {
             if model.column(column).is_none() {
                 return attr::error(field.ident.span(), format!("{} has no column `{column}` for the scope", model.name));

@@ -15,6 +15,7 @@ use crate::monitoring::{self, ErrorReport, Event, Watchers};
 use crate::record::{Db, Migration, Migrator};
 use crate::routing::Router;
 use crate::security::{KeyGenerator, MessageEncryptor, MessageVerifier};
+use crate::support::Sanitizer;
 use crate::support::time::Clock;
 use crate::view::{Extension, Services, ViewEngine};
 use std::any::{Any, TypeId};
@@ -42,6 +43,7 @@ pub struct Application {
     cable: crate::cable::Registry,
     mail: crate::mailer::Hooks,
     storage: crate::storage::Registered,
+    rich_text: crate::rich_text::Settings,
     caches: HashMap<String, Cache>,
     tasks: Vec<Task>,
     databases: Databases,
@@ -79,6 +81,7 @@ impl Application {
             cable: crate::cable::Registry::new(),
             mail: Default::default(),
             storage: Default::default(),
+            rich_text: Default::default(),
             caches: HashMap::new(),
             tasks: Vec::new(),
             databases: Databases::default(),
@@ -287,6 +290,37 @@ impl Application {
         self
     }
 
+    /// Let [texts](crate::rich_text) have records of this model in them, see
+    /// [`Embeddable`](crate::rich_text::Embeddable).
+    pub fn embeds<M: crate::rich_text::Embeddable>(mut self) -> Self {
+        self.rich_text.embed::<M>(None);
+        self
+    }
+
+    /// The same for a model in [another database](crate::record::db#several-databases) than the
+    /// main one: `app.embeds_of::<Dog>("animals")`
+    pub fn embeds_of<M: crate::rich_text::Embeddable>(mut self, database: &str) -> Self {
+        self.rich_text.embed::<M>(Some(database));
+        self
+    }
+
+    /// Change what pages show of [texts](crate::rich_text) that visitors have written. Everything
+    /// else is left out.
+    ///
+    /// ```
+    /// # use noolara::prelude::*;
+    /// # fn f(app: Application) -> Application {
+    /// app.sanitize_rich_text(|allowed| {
+    ///     allowed.tags.extend(["table", "tr", "td"].map(String::from));
+    ///     allowed.attributes.retain(|name| name != "class");
+    /// })
+    /// # }
+    /// ```
+    pub fn sanitize_rich_text(mut self, change: impl FnOnce(&mut Sanitizer)) -> Self {
+        change(&mut self.rich_text.sanitizer);
+        self
+    }
+
     /// Add a store for the [cache](crate::cache), which `cache.store` can name:
     ///
     /// ```no_run
@@ -422,7 +456,8 @@ impl Application {
         let databases = self.databases.connect(&config).await?;
         // Those that the settings speak of have to be there.
         let users = [&config.jobs.database, &config.cable.database, &config.cache.database];
-        for name in users.into_iter().flatten().chain(self.migrations.keys().filter(|name| *name != PRIMARY)) {
+        let users = users.into_iter().flatten().chain(self.rich_text.databases());
+        for name in users.chain(self.migrations.keys().filter(|name| *name != PRIMARY)) {
             databases.get(Some(name))?;
         }
         if config.cable.adapter == crate::cable::Adapter::Database && databases.get(config.cable.database.as_deref()).is_err() {
@@ -445,6 +480,7 @@ impl Application {
         let kept = cache.or_memory();
         let sessions = super::session::open_store(config.session.store, &kept, databases.primary())?;
         let keys = KeyGenerator::new(&config.secret_key_base);
+        let rich_text = Arc::new(self.rich_text);
         let services = Services {
             routes: routes.clone(),
             i18n: i18n.clone(),
@@ -455,6 +491,7 @@ impl Application {
             cable_path: config.cable.path.clone(),
             mark_errors: config.views.field_with_errors,
             strict_loading: config.views.strict_loading,
+            rich_text: rich_text.clone(),
             extensions: self.helpers,
         };
 
@@ -484,6 +521,7 @@ impl Application {
             mailer: mailer.of_app(app.clone()),
             cable: crate::cable::Cable::new(&config, self.cable, app.clone()),
             storage: storage.of_app(app.clone()),
+            rich_text,
             watchers: self.watchers,
             ending: watch::channel(false).0,
             clock: Clock::default(),

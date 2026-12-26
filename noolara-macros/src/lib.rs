@@ -5,6 +5,7 @@ mod attachments;
 mod attributes;
 mod expand;
 mod model;
+mod rich_texts;
 mod validations;
 
 use proc_macro::TokenStream;
@@ -43,6 +44,10 @@ use syn::{DeriveInput, parse_macro_input};
 /// # On the struct: `#[model(...)]`
 ///
 /// * `table = "people"`: the table; by default the plural of the name (`BlogPost`: `blog_posts`).
+/// * `name = "Admin::User"`: what the model is called where the database or a token has to say
+///   which one it is, as polymorphic associations, attached files and global ids do. By default
+///   it's the name of the struct. Needed if there are two of the same name, or if a struct gets
+///   another one.
 /// * `param_key = "post"`: the name used by forms and translations. Templates only see what is
 ///   serialized, so add `#[serde(rename = "Post")]` for them.
 /// * `sti = "Car"`: the table is shared by several models, and rows of this one have `Car` in
@@ -119,6 +124,13 @@ use syn::{DeriveInput, parse_macro_input};
 ///   `[width, height]`, either of which can be `_`, then `background = "#ffffff"`, `grayscale`,
 ///   `format = "webp"`, `"jpeg"` or `"png"`, and `quality = 80`. If it's `preprocessed`, it isn't
 ///   made when it's needed, but as soon as there is an image.
+///
+/// # Texts with formatting
+///
+/// A field of type `HasRichText` holds a text with formatting, pictures and files. It has no
+/// column either, and a method of the same name loads it: `post.body(db).await?`. It can have
+/// validations such as `presence` and `length`, which are about the text without its formatting,
+/// and `#[encrypts]`. See `noolara::rich_text`.
 #[proc_macro_derive(
     Model,
     attributes(

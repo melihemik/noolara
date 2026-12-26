@@ -1,6 +1,7 @@
-# Scripts from other projects
+# Files from other projects
 
-These files are served to browsers unchanged, so that apps have Hotwire without a CDN or npm.
+These files are served to browsers as they are, so that apps have Hotwire and an editor without a CDN
+or npm.
 
 | File | Project | Version | Source | Copyright |
 | --- | --- | --- | --- | --- |
@@ -8,6 +9,9 @@ These files are served to browsers unchanged, so that apps have Hotwire without 
 | `actioncable.js` | [Action Cable](https://github.com/rails/rails/tree/main/actioncable) | 8.0.200 | npm `@rails/actioncable`, `app/assets/javascripts/actioncable.esm.js` | © 37signals LLC |
 | `activestorage.js` | [Active Storage](https://github.com/rails/rails/tree/main/activestorage), which contains [SparkMD5](https://github.com/satazor/js-spark-md5) (© André Cruz, WTFPL or MIT) | 8.1.401 | npm `@rails/activestorage`, `app/assets/javascripts/activestorage.esm.js` | © 37signals LLC |
 | `stimulus.js` | [Stimulus](https://github.com/hotwired/stimulus) | 3.2.2 | npm `@hotwired/stimulus`, `dist/stimulus.js` | © Basecamp, LLC |
+| `trix.js` | [Trix](https://github.com/basecamp/trix), which contains [DOMPurify](https://github.com/cure53/DOMPurify) 3.5.1 (© Cure53 and other contributors, [Apache License 2.0 or Mozilla Public License 2.0](https://github.com/cure53/DOMPurify/blob/3.5.1/LICENSE)) | 2.1.21 | npm `trix`, `dist/trix.esm.min.js`, without its last line, the name of a source map | © 37signals, LLC |
+| `trix.css` | [Trix](https://github.com/basecamp/trix) | 2.1.21 | npm `trix`, `dist/trix.css` | © 37signals, LLC |
+| `actiontext.js` | [Action Text](https://github.com/rails/rails/tree/main/actiontext), which contains Active Storage and SparkMD5, see above | 8.1.401 | npm `@rails/actiontext`, `app/assets/javascripts/actiontext.esm.js` | © 37signals LLC |
 
 `stimulus-loading.js` is part of noolara.
 

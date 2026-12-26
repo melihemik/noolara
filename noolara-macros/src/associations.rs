@@ -409,7 +409,7 @@ impl Association {
             None => quote!(::noolara::support::inflector::foreign_key(#owner)),
         };
         let polymorphic = attr::option(&self.polymorphic.as_ref().map(|name| {
-            let column = format!("{name}_type");
+            let (column, owner) = (format!("{name}_type"), model.stored_name());
             quote!((::std::string::String::from(#column), #owner))
         }));
         let through = match (&self.through, &self.join_table) {

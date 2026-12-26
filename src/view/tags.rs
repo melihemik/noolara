@@ -1,5 +1,6 @@
 //! Writing HTML tags.
 
+use crate::rich_text::{TextValue, as_json};
 use crate::support::escape_html;
 use crate::support::html::VOID_TAGS;
 use minijinja::value::{Kwargs, Object, ObjectRepr, Value, ValueKind, from_args};
@@ -21,8 +22,12 @@ pub(super) fn is_nothing(value: &Value) -> bool {
     value.is_none() || value.is_undefined()
 }
 
-/// A value as text, with nothing for `none`.
+/// A value as text, with nothing for `none`. A text with formatting loses it, so what this returns
+/// is never HTML that somebody else has cleaned.
 pub(super) fn text_of(value: &Value) -> String {
+    if let Some(text) = TextValue::of(value) {
+        return text.plain_text();
+    }
     match value.kind() {
         ValueKind::Undefined | ValueKind::None => String::new(),
         ValueKind::Bool => value.is_true().to_string(),
@@ -30,9 +35,19 @@ pub(super) fn text_of(value: &Value) -> String {
     }
 }
 
+/// Whether a value is HTML that isn't escaped any more.
+pub(super) fn is_html(value: &Value) -> bool {
+    value.is_safe() || TextValue::of(value).is_some()
+}
+
 /// A value as HTML. What is HTML already stays as it is.
 pub(super) fn html_of(value: &Value) -> String {
-    if value.is_safe() { value.to_string() } else { escape_html(&text_of(value)) }
+    if is_html(value) { value.to_string() } else { escape_html(&text_of(value)) }
+}
+
+/// A value for a helper that expects HTML, whether it's known to be harmless or not.
+pub(super) fn markup_of(value: &Value) -> String {
+    if is_html(value) { value.to_string() } else { text_of(value) }
 }
 
 /// What is between `{% call helper() %}` and `{% endcall %}`, if it is called that way.
@@ -164,7 +179,7 @@ impl Display for Attributes {
 
 /// A value for scripts.
 pub(super) fn json(value: &Value) -> Result<String, Error> {
-    serde_json::to_string(value).map_err(|e| Error::new(ErrorKind::BadSerialization, e.to_string()))
+    as_json(|| serde_json::to_string(value)).map_err(|e| Error::new(ErrorKind::BadSerialization, e.to_string()))
 }
 
 /// `class_names("card", {"active": true, "large": false}, ["a"])`: "card active a".

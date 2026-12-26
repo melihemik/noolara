@@ -55,6 +55,12 @@ pub(super) fn direct_uploads_url(page: &RenderState, service: Option<&str>) -> R
     app.storage().direct_uploads_url(service).map(|url| page.reachable(url)).map_err(|e| error(e.to_string()))
 }
 
+/// Where files are that scripts have just sent, with `:signed_id` and `:filename`.
+pub(super) fn file_url_template(page: &RenderState) -> Result<String, Error> {
+    let app = App::current().map_err(|e| error(e.to_string()))?;
+    Ok(page.reachable(app.storage().url_template()))
+}
+
 /// What stands for a value in a path: the `to_param` of a record.
 pub(super) fn param_of(value: &Value) -> Result<String, Error> {
     if let Some(record) = Struct::of(value) {
@@ -117,7 +123,7 @@ pub(super) fn url_of(page: &RenderState, target: &Value) -> Result<String, Error
         ValueKind::Seq | ValueKind::Iterable => url_of_all(page, &target.try_iter()?.collect::<Vec<_>>()),
         ValueKind::Undefined | ValueKind::None => Err(error("the URL is missing")),
         ValueKind::Map => Err(error(format!("only records and files have a URL of their own, not {target}"))),
-        _ => Ok(target.to_string()),
+        _ => Ok(page.reachable(target.to_string())),
     }
 }
 

@@ -3,6 +3,7 @@
 use crate::associations::Association;
 use crate::attachments::Attachment;
 use crate::attributes as attr;
+use crate::rich_texts::is_rich_text;
 use crate::validations::Validations;
 use proc_macro2::Span;
 use syn::spanned::Spanned;
@@ -11,6 +12,8 @@ use syn::{Data, DeriveInput, Fields, Ident, Result, Type, Visibility};
 pub struct Model {
     pub ident: Ident,
     pub name: String,
+    /// What it's called in the database, if not by its name.
+    pub alias: Option<String>,
     pub table: Option<String>,
     pub param_key: Option<String>,
     /// The type column and this model's name in it.
@@ -44,6 +47,7 @@ pub enum Kind {
     Skip,
     Association(Box<Association>),
     Attachment(Attachment),
+    RichText,
 }
 
 impl Field {
@@ -124,6 +128,8 @@ impl Field {
                 parsed.kind = Kind::Association(Box::new(association));
             } else if let Some(attachment) = Attachment::parse(field)? {
                 parsed.kind = Kind::Attachment(attachment);
+            } else if is_rich_text(&field.ty) {
+                parsed.kind = Kind::RichText;
             }
         }
         Ok((parsed, primary_key))
@@ -133,6 +139,12 @@ impl Field {
     fn check_encryption(&self) -> Result<()> {
         let Some(is_deterministic) = self.encrypted else { return Ok(()) };
         let uniqueness = || self.validations.iter().flat_map(Validations::uniqueness_cases);
+        if matches!(self.kind, Kind::RichText) {
+            return match is_deterministic {
+                true => attr::error(self.ident.span(), "nobody searches for a whole text, so #[encrypts] is enough"),
+                false => Ok(()),
+            };
+        }
         if !self.is_column() {
             return attr::error(self.ident.span(), "#[encrypts] is for fields with a column");
         }
@@ -175,15 +187,16 @@ impl Model {
             Data::Struct(syn::DataStruct { fields: Fields::Named(fields), .. }) => &fields.named,
             _ => return attr::error(input.ident.span(), "a model must be a struct with named fields"),
         };
-        let (mut table, mut param_key, mut sti, mut type_column) = (None, None, None, None);
+        let (mut alias, mut table, mut param_key, mut sti, mut type_column) = (None, None, None, None, None);
         for attribute in input.attrs.iter().filter(|a| a.path().is_ident("model")) {
             attribute.parse_nested_meta(|meta| {
                 match attr::name(&meta).as_str() {
+                    "name" => alias = Some(attr::string(&meta)?),
                     "table" | "table_name" => table = Some(attr::string(&meta)?),
                     "param_key" => param_key = Some(attr::string(&meta)?),
                     "sti" => sti = Some((attr::string(&meta)?, meta.path.span())),
                     "type_column" => type_column = Some(attr::string(&meta)?),
-                    _ => return Err(attr::unknown(&meta, "table, param_key, sti or type_column")),
+                    _ => return Err(attr::unknown(&meta, "name, table, param_key, sti or type_column")),
                 }
                 Ok(())
             })?;
@@ -217,7 +230,8 @@ impl Model {
             Some((name, span)) => Some((Self::type_column(&others, type_column, span)?, name)),
             None => None,
         };
-        let model = Model { ident: input.ident.clone(), name: input.ident.to_string(), table, param_key, inheritance, key, fields: others };
+        let name = input.ident.to_string();
+        let model = Model { ident: input.ident.clone(), name, alias, table, param_key, inheritance, key, fields: others };
         model.check()?;
         Ok(model)
     }
@@ -229,6 +243,11 @@ impl Model {
             false if column == "type" => attr::error(span, "a table shared by several models needs a field `r#type: String`"),
             false => attr::error(span, format!("there is no field for the column `{column}`")),
         }
+    }
+
+    /// What other tables call it that refer to several models.
+    pub fn stored_name(&self) -> &String {
+        self.alias.as_ref().unwrap_or(&self.name)
     }
 
     pub fn columns(&self) -> impl Iterator<Item = &Field> {

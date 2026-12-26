@@ -196,6 +196,8 @@ impl Attachment {
     }
 }
 
+/// What a kind of field adds to the generated code.
+#[derive(Default)]
 pub struct Expansion {
     pub schema: TokenStream,
     pub assign: TokenStream,
@@ -211,7 +213,7 @@ pub fn expand(model: &Model) -> Expansion {
             _ => None,
         })
         .collect();
-    let mut expansion = Expansion { schema: TokenStream::new(), assign: TokenStream::new(), methods: TokenStream::new() };
+    let mut expansion = Expansion::default();
     if fields.is_empty() {
         return expansion;
     }

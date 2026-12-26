@@ -261,6 +261,40 @@ async fn many_files() {
 }
 
 #[tokio::test]
+async fn fields_that_are_copied() {
+    let site = Site::new("copied").await;
+    let db = site.db();
+    let mut ada = User { name: "Ada".into(), avatar: photo("ada.png").into(), ..Default::default() };
+    ada.documents.extend([text("a.txt"), text("b.txt")]);
+    ada.save(db).await.unwrap();
+    let mut bob = User { name: "Bob".into(), avatar: ada.avatar.clone(), ..Default::default() };
+    bob.save(db).await.unwrap();
+    assert!(!bob.has_changes() && bob.avatar.required().unwrap().id != ada.avatar.required().unwrap().id);
+    assert_eq!((site.count("active_storage_attachments").await, site.count("active_storage_blobs").await), (4, 3));
+
+    // They take the place of what is there.
+    let mut eve = User { name: "Eve".into(), avatar: photo("eve.png").into(), ..Default::default() };
+    eve.documents.attach(text("c.txt"));
+    eve.save(db).await.unwrap();
+    let old = eve.avatar.required().unwrap().blob().clone();
+    let mut eve = User::find(db, eve.id.unwrap()).await.unwrap();
+    (eve.avatar, eve.documents) = (ada.avatar.clone(), ada.documents.clone());
+    assert!(eve.has_changes());
+    eve.save(db).await.unwrap();
+    let eve = User::query().includes("avatar, documents").find(db, eve.id.unwrap()).await.unwrap();
+    assert_eq!(
+        (eve.avatar.required().unwrap().filename.as_str(), names(eve.documents.get().unwrap())),
+        ("ada.png", vec!["a.txt", "b.txt"])
+    );
+    assert_eq!(site.left([&old, ada.avatar.required().unwrap()]).await, [false, true]);
+
+    // Saving a record with its own files changes nothing.
+    let mut again = eve.clone();
+    again.avatar = eve.avatar.clone();
+    assert!(!again.has_changes());
+}
+
+#[tokio::test]
 async fn what_is_checked() {
     let site = Site::new("checks").await;
     let db = site.db();

@@ -47,6 +47,7 @@ pub(super) const TEMPLATES: &[(&str, &str)] = templates![
     "migration/migration.rs",
     "model/fixtures.yml",
     "model/model.rs",
+    "rich_text/rich_text.css",
     "scaffold/_form.html",
     "scaffold/_record.html",
     "scaffold/api_controller.rs",

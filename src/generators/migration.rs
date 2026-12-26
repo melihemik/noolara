@@ -41,7 +41,11 @@ pub(super) fn migration(run: &Run) -> Result<()> {
     if let Some(table) = name.strip_prefix("create_") {
         return create_table(run, &table_of(table)?, &fields);
     }
-    let columns = fields.iter().filter(|field| !field.is_file());
+    for field in fields.iter().filter(|field| !field.has_column()) {
+        let declaration = field.declaration().pop().unwrap_or_default();
+        run.hint(format!("{} has no column. All it needs is `{declaration}` in the model.", field.name));
+    }
+    let columns = fields.iter().filter(|field| field.has_column());
     let lines = if let Some((_, table)) = name.strip_prefix("add_").and_then(|rest| rest.rsplit_once("_to_")) {
         let table = table_of(table)?;
         columns.map(|field| add_column(&table, field)).collect()

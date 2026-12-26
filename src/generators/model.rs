@@ -4,6 +4,7 @@ use super::Run;
 use super::field::{Field, parse_all};
 use super::migration::create_table;
 use super::name::{Name, identifier};
+use super::rich_text::has_editor;
 use crate::error::{Error, Result};
 use crate::support::{camelize, humanize, pluralize, tableize};
 use minijinja::context;
@@ -131,5 +132,10 @@ pub(super) fn find_parents(run: &Run, fields: &mut [Field], class: Option<&str>)
 
 pub(super) fn model(run: &Run) -> Result<()> {
     run.plain_name()?;
-    Blueprint::parse(run)?.write(run)
+    let blueprint = Blueprint::parse(run)?;
+    blueprint.write(run)?;
+    if blueprint.fields.iter().any(|field| field.is_rich_text()) && !run.files.is_undoing() && !has_editor(run) {
+        run.hint("There is no editor for texts with formatting yet: generate rich_text");
+    }
+    Ok(())
 }

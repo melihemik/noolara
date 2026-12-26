@@ -1,7 +1,7 @@
 //! The implementation of `ModelSchema`.
 
 use crate::model::{Field, Kind, Model};
-use crate::{associations, attachments};
+use crate::{associations, attachments, rich_texts};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::Result;
@@ -13,16 +13,17 @@ const TIMESTAMPS: [&str; 4] = ["created_at", "created_on", "updated_at", "update
 pub fn expand(model: &Model) -> Result<TokenStream> {
     let associations = associations::expand(model);
     let attachments = attachments::expand(model);
+    let rich_texts = rich_texts::expand(model);
     let identity = identity(model);
     let attributes = attributes(model);
-    let assignment = assignment(model, [associations.assign, attachments.assign].into_iter().collect());
+    let assignment = assignment(model, [associations.assign, attachments.assign, rich_texts.assign].into_iter().collect());
     let normalization = normalization(model, associations.normalize);
     let validations = validations(model)?;
     let automatic = automatic(model);
     let passwords = passwords(model);
     let secure_password = secure_password(model);
-    let methods = methods(model, [associations.methods, attachments.methods].into_iter().collect());
-    let (associations, attachments) = (associations.schema, attachments.schema);
+    let methods = methods(model, [associations.methods, attachments.methods, rich_texts.methods].into_iter().collect());
+    let (associations, attachments, rich_texts) = (associations.schema, attachments.schema, rich_texts.schema);
     let ident = &model.ident;
     Ok(quote! {
         #[automatically_derived]
@@ -36,6 +37,7 @@ pub fn expand(model: &Model) -> Result<TokenStream> {
             #passwords
             #associations
             #attachments
+            #rich_texts
         }
 
         #[automatically_derived]
@@ -54,7 +56,7 @@ pub fn expand(model: &Model) -> Result<TokenStream> {
 }
 
 fn identity(model: &Model) -> TokenStream {
-    let name = &model.name;
+    let (name, stored_name) = (&model.name, model.stored_name());
     let (key, key_type, key_column) = (&model.key.ident, &model.key.ty, &model.key.column);
     let field = quote!(<#key_type as ::noolara::record::KeyField>);
     let columns = model.columns().map(|f| &f.column);
@@ -65,10 +67,12 @@ fn identity(model: &Model) -> TokenStream {
             TABLE.get_or_init(|| ::noolara::support::inflector::tableize(#name))
         }),
     };
-    let param_key = model
-        .param_key
-        .as_ref()
-        .map(|param_key| quote!(fn param_key() -> ::std::string::String { ::std::string::String::from(#param_key) }));
+    let param_key = match (&model.param_key, &model.alias) {
+        (Some(param_key), _) => Some(quote!(::std::string::String::from(#param_key))),
+        (None, Some(_)) => Some(quote!(::noolara::support::underscore(#name))),
+        (None, None) => None,
+    };
+    let param_key = param_key.map(|param_key| quote!(fn param_key() -> ::std::string::String { #param_key }));
     let inheritance = model.inheritance.as_ref().map(|(column, name)| {
         quote! {
             fn inheritance() -> ::core::option::Option<(&'static str, &'static str)> {
@@ -90,7 +94,7 @@ fn identity(model: &Model) -> TokenStream {
     quote! {
         type Key = #field::Key;
 
-        fn model_name() -> &'static str { #name }
+        fn model_name() -> &'static str { #stored_name }
         fn table_name() -> &'static str { #table }
         fn primary_key() -> &'static str { #key_column }
         fn column_names() -> &'static [&'static str] { &[#key_column, #(#columns),*] }
@@ -123,6 +127,8 @@ fn attributes(model: &Model) -> TokenStream {
             quote!(#ident: row.take_or_default(#column)?)
         } else if matches!(f.kind, Kind::Attachment(_)) {
             quote!(#ident: ::noolara::storage::AttachedField::unloaded())
+        } else if matches!(f.kind, Kind::RichText) {
+            quote!(#ident: ::noolara::rich_text::HasRichText::unloaded())
         } else {
             quote!(#ident: ::core::default::Default::default())
         }
