@@ -6,7 +6,8 @@ use crate::app::databases::PRIMARY;
 use crate::app::{App, Application};
 use crate::config::DatabaseConfig;
 use crate::error::{Error, Result};
-use crate::record::db::{Db, Dialect, PoolOptions, numbered};
+use crate::record::Migrator;
+use crate::record::db::{Db, Dialect, PoolOptions, name_of, numbered};
 use crate::security::password;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -84,40 +85,126 @@ impl Drop for Place {
 /// `blog_test`, or `blog_test_2` if another test is using that one, or `blog_test_3`...: with all
 /// tables and fixtures, and what the test does with them is never committed.
 async fn on_server(application: &Application, name: &str, settings: &DatabaseConfig) -> Result<(Db, Arc<Tables>, Place)> {
-    let config = application.config();
     for number in 1.. {
         let url = numbered(&settings.url, number);
         let Some(place) = Place::take(&url) else { continue };
-        let key = (url.clone(), config.root.clone());
-        let ready = places(|places| places.ready.get(&key).cloned());
-        if ready.is_none() {
-            let hint = "each test has a database for itself; if the user must not create any, run one test after the other with \
-                        `cargo test -- --test-threads=1`";
-            let refused = |e| if number == 1 { e } else { Error::Config(format!("{e} ({hint})")) };
-            Db::create_database(&url).await.map_err(refused)?;
+        let hint = "each test has a database for itself; if the user must not create any, run one test after the other with \
+                    `cargo test -- --test-threads=1`";
+        let refused = |e| if number == 1 { e } else { Error::Config(format!("{e} ({hint})")) };
+        if let Some((db, tables)) = occupy(application, name, settings, &url, refused).await? {
+            return Ok((db, tables, place));
         }
-        let options = PoolOptions { max_connections: 1, ..settings.pool_options() };
-        let db = Db::connect_with(&url, options).await?.with_query_logging(settings.log_queries);
-        let db = db.for_rehearsals().await?;
-        // If this process has used it before, its last user is about to go.
-        let patience = if ready.is_some() { Duration::from_secs(5) } else { Duration::ZERO };
-        if !lock(&db, patience).await? {
-            continue;
-        }
-        let fixtures = match ready {
-            Some(fixtures) => fixtures,
-            None => {
-                let db = Db::connect_with(&url, PoolOptions { max_connections: 2, ..settings.pool_options() }).await?;
-                application.migrator_of(name, &db).migrate().await?;
-                let fixtures = Fixtures::load_for(config, name, &db).await?;
-                db.close().await;
-                places(|places| places.ready.insert(key, fixtures.clone()));
-                fixtures
-            }
-        };
-        return Ok((db, fixtures, place));
     }
     unreachable!("there are enough numbers")
+}
+
+/// The database with this URL, unless another process is using it.
+async fn occupy(
+    application: &Application,
+    name: &str,
+    settings: &DatabaseConfig,
+    url: &str,
+    refused: impl Fn(Error) -> Error,
+) -> Result<Option<(Db, Arc<Tables>)>> {
+    let config = application.config();
+    let connect = async || {
+        let options = PoolOptions { max_connections: 1, ..settings.pool_options() };
+        Db::connect_with(url, options).await?.with_query_logging(settings.log_queries).for_rehearsals().await
+    };
+    let key = (url.to_string(), config.root.clone());
+    let (tables, is_known) = places(|places| (places.ready.get(&key).cloned(), places.ready.keys().any(|(known, _)| known == url)));
+    // If this process has used it before, its last user is about to go.
+    let patience = if is_known { Duration::from_secs(5) } else { Duration::ZERO };
+    if let Some(tables) = tables {
+        let db = connect().await?;
+        return Ok(lock(&db, patience).await?.then_some((db, tables)));
+    }
+    let mut may_replace = true;
+    loop {
+        Db::create_database(url).await.map_err(&refused)?;
+        let db = connect().await?;
+        if !lock(&db, patience).await? {
+            return Ok(None);
+        }
+        let setup = Db::connect_with(url, PoolOptions { max_connections: 2, ..settings.pool_options() }).await?;
+        if make_tables(&application.migrator_of(name, &setup), may_replace).await? {
+            let tables = Fixtures::load_for(config, name, &setup).await?;
+            setup.close().await;
+            places(|places| places.ready.insert(key, tables.clone()));
+            return Ok(Some((db, tables)));
+        }
+        setup.close().await;
+        remove(url, db).await;
+        may_replace = false;
+    }
+}
+
+/// The comment on the table `schema_migrations` of databases that were made here, and then what of.
+/// They can be replaced without asking, unlike one that somebody has made in another way.
+const MADE_FOR_TESTS: &str = "made for tests of ";
+
+/// Make all tables. `false` stands for a database that was made for tests of other migrations, or
+/// not to the end, so that a new one would be better.
+async fn make_tables(migrator: &Migrator<'_>, may_refuse: bool) -> Result<bool> {
+    let db = migrator.db;
+    let (before, now) = (mark_of(db).await?, format!("{MADE_FOR_TESTS}{}", migrator.fingerprint()));
+    if before == now {
+        return Ok(true);
+    }
+    let is_outdated = before.starts_with(MADE_FOR_TESTS);
+    if is_outdated && may_refuse {
+        return Ok(false);
+    }
+    let is_new = db.tables().await?.is_empty();
+    if is_new {
+        migrator.create_table().await?;
+        mark(db, MADE_FOR_TESTS).await?;
+    }
+    if let Err(e) = migrator.migrate().await {
+        let is_different = is_outdated || migrator.has_unknown_versions().await?;
+        let advice = "was made of other migrations. If you drop it, the tests make a new one.";
+        return Err(if is_different { Error::Migration(format!("{e}\nThe database {} {advice}", name_of(db.url()))) } else { e });
+    }
+    if is_new {
+        mark(db, &now).await?;
+    }
+    Ok(true)
+}
+
+async fn mark_of(db: &Db) -> Result<String> {
+    let sql = match db.dialect() {
+        Dialect::MySql => {
+            "SELECT table_comment FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'schema_migrations'"
+        }
+        _ => "SELECT obj_description(to_regclass('schema_migrations'), 'pg_class')",
+    };
+    Ok(db.scalar::<Option<String>>(sql, &[]).await?.unwrap_or_default())
+}
+
+async fn mark(db: &Db, text: &str) -> Result<()> {
+    db.execute_batch(&match db.dialect() {
+        Dialect::MySql => format!("ALTER TABLE schema_migrations COMMENT = '{text}'"),
+        _ => format!("COMMENT ON TABLE schema_migrations IS '{text}'"),
+    })
+    .await
+}
+
+/// Remove a database that only this process uses. If the server doesn't allow it, it stays.
+async fn remove(url: &str, db: Db) {
+    let result = if db.dialect() == Dialect::MySql {
+        // It doesn't care about others who use it, so the lock has to stay until the end.
+        let result = Db::drop_database(url).await;
+        db.close_rehearsals().await;
+        result
+    } else {
+        // It refuses if there are others, but our own connection would also be one.
+        db.close_rehearsals().await;
+        Db::drop_database(url).await
+    };
+    places(|places| places.ready.retain(|(other, _), _| other != url));
+    if let Err(e) = result {
+        log::warn!("the database {} was made of other migrations, but can't be replaced: {e}", name_of(url));
+    }
 }
 
 /// Other processes run tests as well. The lock is gone with the connection.

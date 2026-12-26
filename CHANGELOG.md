@@ -140,6 +140,7 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
 
 - Fixtures, a database for each test that runs at the same time, clocks that can be set
   (`client.travel(3.days())`), several visitors, WebSockets, uploads, incoming mails, events.
+- On a server, the databases for tests are made again when a migration or the schema has changed.
 
 ### Commands and generators
 

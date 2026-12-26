@@ -20,9 +20,10 @@
 //!
 //! * SQLite in memory (`database.url = "sqlite::memory:"`) is new for each [`TestClient::build`].
 //! * On a server there are as many databases as tests run at the same time: `blog_test`,
-//!   `blog_test_2` and so on. They are created and migrated when they are needed. Whatever a test
-//!   does there is part of a transaction that is never committed, so the next one finds everything
-//!   as it was. Transactions within, and what is to happen after them, work as usual.
+//!   `blog_test_2` and so on. They are created when they are needed, and again when the migrations
+//!   or the schema have changed. Whatever a test does there is part of a transaction that is never
+//!   committed, so the next one finds everything as it was. Transactions within, and what is to
+//!   happen after them, work as usual.
 //! * A file is shared by all tests, so let them run one after the other: `cargo test -- --test-threads=1`.
 //!
 //! The records in `tests/fixtures` are there from the start, see [`Fixtures`].

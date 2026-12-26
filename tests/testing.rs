@@ -5,6 +5,7 @@ mod support;
 
 use noolara::config::{Config, Environment};
 use noolara::prelude::*;
+use noolara::record::{Dialect, Migrator};
 use noolara::support::time::now;
 use noolara::testing::{Fixtures, TestClient, identify};
 use serde_json::json;
@@ -345,6 +346,101 @@ async fn tests_have_the_database_for_themselves() {
         assert_eq!(Post::count(&other).await.unwrap(), 5);
         other.close().await;
     }
+}
+
+/// A table with these columns, however often somebody changes their mind about it.
+struct CreateBooks(&'static str, &'static [&'static str]);
+impl Migration for CreateBooks {
+    fn version(&self) -> &'static str {
+        self.0
+    }
+    fn name(&self) -> &'static str {
+        "CreateBooks"
+    }
+    fn change(&self, s: &mut Schema) {
+        s.create_table("books", |t| {
+            for column in self.1 {
+                t.string(column);
+            }
+        });
+    }
+}
+
+struct AddRating;
+impl Migration for AddRating {
+    fn version(&self) -> &'static str {
+        "9"
+    }
+    fn name(&self) -> &'static str {
+        "AddRating"
+    }
+    fn change(&self, s: &mut Schema) {
+        s.add_column("books", "rating", ColumnType::Integer);
+    }
+}
+
+/// What a process that runs tests makes of a database: the columns of the table `books`.
+async fn books_in(url: &str, migrations: Vec<Box<dyn Migration>>) -> noolara::Result<String> {
+    // The directory is a new one, so nothing is known about the database.
+    let root = tempfile::tempdir().unwrap();
+    let mut config = Config::defaults(Environment::Test);
+    (config.root, config.database.url) = (root.path().to_path_buf(), url.to_string());
+    let client = TestClient::build(Application::with_config(config).migrations(migrations)).await?;
+    assert_eq!(client.db().url(), url);
+    let columns = client.db().columns("books").await?;
+    Ok(columns.into_iter().map(|column| column.name).collect::<Vec<_>>().join(" "))
+}
+
+/// On a server, the databases for tests stay, but the migrations don't always say the same.
+#[tokio::test]
+async fn databases_of_other_migrations() {
+    if !support::is_server() {
+        return;
+    }
+    let url = database("t_outdated").await;
+    let books = |version, columns| -> Vec<Box<dyn Migration>> { vec![Box::new(CreateBooks(version, columns))] };
+    let leave_note = async || {
+        let db = Db::connect(&url).await.unwrap();
+        db.execute_batch("CREATE TABLE notes (id INT)").await.unwrap();
+        db.close().await;
+    };
+    let has_note = async || {
+        let db = Db::connect(&url).await.unwrap();
+        let is_there = db.table_exists("notes").await.unwrap();
+        db.close().await;
+        is_there
+    };
+    assert_eq!(books_in(&url, books("1", &["title"])).await.unwrap(), "id title");
+    leave_note().await;
+    assert_eq!(books_in(&url, books("1", &["title"])).await.unwrap(), "id title");
+    assert!(has_note().await);
+    // Somebody has changed a migration instead of adding one, or has gone to another branch.
+    assert_eq!(books_in(&url, books("1", &["title", "isbn"])).await.unwrap(), "id title isbn");
+    assert!(!has_note().await);
+    assert_eq!(books_in(&url, books("2", &["name"])).await.unwrap(), "id name");
+    // Somebody has stopped the tests before the tables were complete.
+    let db = Db::connect(&url).await.unwrap();
+    let comment = match db.dialect() {
+        Dialect::MySql => "ALTER TABLE schema_migrations COMMENT = 'made for tests of '",
+        _ => "COMMENT ON TABLE schema_migrations IS 'made for tests of '",
+    };
+    db.execute_batch(&format!("DELETE FROM schema_migrations; {comment}")).await.unwrap();
+    db.close().await;
+    assert_eq!(books_in(&url, books("2", &["name"])).await.unwrap(), "id name");
+
+    // What was made in another way belongs to somebody, so nothing is removed there.
+    let url = database("t_outdated").await;
+    let db = Db::connect(&url).await.unwrap();
+    Migrator::new(&db, &books("1", &["title"])).migrate().await.unwrap();
+    db.execute("INSERT INTO books (title) VALUES ('Mine')", &[]).await.unwrap();
+    let mut more = books("1", &["title"]);
+    more.push(Box::new(AddRating));
+    assert_eq!(books_in(&url, more).await.unwrap(), "id title rating");
+    assert_eq!(books_in(&url, books("1", &["title", "isbn"])).await.unwrap(), "id title rating");
+    let error = books_in(&url, books("2", &["title"])).await.unwrap_err().to_string();
+    let advice = "The database noolara_test_t_outdated was made of other migrations. If you drop it, the tests make a new one.";
+    assert!(error.contains("already exists") && error.ends_with(advice), "{error}");
+    assert_eq!(db.scalar::<i64>("SELECT COUNT(*) FROM books WHERE title = 'Mine'", &[]).await.unwrap(), 1);
 }
 
 #[tokio::test]

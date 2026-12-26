@@ -6,6 +6,7 @@ use super::{Migration, Schema};
 use crate::error::{Error, Result};
 use crate::record::db::{Db, Dialect, FromRow, PoolOptions};
 use crate::record::value::Value;
+use crate::security::sha256_hex;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::time::Instant;
@@ -23,7 +24,7 @@ pub struct MigrationStatus {
 /// Each migration is one transaction, except on MySQL, which can't undo changes to tables. When
 /// several processes migrate at the same time, they wait for each other.
 pub struct Migrator<'a> {
-    pub(super) db: &'a Db,
+    pub(crate) db: &'a Db,
     pub(super) migrations: Vec<&'a dyn Migration>,
     /// Those that come from the framework, which aren't necessarily all among the others.
     pub(super) framework: Vec<&'a dyn Migration>,
@@ -85,6 +86,22 @@ impl<'a> Migrator<'a> {
         }
         let rows = self.db.fetch_all("SELECT version FROM schema_migrations", &[]).await?;
         rows.into_iter().map(String::from_row).collect()
+    }
+
+    /// Whether the database has seen migrations that aren't among these.
+    pub(crate) async fn has_unknown_versions(&self) -> Result<bool> {
+        Ok(self.applied_versions().await?.iter().any(|version| self.migrations.iter().all(|m| m.version() != version)))
+    }
+
+    /// A digest of all that the migrations and the schema say. A database that was made of others
+    /// may look different.
+    pub(crate) fn fingerprint(&self) -> String {
+        let up = |migration: &&dyn Migration| {
+            let mut schema = Schema::new();
+            migration.up(&mut schema);
+            format!("{} {schema:?}\n", migration.version())
+        };
+        sha256_hex(self.migrations.iter().map(up).collect::<String>() + &format!("{:?}", self.schema))
     }
 
     /// The newest version applied (`db:version`).
@@ -251,7 +268,7 @@ impl<'a> Migrator<'a> {
         result
     }
 
-    async fn create_table(&self) -> Result<()> {
+    pub(crate) async fn create_table(&self) -> Result<()> {
         if self.db.table_exists("schema_migrations").await? {
             return Ok(());
         }

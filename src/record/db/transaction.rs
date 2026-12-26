@@ -447,4 +447,13 @@ impl Db {
     pub(crate) async fn for_rehearsals(&self) -> Result<Db> {
         Ok(self.belonging_to(&Arc::new(Transaction::begin(self, true).await?)))
     }
+
+    /// End this rehearsal and close its connection, without leaving it to somebody in the
+    /// background.
+    pub(crate) async fn close_rehearsals(&self) {
+        if let Some(rehearsal) = &self.transaction {
+            rehearsal.undo().await;
+        }
+        self.close().await;
+    }
 }
