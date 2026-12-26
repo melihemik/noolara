@@ -2,6 +2,7 @@
 name = "noolara-macros"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.89"
 authors = ["Melih Emik <melihemik@noirlang.tr>"]
 description = "Derive macros for the noolara web framework"
 license = "MIT"

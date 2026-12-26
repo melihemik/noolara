@@ -6,6 +6,7 @@ exclude = ["examples/blog"]
 name = "noolara"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.89"
 authors = ["Melih Emik <melihemik@noirlang.tr>"]
 description = "A batteries-included, Rails-inspired web framework for Rust: routing, controllers, ActiveRecord-style ORM, migrations, views, mailers, jobs, cable, storage, i18n and generators."
 license = "MIT"

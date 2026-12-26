@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_TERM_COLOR: always
+
+# The branches of this repository are checked when they're pushed, pull requests from others here.
+jobs:
+  lint:
+    name: Formatting, Clippy and documentation
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --no-default-features -- -D warnings
+      - run: cargo doc --workspace --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  test:
+    name: Tests with ${{ matrix.name }}
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: SQLite
+            s3: rustfs/rustfs:1.1.0
+          - name: PostgreSQL
+            database: postgres:19
+            health: pg_isready --host 127.0.0.1
+            url: postgres://postgres:secret@127.0.0.1
+          - name: MySQL
+            database: mysql:8.4
+            health: mysqladmin ping --host 127.0.0.1
+            url: mysql://root:secret@127.0.0.1
+    # What has no image isn't started.
+    services:
+      database:
+        image: ${{ matrix.database }}
+        env:
+          POSTGRES_PASSWORD: secret
+          MYSQL_ROOT_PASSWORD: secret
+        ports: ["5432:5432", "3306:3306"]
+        options: --health-cmd "${{ matrix.health }}" --health-interval 5s --health-timeout 5s --health-retries 20
+      s3:
+        image: ${{ matrix.s3 }}
+        env:
+          RUSTFS_ACCESS_KEY: noolara
+          RUSTFS_SECRET_KEY: noolara-secret
+        ports: ["9000:9000"]
+    env:
+      TEST_DATABASE_URL: ${{ matrix.url }}
+      TEST_S3_URL: ${{ matrix.s3 && 'http://noolara:noolara-secret@127.0.0.1:9000/files' }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Create a bucket
+        if: matrix.s3
+        run: >
+          curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-all-errors
+          --aws-sigv4 aws:amz:us-east-1:s3 --user noolara:noolara-secret --request PUT http://127.0.0.1:9000/files
+      - run: cargo test --workspace --all-features --tests --no-fail-fast
+      - run: cargo test --workspace --all-features --doc
+        if: matrix.name == 'SQLite'
+      - name: Applications that the generators write
+        run: cargo test --test generated -- --ignored
+
+  example:
+    name: The example application
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: examples/blog
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: examples/blog
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  minimum:
+    name: The oldest Rust
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      # `rust-version` in Cargo.toml
+      - run: rustup toolchain install 1.89 --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo +1.89 check --workspace --all-features

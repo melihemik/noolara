@@ -268,7 +268,7 @@ fn pluralize(state: &State, count: Value, word: String, plural: Option<String>, 
     kwargs.assert_all_used()?;
     let count = if is_nothing(&count) { "0".to_string() } else { count.to_string() };
     let is_one = count.parse::<f64>().is_ok_and(|number| number == 1.0);
-    let is_english = RenderState::of(state).map_or_else(|_| true, |page| page.locale.starts_with("en"));
+    let is_english = RenderState::of(state).map_or(true, |page| page.locale.starts_with("en"));
     let word = match plural {
         _ if is_one => word,
         Some(plural) => plural,

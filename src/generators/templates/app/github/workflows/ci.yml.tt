@@ -11,7 +11,7 @@ jobs:
 <% if database == "postgresql" %>
     services:
       postgres:
-        image: postgres:17
+        image: postgres:19
         env:
           POSTGRES_PASSWORD: postgres
         ports: ["5432:5432"]
@@ -21,7 +21,7 @@ jobs:
 <% elif database == "mysql" %>
     services:
       mysql:
-        image: mysql:8
+        image: mysql:8.4
         env:
           MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
         ports: ["3306:3306"]
@@ -30,7 +30,7 @@ jobs:
       DATABASE_URL: mysql://root@127.0.0.1/<%= library %>_test
 <% endif %>
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
