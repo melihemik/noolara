@@ -1,0 +1,12 @@
+//! The tables as they are after the last migration, written by `db:migrate`. Change them with a
+//! migration, not here.
+//!
+//! New databases are made from this file, for tests too: that's faster than all migrations.
+
+use noolara::prelude::*;
+use noolara::record::Dialect;
+
+#[rustfmt::skip]
+pub fn define(s: &mut Schema) {
+    s.version("0", Dialect::<%= dialect %>);
+}

@@ -1,5 +1,6 @@
 //! What happens to a request, from the first check to the last header.
 
+use super::databases::Migrations;
 use super::{App, cors};
 use crate::controller::{Context, Target, request_id, settle};
 use crate::error::{Error, Result, catch_panic};
@@ -217,7 +218,7 @@ impl App {
     /// In development there is a page about migrations that haven't run yet, instead of errors
     /// about missing tables.
     async fn check_migrations(&self, c: &Context) -> Result<()> {
-        let is_known = self.0.migrated.load(Ordering::Relaxed) || self.0.migrations.values().all(Vec::is_empty);
+        let is_known = self.0.migrated.load(Ordering::Relaxed) || self.0.migrations.values().all(Migrations::is_empty);
         if is_known || !self.config().env.is_development() || c.path() == MIGRATE_PATH {
             return Ok(());
         }
@@ -431,7 +432,11 @@ fn failing(error: Error) -> Handler {
 
 /// The button on the page about pending migrations.
 async fn run_migrations(c: Context) -> Result<Response> {
-    c.app().migrate().await?;
+    let app = c.app();
+    app.migrate().await?;
+    for (name, _) in app.databases().all() {
+        app.update_schema(name).await.iter().for_each(|line| log::info!("{line}"));
+    }
     Ok(c.redirect_back("/"))
 }
 

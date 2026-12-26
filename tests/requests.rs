@@ -545,8 +545,8 @@ async fn pending_migrations() {
         config.security.csrf_protection = true;
         config.database.url = "sqlite::memory:".into();
     };
-    let site = site_with(&[], configure, |app| {
-        app.migrations(vec![Box::new(CreateThings)]).routes(|r| {
+    let site = site_with(&[("src/db/schema.rs", "")], configure, |app| {
+        app.migrations(vec![Box::new(CreateThings)]).schema(|_| {}).routes(|r| {
             r.get("/things", |c: Context| async move {
                 Ok(Response::text(c.db()?.scalar::<i64>("SELECT COUNT(*) FROM things", &[]).await?.to_string()))
             });
@@ -562,6 +562,8 @@ async fn pending_migrations() {
         .with_body(form_urlencoded::Serializer::new(String::new()).append_pair("authenticity_token", &token).finish());
     let done = site.request(form).await.assert_redirected_to("/things");
     assert_eq!(site.follow_redirect(&done).await.assert_ok().body, "0");
+    let schema = std::fs::read_to_string(site.app().config().root.join("src/db/schema.rs")).unwrap();
+    assert!(schema.contains("s.version(\"20260101000000\", Dialect::Sqlite);\n\n    s.create_table(\"things\", |t| {"), "{schema}");
 }
 
 #[tokio::test]

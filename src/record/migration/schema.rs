@@ -1,10 +1,11 @@
 //! The operations of a migration, and how to undo them.
 
-use super::column::{AddedDefault, ColumnDef, ColumnDefault, ColumnType};
+use super::column::{AddedDefault, ColumnDef, ColumnDefault, ColumnType, comment_on_column};
 use super::index::IndexDef;
-use super::table::{AddedColumn, CheckDef, ForeignKeyDef, TableBuilder};
+use super::table::{AddedColumn, CheckDef, ForeignKeyDef, TableBuilder, comment_on_table};
 use crate::error::{Error, Result};
 use crate::record::BoxFuture;
+use crate::record::db::lexer::mentions;
 use crate::record::db::{Db, Dialect};
 use crate::record::value::{ToValue, Value};
 use crate::support::{StringExt, pluralize, singularize};
@@ -33,6 +34,10 @@ pub(super) enum Op {
     ChangeNull(String, String, bool),
     /// Table, column, the default before and the new one.
     ChangeDefault(String, String, AddedDefault, AddedDefault),
+    /// Table, the comment before and the new one.
+    ChangeTableComment(String, Option<String>, Option<String>),
+    /// Table, column, the comment before and the new one.
+    ChangeColumnComment(String, String, Option<String>, Option<String>),
     AddIndex(IndexDef),
     RemoveIndex(IndexDef),
     RenameIndex(String, String, String),
@@ -46,7 +51,8 @@ pub(super) enum Op {
     UpOnly(Vec<Op>),
     /// For one kind of database.
     Only(Dialect, Vec<Op>),
-    Irreversible(String),
+    /// What can't be done, and why.
+    Impossible(String),
 }
 
 fn invert(ops: &[Op]) -> Vec<Op> {
@@ -55,7 +61,7 @@ fn invert(ops: &[Op]) -> Vec<Op> {
 
 impl Op {
     fn invert(&self) -> Op {
-        let irreversible = |what: String| Op::Irreversible(format!("{what}; write `up` and `down` instead of `change`"));
+        let irreversible = |what: String| Op::Impossible(format!("can't be reverted: {what}; write `up` and `down` instead of `change`"));
         match self {
             Op::CreateTable(t) => Op::DropTable(t.name.clone(), Some(t.clone())),
             Op::DropTable(_, Some(t)) => Op::CreateTable(t.clone()),
@@ -68,6 +74,8 @@ impl Op {
             Op::ChangeColumn(t, c) => irreversible(format!("change_column doesn't know what `{t}.{}` was before", c.name)),
             Op::ChangeNull(t, c, allowed) => Op::ChangeNull(t.clone(), c.clone(), !allowed),
             Op::ChangeDefault(t, c, from, to) => Op::ChangeDefault(t.clone(), c.clone(), to.clone(), from.clone()),
+            Op::ChangeTableComment(t, from, to) => Op::ChangeTableComment(t.clone(), to.clone(), from.clone()),
+            Op::ChangeColumnComment(t, c, from, to) => Op::ChangeColumnComment(t.clone(), c.clone(), to.clone(), from.clone()),
             Op::AddIndex(i) => Op::RemoveIndex(i.clone()),
             Op::RemoveIndex(i) => Op::AddIndex(i.clone()),
             Op::RenameIndex(t, a, b) => Op::RenameIndex(t.clone(), b.clone(), a.clone()),
@@ -80,7 +88,7 @@ impl Op {
             Op::Run(_) => irreversible("nobody knows how to undo `run`".into()),
             Op::UpOnly(_) => Op::UpOnly(Vec::new()),
             Op::Only(d, ops) => Op::Only(*d, invert(ops)),
-            Op::Irreversible(why) => Op::Irreversible(why.clone()),
+            Op::Impossible(why) => Op::Impossible(why.clone()),
         }
     }
 
@@ -98,15 +106,24 @@ impl Op {
         }
     }
 
+    /// Whether MySQL needs to know everything about a column to change it.
+    pub fn modifies(&self) -> bool {
+        matches!(self, Op::ChangeColumn(..) | Op::ChangeNull(..) | Op::ChangeColumnComment(..))
+    }
+
     /// Those that a database is about, one after the other.
     pub fn for_dialect(ops: Vec<Op>, d: Dialect) -> Vec<Op> {
-        let expand = |op| match op {
-            Op::UpOnly(ops) => Op::for_dialect(ops, d),
-            Op::Only(dialect, ops) if dialect == d => Op::for_dialect(ops, d),
-            Op::Only(..) => Vec::new(),
-            op => vec![op],
-        };
-        ops.into_iter().flat_map(expand).collect()
+        fn expanded(ops: Vec<Op>, d: Dialect) -> Vec<Op> {
+            let expand = |op| match op {
+                Op::UpOnly(ops) => expanded(ops, d),
+                Op::Only(dialect, ops) if dialect == d => expanded(ops, d),
+                Op::Only(..) => Vec::new(),
+                op => vec![op],
+            };
+            ops.into_iter().flat_map(expand).collect()
+        }
+        let ops = expanded(ops, d);
+        if d == Dialect::Sqlite { with_constraints(ops) } else { ops }
     }
 
     /// The statements, where they don't depend on what is in the database.
@@ -114,6 +131,9 @@ impl Op {
         let alter = |table: &str, change: String| format!("ALTER TABLE {} {change}", d.quote_ident(table));
         if d == Dialect::Sqlite && self.rebuilds() {
             return Err(Error::Migration("SQLite can only do this by building a new table, see `Migrator`".into()));
+        }
+        if d == Dialect::MySql && self.modifies() {
+            return Err(Error::Migration("MySQL wants to hear the whole definition of the column for this, see `Migrator`".into()));
         }
         Ok(match self {
             Op::CreateTable(t) => t.statements(d)?,
@@ -129,6 +149,7 @@ impl Op {
                 if let Some(index) = parts.index {
                     statements.push(index.sql(d)?);
                 }
+                statements.extend(column.comment_sql(t, d));
                 statements
             }
             Op::RemoveColumn(t, name, definition) => {
@@ -139,14 +160,16 @@ impl Op {
             Op::RenameColumn(t, a, b) => vec![alter(t, format!("RENAME COLUMN {} TO {}", d.quote_ident(a), d.quote_ident(b)))],
             Op::ChangeColumn(t, c) => {
                 let (name, ty) = (d.quote_ident(&c.name), c.ty.sql(d));
-                let mut changes = vec![format!("TYPE {ty} USING {name}::{ty}")];
+                let collation = c.collation.as_ref().map(|collation| format!(" COLLATE {}", d.quote_ident(collation)));
+                let mut changes = vec![format!("TYPE {ty}{} USING {name}::{ty}", collation.unwrap_or_default())];
                 if let Some(default) = &c.default {
                     // The old one might not fit the new type.
                     changes.insert(0, "DROP DEFAULT".into());
                     changes.push(format!("SET DEFAULT {}", default.sql(d, Some(&c.ty))));
                 }
                 changes.extend(c.null.map(|allowed| format!("{} NOT NULL", if allowed { "DROP" } else { "SET" })));
-                changes.into_iter().map(|change| alter(t, format!("ALTER COLUMN {name} {change}"))).collect()
+                let changes = changes.into_iter().map(|change| alter(t, format!("ALTER COLUMN {name} {change}")));
+                changes.chain(c.comment_sql(t, d)).collect()
             }
             Op::ChangeNull(t, c, allowed) => {
                 let change = if *allowed { "DROP" } else { "SET" };
@@ -156,6 +179,13 @@ impl Op {
                 let change = to.sql(d).map_or("DROP DEFAULT".to_string(), |sql| format!("SET DEFAULT {sql}"));
                 vec![alter(t, format!("ALTER COLUMN {} {change}", d.quote_ident(c)))]
             }
+            Op::ChangeTableComment(t, _, to) => match d {
+                Dialect::Sqlite => Vec::new(),
+                Dialect::Postgres => vec![comment_on_table(t, to.as_deref())],
+                Dialect::MySql => vec![alter(t, format!("COMMENT = {}", d.literal(&to.as_deref().unwrap_or_default().into())))],
+            },
+            Op::ChangeColumnComment(..) if d == Dialect::Sqlite => Vec::new(),
+            Op::ChangeColumnComment(t, c, _, to) => vec![comment_on_column(t, c, to.as_deref())],
             Op::AddIndex(i) => vec![i.sql(d)?],
             Op::RemoveIndex(i) => vec![i.drop_sql(d)],
             Op::RenameIndex(t, a, b) => match d {
@@ -175,7 +205,7 @@ impl Op {
             Op::UpOnly(ops) => statements(ops, d)?,
             Op::Only(dialect, ops) if *dialect == d => statements(ops, d)?,
             Op::Only(..) => Vec::new(),
-            Op::Irreversible(why) => return Err(Error::Migration(format!("can't be reverted: {why}"))),
+            Op::Impossible(why) => return Err(Error::Migration(why.clone())),
         })
     }
 }
@@ -193,6 +223,8 @@ impl std::fmt::Display for Op {
             Op::ChangeColumn(t, ColumnDef { name, .. }) => write!(f, "change column {t}.{name}"),
             Op::ChangeNull(t, name, allowed) => write!(f, "{} NULL in column {t}.{name}", if *allowed { "allow" } else { "forbid" }),
             Op::ChangeDefault(t, name, ..) => write!(f, "change default of column {t}.{name}"),
+            Op::ChangeTableComment(t, ..) => write!(f, "change comment of table {t}"),
+            Op::ChangeColumnComment(t, name, ..) => write!(f, "change comment of column {t}.{name}"),
             Op::AddIndex(i) => write!(f, "add index {}", i.name),
             Op::RemoveIndex(i) => write!(f, "remove index {}", i.name),
             Op::RenameIndex(_, from, to) => write!(f, "rename index {from} to {to}"),
@@ -203,7 +235,7 @@ impl std::fmt::Display for Op {
             Op::Execute(sql, _) => f.write_str(&sql.squish().as_str().truncate(80)),
             Op::Run(_) => f.write_str("run code"),
             Op::UpOnly(ops) | Op::Only(_, ops) => write!(f, "{} changes", ops.len()),
-            Op::Irreversible(why) => f.write_str(why),
+            Op::Impossible(why) => f.write_str(why),
         }
     }
 }
@@ -213,12 +245,47 @@ fn statements(ops: &[Op], d: Dialect) -> Result<Vec<String>> {
     Ok(statements.into_iter().flatten().collect())
 }
 
+/// On SQLite only `CREATE TABLE` can say constraints. Say those there that are added to a table
+/// right after it was made, which saves making it a second time.
+fn with_constraints(ops: Vec<Op>) -> Vec<Op> {
+    let mut done: Vec<Op> = Vec::new();
+    for op in ops {
+        let made = match &op {
+            Op::AddForeignKey(key) => made_just_now(&done, &key.table),
+            Op::AddCheck(check) => made_just_now(&done, &check.table),
+            _ => None,
+        };
+        let table = made.and_then(|at| if let Op::CreateTable(table) = &mut done[at] { Some(table) } else { None });
+        match (op, table) {
+            (Op::AddForeignKey(key), Some(table)) => table.foreign_keys.push(key),
+            (Op::AddCheck(check), Some(table)) => table.checks.push(check),
+            (op, _) => done.push(op),
+        }
+    }
+    done
+}
+
+/// Where a table is made, if nothing that comes after that has to do with it.
+fn made_just_now(ops: &[Op], name: &str) -> Option<usize> {
+    for (at, op) in ops.iter().enumerate().rev() {
+        match op {
+            Op::CreateTable(table) if table.name == name => return Some(at),
+            Op::CreateTable(_) | Op::AddIndex(_) | Op::AddForeignKey(_) | Op::AddCheck(_) => {}
+            Op::Execute(sql, _) if !mentions(sql, name, Dialect::Sqlite) => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Collects the changes of a migration; see [`Migration`](super::Migration).
 ///
 /// Everything can be undone automatically, except where the documentation says otherwise.
 #[derive(Debug, Clone, Default)]
 pub struct Schema {
     pub(super) ops: Vec<Op>,
+    /// Only in the file with the schema.
+    pub(super) version: Option<(String, Dialect)>,
 }
 
 /// Push an operation and return the options of its definition.
@@ -235,6 +302,18 @@ macro_rules! push {
 impl Schema {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// What the file `src/db/schema.rs` begins with: the version of the last migration that is in
+    /// it, and the kind of database that it describes
+    /// (`ActiveRecord::Schema.define(version: ...)`).
+    pub fn version(&mut self, version: &str, dialect: Dialect) {
+        self.version = Some((version.to_string(), dialect));
+    }
+
+    /// The names of the tables that are made here.
+    pub(super) fn tables(&self) -> impl Iterator<Item = &str> {
+        self.ops.iter().filter_map(|op| if let Op::CreateTable(table) = op { Some(table.name.as_str()) } else { None })
     }
 
     // ----- tables ---------------------------------------------------------
@@ -286,9 +365,15 @@ impl Schema {
     pub fn change_table(&mut self, name: &str, f: impl FnOnce(&mut TableBuilder)) {
         let mut table = TableBuilder::empty(name);
         f(&mut table);
+        if table.options.is_some() || !table.primary_key.is_empty() {
+            let why = format!("change_table can't change the options or the primary key of `{name}`: use `execute`");
+            self.ops.push(Op::Impossible(why));
+        }
         self.ops.extend(table.columns.into_iter().map(|column| Op::AddColumn(name.to_string(), column)));
         self.ops.extend(table.indexes.into_iter().map(Op::AddIndex));
+        self.ops.extend(table.foreign_keys.into_iter().map(Op::AddForeignKey));
         self.ops.extend(table.checks.into_iter().map(Op::AddCheck));
+        self.ops.extend(table.comment.map(|comment| Op::ChangeTableComment(name.to_string(), None, Some(comment))));
     }
 
     // ----- columns --------------------------------------------------------
@@ -357,6 +442,17 @@ impl Schema {
     pub fn change_column_default(&mut self, table: &str, column: &str, from: impl ToValue, to: impl ToValue) {
         let (from, to) = (AddedDefault(from.to_value()), AddedDefault(to.to_value()));
         self.ops.push(Op::ChangeDefault(table.to_string(), column.to_string(), from, to));
+    }
+
+    /// `change_table_comment :posts, from: nil, to: "What people write"`. SQLite has no comments.
+    pub fn change_table_comment(&mut self, table: &str, from: Option<&str>, to: Option<&str>) {
+        self.ops.push(Op::ChangeTableComment(table.to_string(), from.map(String::from), to.map(String::from)));
+    }
+
+    /// `change_column_comment :posts, :state, from: nil, to: "draft or published"`
+    pub fn change_column_comment(&mut self, table: &str, column: &str, from: Option<&str>, to: Option<&str>) {
+        let (from, to) = (from.map(String::from), to.map(String::from));
+        self.ops.push(Op::ChangeColumnComment(table.to_string(), column.to_string(), from, to));
     }
 
     // ----- indexes and constraints ----------------------------------------

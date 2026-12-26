@@ -58,7 +58,21 @@ async fn migrate_all(app: &App, databases: &[String]) -> Result<Vec<String>> {
     for name in databases {
         done.extend(migrator(app, name)?.migrate().await?);
     }
+    update_schemas(app, databases).await;
     Ok(done)
+}
+
+/// Write down how the tables look now, where the application wants that.
+async fn update_schemas(app: &App, databases: &[String]) {
+    for name in databases {
+        app.update_schema(name).await.iter().for_each(|line| println!("{line}"));
+    }
+}
+
+/// Say if a command had nothing to do. Otherwise the tables of the database have changed.
+async fn finish(app: &App, database: &str, done: Vec<String>, nothing: &str) -> Result<()> {
+    update_schemas(app, &[database.to_string()]).await;
+    say_if_none(done, nothing)
 }
 
 /// The main database is the one that seeds are for.
@@ -126,26 +140,36 @@ pub(super) async fn reset(application: Application, args: Args, seeds: bool) -> 
         Db::create_database(&url).await?;
     }
     let set_up = async |app: App| {
-        migrate_all(&app, &names).await?;
-        if seeds { seed_if(&app, &names).await } else { Ok(()) }
+        if seeds {
+            migrate_all(&app, &names).await?;
+            return seed_if(&app, &names).await;
+        }
+        // One by one, to see whether they still work.
+        for name in &names {
+            migrator(&app, name)?.with_schema_of(None).migrate().await?;
+        }
+        update_schemas(&app, &names).await;
+        Ok(())
     };
     in_app(application, set_up).await
 }
 
 pub(super) async fn migrate(app: App, args: Args) -> Result<()> {
-    let done = match args.variable("VERSION") {
-        Some(version) => migrator(&app, one(&args))?.migrate_to(&version).await?,
-        None => migrate_all(&app, &chosen(app.config(), &args)?).await?,
-    };
-    say_if_none(done, "There is nothing to migrate.")
+    let nothing = "There is nothing to migrate.";
+    match args.variable("VERSION") {
+        Some(version) => finish(&app, one(&args), migrator(&app, one(&args))?.migrate_to(&version).await?, nothing).await,
+        None => say_if_none(migrate_all(&app, &chosen(app.config(), &args)?).await?, nothing),
+    }
 }
 
 pub(super) async fn up(app: App, args: Args) -> Result<()> {
-    say_if_none(migrator(&app, one(&args))?.up(&args.version()?).await?, "It has run already.")
+    let done = migrator(&app, one(&args))?.up(&args.version()?).await?;
+    finish(&app, one(&args), done, "It has run already.").await
 }
 
 pub(super) async fn down(app: App, args: Args) -> Result<()> {
-    say_if_none(migrator(&app, one(&args))?.down(&args.version()?).await?, "It hasn't run yet.")
+    let done = migrator(&app, one(&args))?.down(&args.version()?).await?;
+    finish(&app, one(&args), done, "It hasn't run yet.").await
 }
 
 pub(super) async fn redo(app: App, args: Args) -> Result<()> {
@@ -157,15 +181,51 @@ pub(super) async fn redo(app: App, args: Args) -> Result<()> {
         }
         None => migrator.redo(args.steps()?).await?,
     };
-    say_if_none(done, "There is nothing to revert.")
+    finish(&app, one(&args), done, "There is nothing to revert.").await
 }
 
 pub(super) async fn rollback(app: App, args: Args) -> Result<()> {
-    say_if_none(migrator(&app, one(&args))?.rollback(args.steps()?).await?, "There is nothing to revert.")
+    let done = migrator(&app, one(&args))?.rollback(args.steps()?).await?;
+    finish(&app, one(&args), done, "There is nothing to revert.").await
 }
 
 pub(super) async fn forward(app: App, args: Args) -> Result<()> {
-    say_if_none(migrator(&app, one(&args))?.forward(args.steps()?).await?, "There is nothing to migrate.")
+    let done = migrator(&app, one(&args))?.forward(args.steps()?).await?;
+    finish(&app, one(&args), done, "There is nothing to migrate.").await
+}
+
+pub(super) async fn dump_schema(app: App, args: Args) -> Result<()> {
+    let is_meant = |name: &String| args.option("--database").is_some() || name == PRIMARY || app.is_migrated_by_application(name);
+    for name in chosen(app.config(), &args)?.iter().filter(|name| is_meant(name)) {
+        let schema = app.read_schema(name).await?;
+        let path = schema.path.display();
+        println!("{}", if schema.write(app.config())? { format!("Wrote {path}") } else { format!("{path} is up to date") });
+        if let Some(version) = schema.file.unknown.last() {
+            println!("The database has seen migration {version}, which isn't here. Does it come from another branch?");
+        }
+        schema.warnings().iter().for_each(|line| println!("{line}"));
+        if !app.has_schema(name) {
+            let module = schema.path.file_stem().unwrap_or_default().to_string_lossy();
+            let database = if name == PRIMARY { "schema(".to_string() } else { format!("schema_of({name:?}, ") };
+            println!("To make new databases from it, add `pub mod {module};` to src/db/mod.rs and this to the application:");
+            println!("    .{database}db::{module}::define)");
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn load_schema(app: App, args: Args) -> Result<()> {
+    let mut names = chosen(app.config(), &args)?;
+    if args.option("--database").is_none() {
+        names.retain(|name| app.has_schema(name));
+    }
+    if names.is_empty() {
+        return Err(Error::msg("the application has no schema: db:schema:dump writes one and says how to use it"));
+    }
+    for name in &names {
+        migrator(&app, name)?.load_schema().await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn version(app: App, args: Args) -> Result<()> {

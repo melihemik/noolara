@@ -51,7 +51,7 @@ pub(super) fn apply<'a>(db: &'a Db, op: &'a Op) -> BoxFuture<'a, Result<()>> {
                     None => return failed(format!("`{}.{}` has no foreign key to `{}`", key.table, key.column, key.references.table)),
                 }
             }
-            Op::ChangeColumn(table, _) | Op::ChangeNull(table, ..) if d == Dialect::MySql => {
+            Op::ChangeColumn(table, _) | Op::ChangeNull(table, ..) | Op::ChangeColumnComment(table, ..) if d == Dialect::MySql => {
                 let row = db.fetch_one(&format!("SHOW CREATE TABLE {}", d.quote_ident(table)), &[]).await?;
                 let sql = row.into_values().into_iter().nth(1).unwrap_or_default().to_string();
                 let mut definition = Definition::parse(&sql, d).ok_or_else(|| Error::Migration(format!("can't read `{sql}`")))?;
@@ -83,9 +83,10 @@ async fn run(db: &Db, op: &Op) -> Result<()> {
 
 /// Change a column's part of the table definition.
 fn change<'d>(definition: &'d mut Definition, op: &Op, d: Dialect) -> Result<&'d mut ColumnSql> {
-    let (Op::ChangeColumn(table, super::ColumnDef { name, .. }) | Op::ChangeNull(table, name, _) | Op::ChangeDefault(table, name, ..)) = op
-    else {
-        return failed("not a change of a column".into());
+    let (table, name) = match op {
+        Op::ChangeColumn(table, super::ColumnDef { name, .. }) => (table, name),
+        Op::ChangeNull(table, name, _) | Op::ChangeDefault(table, name, ..) | Op::ChangeColumnComment(table, name, ..) => (table, name),
+        _ => return failed("not a change of a column".into()),
     };
     let Some(column) = definition.column(name) else { return failed(format!("`{table}` has no column `{name}`")) };
     match op {
@@ -97,7 +98,14 @@ fn change<'d>(definition: &'d mut Definition, op: &Op, d: Dialect) -> Result<&'d
             if let Some(allowed) = new.null {
                 column.set_null(allowed);
             }
+            if let Some(collation) = &new.collation {
+                column.set_collation(collation, d);
+            }
+            if new.comment.is_some() && d == Dialect::MySql {
+                column.set_comment(new.comment.as_deref());
+            }
         }
+        Op::ChangeColumnComment(_, _, _, to) => column.set_comment(to.as_deref()),
         Op::ChangeNull(_, _, allowed) => column.set_null(*allowed),
         Op::ChangeDefault(_, _, _, to) => column.set_default(to.sql(d)),
         _ => {}

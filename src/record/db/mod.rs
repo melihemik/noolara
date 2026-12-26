@@ -81,6 +81,7 @@
 //! ```
 
 mod admin;
+mod definitions;
 mod dialect;
 mod driver;
 mod introspection;
@@ -90,6 +91,7 @@ mod row;
 mod transaction;
 
 pub(crate) use admin::{name_of, numbered, sibling};
+pub(crate) use definitions::TableDefinition;
 pub use dialect::Dialect;
 pub use driver::PoolOptions;
 pub use introspection::{ColumnInfo, ForeignKeyInfo, IndexInfo};

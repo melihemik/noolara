@@ -3,6 +3,7 @@
 mod support;
 
 use noolara::prelude::*;
+use noolara::record::Dialect;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -108,8 +109,25 @@ async fn work(app: App, _: Vec<String>) -> Result<()> {
     app.jobs().work_off().await.map(|_| ())
 }
 
+/// What the file with the schema says after the migrations, which `db:migrate` can't build into this
+/// program.
+fn schema(s: &mut Schema, url: &str) {
+    s.version("20260101000002", Dialect::from_url(url).unwrap());
+    s.create_table("comments", |t| {
+        t.bigint("post_id").not_null();
+        t.index(&["post_id"], false);
+    });
+    s.create_table("posts", |t| {
+        t.string("title").not_null();
+        t.index(&["title"], false);
+    });
+    s.add_foreign_key("comments", "posts");
+}
+
 fn application(config: Config) -> Application {
     let has_animals = config.databases.contains_key("animals");
+    let url = config.database.url.clone();
+    let has_schema = config.root.join("src/db/schema.rs").exists();
     let application = Application::with_config(config)
         .migrations(vec![Box::new(m20260101000001_create_posts::CreatePosts), Box::new(m20260101000002_create_comments::CreateComments)])
         .seeds(seeds)
@@ -124,6 +142,7 @@ fn application(config: Config) -> Application {
             });
             r.get("/about", |_c: Context| async { Ok(Response::text("about")) });
         });
+    let application = if has_schema { application.schema(|s| schema(s, &url)) } else { application };
     if has_animals { application.migrations_of("animals", vec![Box::new(m20260101000003_create_dogs::CreateDogs)]) } else { application }
 }
 
@@ -381,6 +400,51 @@ fn migrating_step_by_step() {
     assert!(steps(&site.ok("db:migrate VERSION=0")).contains(&"CreatePosts: reverted".to_string()));
     assert_eq!((site.ok("db:version"), site.ok("db:rollback")), ("0".into(), "There is nothing to revert.".into()));
     site.ok("db:drop");
+}
+
+#[test]
+fn the_file_with_the_schema() {
+    let site = Site::new("schema");
+    let read = || std::fs::read_to_string(site.path("src/db/schema.rs")).unwrap();
+    site.ok("db:prepare");
+    assert!(site.fails("db:schema:load").contains("the application has no schema: db:schema:dump writes one"));
+    site.write("src/db/mod.rs", "");
+    let output = site.ok("db:schema:dump");
+    let hint = "To make new databases from it, add `pub mod schema;` to src/db/mod.rs and this to the application:";
+    assert_eq!(output, format!("Wrote src/db/schema.rs\n{hint}\n    .schema(db::schema::define)"));
+    let code = read();
+    assert!(code.contains("s.version(\"20260101000002\", ") && code.contains("s.create_table(\"comments\", |t| {"), "{code}");
+    assert_eq!(site.ok("db:schema:dump"), "src/db/schema.rs is up to date");
+
+    // Now that it's there, it stays like the database.
+    assert_eq!(site.ok("db:migrate"), "There is nothing to migrate.");
+    let output = site.ok("db:rollback");
+    assert!(output.ends_with("\nWrote src/db/schema.rs"), "{output}");
+    assert!(read().contains("s.version(\"20260101000001\", ") && !read().contains("comments"));
+    assert!(site.ok("db:migrate:redo VERSION=20260101000001").lines().all(|line| !line.starts_with("Wrote")), "nothing is different");
+    assert!(site.ok("db:migrate").ends_with("\nWrote src/db/schema.rs"));
+    assert_eq!(read(), code);
+    site.ok("db:rollback -e test");
+    assert_eq!(read(), code, "only development changes the files of an application");
+
+    // New databases come from it.
+    let output = site.ok("db:reset");
+    assert!(
+        output.contains("== 20260101000002 schema: loaded (") && !output.contains("CreatePosts") && !output.contains("Wrote"),
+        "{output}"
+    );
+    assert_eq!(site.posts(), "1");
+    let output = site.ok("db:migrate:reset");
+    assert!(output.contains("CreatePosts: migrated") && !output.contains("schema: loaded"), "{output}");
+    let error = site.fails("db:schema:load");
+    assert!(error.contains("the database isn't empty: there is the table `comments` already. db:reset begins with a new one"), "{error}");
+    site.ok("db:drop");
+    site.ok("db:create");
+    assert!(steps(&site.ok("db:schema:load")).ends_with(&["schema: loaded".to_string()]));
+    assert_eq!(
+        (site.ok("db:migrate"), site.ok("db:schema:dump")),
+        ("There is nothing to migrate.".into(), "src/db/schema.rs is up to date".into())
+    );
 }
 
 #[test]

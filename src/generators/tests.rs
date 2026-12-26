@@ -191,13 +191,17 @@ fn other_databases() {
     app.contains("src/controllers/dogs_controller.rs", &["dog.save(c.db_of(\"animals\")?)", "Dog::find(c.db_of(\"animals\")?, c.id()?)"]);
     app.contains("tests/app/dogs_controller.rs", &["Dog::count(client.app().db_of(\"animals\").unwrap())"]);
     app.contains("tests/fixtures/animals/dogs.yml", &["one:"]);
-    app.contains("src/db/mod.rs", &["pub mod animals_migrate;\npub mod migrate;"]);
+    app.contains("src/db/mod.rs", &["pub mod animals_migrate;\npub mod animals_schema;\npub mod migrate;\npub mod schema;"]);
     app.contains("src/db/animals_migrate/mod.rs", &["_create_dogs::CreateDogs),", "_add_age_to_dogs::AddAgeToDogs),"]);
+    assert_eq!(app.read("src/db/animals_schema.rs"), app.read("src/db/schema.rs"));
     app.generate("model Rose --database=plants");
     let all = ".migrations(db::migrate::all())
+        .schema(db::schema::define)
         .migrations_of(\"plants\", db::plants_migrate::all())
+        .schema_of(\"plants\", db::plants_schema::define)
         .migrations_of(\"animals\", db::animals_migrate::all())
-";
+        .schema_of(\"animals\", db::animals_schema::define)
+        .seeds(";
     app.contains("src/lib.rs", &[all]);
     assert!(app.migration("create_posts").contains("posts"));
 
@@ -208,6 +212,31 @@ fn other_databases() {
     app.destroy("model Rose --database=plants");
     app.destroy("model Post");
     assert_eq!(app.files(), before);
+
+    // Applications without a file for the schema don't get one for other databases.
+    std::fs::remove_file(app.root().join("src/db/schema.rs")).unwrap();
+    let main = app.read("src/lib.rs").replace("        .schema(db::schema::define)\n", "");
+    std::fs::write(app.root().join("src/lib.rs"), &main).unwrap();
+    app.generate("model Dog name:string --database animals");
+    let registered = ".migrations(db::migrate::all())\n        .migrations_of(\"animals\", db::animals_migrate::all())\n        .seeds(";
+    app.contains("src/lib.rs", &[registered]);
+    app.destroy("model Dog --database animals");
+    assert_eq!(app.read("src/lib.rs"), main);
+}
+
+/// So that the first `db:migrate` changes nothing if there are no tables yet.
+#[test]
+#[cfg(feature = "sqlite")]
+fn the_schema_of_a_new_application() {
+    use crate::record::{Db, Migrator};
+    let empty = async {
+        let db = Db::memory().await?;
+        Migrator::new(&db, &[]).dump_schema().await
+    };
+    let empty = tokio::runtime::Runtime::new().unwrap().block_on(empty).unwrap();
+    for (options, dialect) in [("", "Sqlite"), ("-d postgres", "Postgres"), ("-d mysql --api", "MySql")] {
+        assert_eq!(App::new(options).read("src/db/schema.rs"), empty.replace("Sqlite", dialect), "{options}");
+    }
 }
 
 #[test]

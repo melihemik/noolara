@@ -36,6 +36,7 @@ mod dispatch;
 mod errors;
 mod hosts;
 mod importmap;
+mod schema;
 mod session;
 mod static_files;
 
@@ -57,7 +58,7 @@ use crate::security::{KeyGenerator, MessageEncryptor, MessageVerifier};
 use crate::support::current::{self, Region};
 use crate::support::time::Clock;
 use crate::view::ViewEngine;
-use databases::{Databases, Migrations, PRIMARY};
+use databases::{AllMigrations, Databases, PRIMARY};
 use hosts::AllowedHosts;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -100,7 +101,7 @@ pub(crate) struct AppInner {
     cookie_encryptor: MessageEncryptor,
     allowed_hosts: AllowedHosts,
     trusted_proxies: TrustedProxies,
-    migrations: Migrations,
+    migrations: AllMigrations,
     /// Whether all migrations are known to have run.
     migrated: AtomicBool,
     seeds: Option<SeedFn>,
@@ -211,7 +212,7 @@ impl App {
     }
 
     pub fn migrations(&self) -> &[Box<dyn Migration>] {
-        self.0.migrations.get(PRIMARY).map_or(&[], Vec::as_slice)
+        self.0.migrations.get(PRIMARY).map_or(&[], |migrations| migrations.all.as_slice())
     }
 
     pub(crate) fn watchers(&self) -> &Watchers {
@@ -388,8 +389,7 @@ impl App {
         let mut all = Vec::new();
         for (name, _) in self.databases().all() {
             let of = if name == PRIMARY { String::new() } else { format!(" ({name})") };
-            let pending = self.migrator_of(name)?.pending().await?;
-            all.extend(pending.iter().map(|migration| format!("{} {}{of}", migration.version(), migration.name())));
+            all.extend(self.migrator_of(name)?.waiting().await?.into_iter().map(|waiting| waiting + &of));
         }
         Ok(all)
     }

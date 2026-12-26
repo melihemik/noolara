@@ -1,6 +1,6 @@
 //! Putting an application together.
 
-use super::databases::{Databases, Migrations, PRIMARY, migrator};
+use super::databases::{AllMigrations, Databases, PRIMARY, migrator};
 use super::hosts::AllowedHosts;
 use super::{App, AppInner, Assets, ImportMap, Middleware, Next, SeedFn};
 use crate::cache::{Cache, CacheStore};
@@ -12,7 +12,7 @@ use crate::http::network::TrustedProxies;
 use crate::i18n::{self, I18n, Translations};
 use crate::mailer::Mail;
 use crate::monitoring::{self, ErrorReport, Event, Watchers};
-use crate::record::{Db, Migration, Migrator};
+use crate::record::{Db, Migration, Migrator, Schema};
 use crate::routing::Router;
 use crate::security::{KeyGenerator, MessageEncryptor, MessageVerifier};
 use crate::support::Sanitizer;
@@ -29,7 +29,7 @@ use tokio::sync::watch;
 pub struct Application {
     config: Box<Config>,
     router: Router,
-    migrations: Migrations,
+    migrations: AllMigrations,
     seeds: Option<SeedFn>,
     middleware: Vec<Middleware>,
     extensions: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
@@ -69,7 +69,7 @@ impl Application {
         Application {
             config: config.into(),
             router: Router::new(),
-            migrations: Migrations::new(),
+            migrations: AllMigrations::new(),
             seeds: None,
             middleware: Vec::new(),
             extensions: HashMap::new(),
@@ -115,7 +115,31 @@ impl Application {
     /// Migrations for another database than the main one, by the name that it has in the
     /// settings, see [several databases](crate::record::db#several-databases).
     pub fn migrations_of(mut self, database: &str, migrations: Vec<Box<dyn Migration>>) -> Self {
-        self.migrations.entry(database.into()).or_default().extend(migrations);
+        self.migrations.entry(database.into()).or_default().all.extend(migrations);
+        self
+    }
+
+    /// Register the schema that the migrations lead to (`db/schema.rb`). `db:migrate` writes it into
+    /// the file `src/db/schema.rs`, and new databases are made from it, which is faster than
+    /// running all migrations: see [the guide](crate::record::migration#the-schema).
+    ///
+    /// ```
+    /// # use noolara::prelude::*;
+    /// # mod db { pub mod schema { pub fn define(s: &mut noolara::record::Schema) {} } pub mod migrate { pub fn all() -> Vec<Box<dyn noolara::record::Migration>> { vec![] } } }
+    /// # fn f(config: Config) -> Application {
+    /// Application::with_config(config).migrations(db::migrate::all()).schema(db::schema::define)
+    /// # }
+    /// ```
+    pub fn schema(self, define: impl FnOnce(&mut Schema)) -> Self {
+        self.schema_of(PRIMARY, define)
+    }
+
+    /// The schema of another database than the main one, which is in a file such as
+    /// `src/db/animals_schema.rs`.
+    pub fn schema_of(mut self, database: &str, define: impl FnOnce(&mut Schema)) -> Self {
+        let mut schema = Schema::new();
+        define(&mut schema);
+        self.migrations.entry(database.into()).or_default().schema = Some(schema);
         self
     }
 

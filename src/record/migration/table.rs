@@ -78,9 +78,14 @@ impl ForeignKeyDef {
         self
     }
 
+    /// The one it gets if nobody has said another.
+    pub(super) fn usual_name(&self) -> String {
+        let name = format!("fk_{}_{}", self.table, self.column);
+        limited(&name, &name)
+    }
+
     pub(super) fn sql(&self, d: Dialect) -> String {
-        let conventional = format!("fk_{}_{}", self.table, self.column);
-        let name = self.name.clone().unwrap_or_else(|| limited(&conventional, &conventional));
+        let name = self.name.clone().unwrap_or_else(|| self.usual_name());
         format!("CONSTRAINT {} FOREIGN KEY ({}) {}", d.quote_ident(&name), d.quote_ident(&self.column), self.references.sql(d))
     }
 }
@@ -114,8 +119,13 @@ impl CheckDef {
 pub struct TableBuilder {
     pub name: String,
     pub columns: Vec<ColumnDef>,
+    /// The columns of a primary key that isn't part of one of them.
+    pub primary_key: Vec<String>,
     pub indexes: Vec<IndexDef>,
+    pub foreign_keys: Vec<ForeignKeyDef>,
     pub checks: Vec<CheckDef>,
+    pub options: Option<String>,
+    pub comment: Option<String>,
 }
 
 macro_rules! column_methods {
@@ -128,7 +138,16 @@ macro_rules! column_methods {
 
 impl TableBuilder {
     pub(super) fn empty(name: &str) -> Self {
-        TableBuilder { name: name.to_string(), columns: Vec::new(), indexes: Vec::new(), checks: Vec::new() }
+        TableBuilder {
+            name: name.to_string(),
+            columns: Vec::new(),
+            primary_key: Vec::new(),
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            checks: Vec::new(),
+            options: None,
+            comment: None,
+        }
     }
 
     pub(super) fn new(name: &str) -> Self {
@@ -137,21 +156,55 @@ impl TableBuilder {
         table
     }
 
-    /// Another type for the primary key `id` than a number: `id: :uuid`.
-    pub fn id(&mut self, ty: ColumnType) -> &mut Self {
+    /// Another type for the primary key `id` than a number: `id: :uuid`. Models make up UUIDs
+    /// themselves; for what others insert, the database can do it too:
+    /// `t.id(ColumnType::Uuid).default_sql("gen_random_uuid()")`.
+    pub fn id(&mut self, ty: ColumnType) -> &mut ColumnDef {
         self.primary_key("id", ty)
     }
 
-    /// A primary key of another name: `t.primary_key("code", ColumnType::String(Some(2)))`.
-    pub fn primary_key(&mut self, name: &str, ty: ColumnType) -> &mut Self {
+    /// A primary key of another name: `t.primary_key("code", ColumnType::String(Some(2)))`. The
+    /// database numbers the rows if it's an `Integer` or a `BigInt`.
+    pub fn primary_key(&mut self, name: &str, ty: ColumnType) -> &mut ColumnDef {
         self.without_id();
         self.columns.insert(0, ColumnDef { primary_key: true, ..ColumnDef::new(name, ty) });
+        &mut self.columns[0]
+    }
+
+    /// Make columns of the table its primary key, several (`primary_key: [:shop_id, :number]`) or
+    /// one that the database shouldn't number.
+    ///
+    /// ```
+    /// # let mut s = noolara::record::Schema::new();
+    /// s.create_table("orders", |t| {
+    ///     t.bigint("shop_id").not_null();
+    ///     t.integer("number").not_null();
+    ///     t.primary_key_on(&["shop_id", "number"]);
+    /// });
+    /// ```
+    pub fn primary_key_on(&mut self, columns: &[&str]) -> &mut Self {
+        self.without_id();
+        self.primary_key = columns.iter().map(|column| column.to_string()).collect();
         self
     }
 
     /// No primary key, as for join tables (`id: false`).
     pub fn without_id(&mut self) -> &mut Self {
         self.columns.retain(|c| !c.primary_key);
+        self.primary_key.clear();
+        self
+    }
+
+    /// What follows the list of columns: `ENGINE=MEMORY` on MySQL, `STRICT` on SQLite.
+    pub fn options(&mut self, sql: &str) -> &mut Self {
+        self.options = Some(sql.to_string());
+        self
+    }
+
+    /// Say what the table is for, to those who look into the database. SQLite has no place for
+    /// that.
+    pub fn comment(&mut self, text: &str) -> &mut Self {
+        self.comment = Some(text.to_string());
         self
     }
 
@@ -212,6 +265,13 @@ impl TableBuilder {
         self.indexes.last_mut().expect("just pushed")
     }
 
+    /// `t.foreign_key :users` – for the column `user_id`, if [`TableBuilder::references`] hasn't
+    /// made it; otherwise say its name with [`column`](ForeignKeyDef::column).
+    pub fn foreign_key(&mut self, to_table: &str) -> &mut ForeignKeyDef {
+        self.foreign_keys.push(ForeignKeyDef::new(&self.name, to_table));
+        self.foreign_keys.last_mut().expect("just pushed")
+    }
+
     /// `t.check_constraint "price > 0"`
     pub fn check_constraint(&mut self, expression: &str) -> &mut CheckDef {
         self.checks.push(CheckDef::new(&self.name, expression));
@@ -229,14 +289,36 @@ impl TableBuilder {
             constraints.extend(parts.foreign_key.filter(|_| d != Dialect::Sqlite).map(|key| key.sql(d)));
             indexes.extend(parts.index);
         }
+        if !self.primary_key.is_empty() {
+            let columns: Vec<String> = self.primary_key.iter().map(|column| d.quote_ident(column)).collect();
+            definitions.push(format!("PRIMARY KEY ({})", columns.join(", ")));
+        }
         definitions.extend(constraints);
+        definitions.extend(self.foreign_keys.iter().map(|key| key.sql(d)));
         definitions.extend(self.checks.iter().map(|check| check.sql(d)));
-        let mut statements = vec![format!("CREATE TABLE {} (\n  {}\n)", d.quote_ident(&self.name), definitions.join(",\n  "))];
+        let mut statement = format!("CREATE TABLE {} (\n  {}\n)", d.quote_ident(&self.name), definitions.join(",\n  "));
+        if let Some(options) = &self.options {
+            statement.push_str(&format!(" {options}"));
+        }
+        let mut comments: Vec<String> = self.columns.iter().filter_map(|column| column.comment_sql(&self.name, d)).collect();
+        match (&self.comment, d) {
+            (Some(comment), Dialect::MySql) => statement.push_str(&format!(" COMMENT={}", d.literal(&comment.as_str().into()))),
+            (Some(comment), Dialect::Postgres) => comments.push(comment_on_table(&self.name, Some(comment))),
+            _ => {}
+        }
+        let mut statements = vec![statement];
         for index in indexes.iter().chain(&self.indexes) {
             statements.push(index.sql(d)?);
         }
+        statements.extend(comments);
         Ok(statements)
     }
+}
+
+/// PostgreSQL's statement about a table; `None` removes the comment.
+pub(super) fn comment_on_table(table: &str, comment: Option<&str>) -> String {
+    let d = Dialect::Postgres;
+    format!("COMMENT ON TABLE {} IS {}", d.quote_ident(table), comment.map_or("NULL".into(), |comment| d.literal(&comment.into())))
 }
 
 /// Everything one [`ColumnDef`] brings to its table.

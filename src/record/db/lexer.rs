@@ -40,6 +40,8 @@ pub(crate) fn skip_opaque(sql: &str, pos: usize, dialect: Dialect) -> Option<usi
 }
 
 /// The words, names, strings and groups in parentheses of a piece of SQL.
+///
+/// What MySQL puts in `/*!80023 INVISIBLE */` looks like a comment to others only.
 pub(crate) fn tokens(sql: &str, dialect: Dialect) -> Vec<&str> {
     let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.');
     let mut tokens = Vec::new();
@@ -52,7 +54,8 @@ pub(crate) fn tokens(sql: &str, dialect: Dialect) -> Vec<&str> {
             continue;
         }
         if let Some(end) = skip_opaque(sql, pos, dialect) {
-            if !rest.starts_with("--") && !rest.starts_with("/*") {
+            let is_hint = dialect == Dialect::MySql && rest.starts_with("/*!");
+            if is_hint || !rest.starts_with("--") && !rest.starts_with("/*") {
                 tokens.push(&sql[pos..end]);
             }
             pos = end;

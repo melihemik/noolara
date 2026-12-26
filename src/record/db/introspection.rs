@@ -41,7 +41,7 @@ impl IndexInfo {
     }
 
     /// Read the statement that creates an index, which is all that SQLite and PostgreSQL say.
-    fn parse(name: String, unique: bool, sql: &str, d: Dialect) -> Option<Self> {
+    pub(crate) fn parse(name: String, unique: bool, sql: &str, d: Dialect) -> Option<Self> {
         let all = tokens(sql, d);
         let find = |keyword: &str| all.iter().position(|token| is(Some(token), keyword));
         let items = |list: usize| {
@@ -122,7 +122,11 @@ impl Db {
     /// Names of all user tables.
     pub async fn tables(&self) -> Result<Vec<String>> {
         let sql = match self.dialect() {
-            Dialect::Sqlite => "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            // Those that virtual tables keep their data in aren't for others.
+            Dialect::Sqlite => {
+                "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type IN ('table', 'virtual') \
+                 AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name"
+            }
             Dialect::Postgres => {
                 "SELECT table_name FROM information_schema.tables \
                  WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' ORDER BY table_name"
@@ -138,7 +142,10 @@ impl Db {
     /// The columns of a table, in their order.
     pub async fn columns(&self, table: &str) -> Result<Vec<ColumnInfo>> {
         let sql = match self.dialect() {
-            Dialect::Sqlite => "SELECT name, type, NOT \"notnull\" AND NOT pk, dflt_value, pk FROM pragma_table_info(?) ORDER BY cid",
+            // The hidden ones are arguments of virtual tables.
+            Dialect::Sqlite => {
+                "SELECT name, type, NOT \"notnull\" AND NOT pk, dflt_value, pk FROM pragma_table_xinfo(?) WHERE hidden <> 1 ORDER BY cid"
+            }
             Dialect::Postgres => {
                 "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, pg_get_expr(d.adbin, d.adrelid), \
                  EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY (i.indkey)) \
@@ -221,7 +228,10 @@ impl Db {
     /// The foreign keys of a table.
     pub async fn foreign_keys(&self, table: &str) -> Result<Vec<ForeignKeyInfo>> {
         let sql = match self.dialect() {
-            Dialect::Sqlite => "SELECT '', \"from\", \"table\", COALESCE(\"to\", 'id') FROM pragma_foreign_key_list(?) ORDER BY id DESC",
+            Dialect::Sqlite => {
+                "SELECT '', k.\"from\", k.\"table\", COALESCE(k.\"to\", (SELECT name FROM pragma_table_info(k.\"table\") WHERE pk = 1), 'id') \
+                 FROM pragma_foreign_key_list(?) k ORDER BY k.id DESC"
+            }
             Dialect::Postgres => {
                 "SELECT c.conname::text, a.attname::text, t.relname::text, ta.attname::text FROM pg_constraint c \
                  JOIN pg_class t ON t.oid = c.confrelid \

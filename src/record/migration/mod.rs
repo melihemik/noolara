@@ -1,18 +1,113 @@
 //! Schema migrations: changes to the tables of the database, written once for all databases and
 //! undone automatically where possible.
+//!
+//! `cargo run -- generate migration AddSlugToPosts slug:string` writes one into `src/db/migrate`.
+//! `db:migrate` runs those that wait, and `db:rollback` takes the last one back. In development the
+//! pages of the application say so if there are some, and have a button that runs them.
+//!
+//! # Changes
+//!
+//! ```
+//! mod m20260101120000_create_orders {
+//!     use noolara::prelude::*;
+//!     use noolara::record::OnDelete;
+//!
+//!     pub struct CreateOrders;
+//!
+//!     impl Migration for CreateOrders {
+//!         fn change(&self, s: &mut Schema) {
+//!             s.create_table("orders", |t| {
+//!                 t.string("number").not_null().unique();
+//!                 t.decimal("total").precision(10, 2).not_null().default(0);
+//!                 t.references("customer").not_null().on_delete(OnDelete::Cascade);
+//!                 t.date("due_on").index();
+//!                 t.timestamps();
+//!                 t.check_constraint("total >= 0");
+//!             });
+//!             s.create_join_table("orders", "vouchers");
+//!             s.add_column("customers", "orders_count", ColumnType::Integer).not_null().default(0);
+//!             s.rename_column("customers", "mail", "email");
+//!             s.change_column_default("customers", "state", None::<&str>, "new");
+//!         }
+//!     }
+//! }
+//! # use noolara::prelude::*;
+//! # let mut back = Schema::new();
+//! # m20260101120000_create_orders::CreateOrders.down(&mut back);
+//! # assert_eq!(back.to_sql(noolara::record::Dialect::Postgres).unwrap().len(), 5);
+//! ```
+//!
+//! [`Schema`] and [`TableBuilder`] have all there is. Their documentation tells about the few changes
+//! that can't be undone because something is missing: `remove_column` doesn't say what the column was
+//! like, but [`remove_column_with_type`](Schema::remove_column_with_type) does. For SQL there is
+//! [`reversible`](Schema::reversible), for changes to the data [`run`](Schema::run), and for one kind
+//! of database [`only`](Schema::only).
+//!
+//! # The schema
+//!
+//! How the tables look after all migrations is in the file `src/db/schema.rs`, in the same words:
+//!
+//! ```
+//! use noolara::prelude::*;
+//! use noolara::record::Dialect;
+//!
+//! pub fn define(s: &mut Schema) {
+//!     s.version("20260101120000", Dialect::Sqlite);
+//!
+//!     s.create_table("posts", |t| {
+//!         t.string("title").not_null();
+//!         t.timestamps();
+//!     });
+//! }
+//! ```
+//!
+//! `db:migrate` and the other commands that change the tables write it in development, so it belongs
+//! to the same commit as the migration. `db:schema:dump` writes it at any time, also for an application
+//! that has none yet, and says how to register it: with
+//! [`Application::schema`](crate::app::Application::schema).
+//!
+//! New databases are made from it, those of tests too, because that's faster than all migrations.
+//! Only the migrations that are newer than the file run after that. So once all databases have seen
+//! the old ones, you can delete them: what they did is in the schema.
+//!
+//! - What migrations write *into* tables isn't in it. Rows that the application can't do without
+//!   belong in `src/db/seeds.rs`.
+//! - It's about one kind of database. For another one all migrations run, as long as they are there.
+//! - The tables of the framework aren't in it, because each version brings its own.
+//! - Is something of your database not described, such as a policy of PostgreSQL? Then the file says
+//!   so in a comment, and you can add it where the application is built:
+//!
+//! ```
+//! # use noolara::prelude::*;
+//! # mod db { pub mod schema { pub fn define(s: &mut noolara::record::Schema) {} } }
+//! # fn f(application: Application) -> Application {
+//! application.schema(|s| {
+//!     db::schema::define(s);
+//!     s.execute("ALTER TABLE posts ENABLE ROW LEVEL SECURITY");
+//! })
+//! # }
+//! ```
+//!
+//! If two branches have changed the file, it doesn't matter which one you take: `db:migrate` writes it
+//! again.
 
 mod apply;
 mod column;
 mod definition;
+mod describe;
 mod index;
+mod literal;
 mod migrator;
 mod schema;
+mod schema_file;
+mod source;
 mod table;
 
 pub use column::{ColumnDef, ColumnDefault, ColumnType, OnDelete, Reference};
 pub use index::{IndexDef, index_name};
 pub use migrator::{MigrationStatus, Migrator};
 pub use schema::Schema;
+pub(crate) use schema_file::SchemaFile;
 pub use table::{CheckDef, ForeignKeyDef, TableBuilder};
 
 /// A schema migration. Implement either `change`, which is also run backwards to undo it, or `up`

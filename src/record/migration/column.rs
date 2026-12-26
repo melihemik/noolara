@@ -2,6 +2,7 @@
 
 use crate::error::Result;
 use crate::record::db::Dialect;
+use crate::record::db::lexer::tokens;
 use crate::record::value::{FromValue, ToValue, Value};
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use rust_decimal::Decimal;
@@ -157,15 +158,33 @@ impl ColumnType {
         }
     }
 
-    /// The type as a primary key. The database numbers integers itself.
-    fn primary_key_sql(&self, d: Dialect) -> String {
-        match (self, d) {
-            (ColumnType::Integer | ColumnType::BigInt, Dialect::Sqlite) => "INTEGER PRIMARY KEY AUTOINCREMENT".into(),
-            (ColumnType::BigInt, Dialect::Postgres) => "BIGSERIAL PRIMARY KEY".into(),
-            (ColumnType::Integer, Dialect::Postgres) => "SERIAL PRIMARY KEY".into(),
-            (ColumnType::Integer | ColumnType::BigInt, Dialect::MySql) => format!("{} AUTO_INCREMENT PRIMARY KEY", self.sql(d)),
-            _ => format!("{} NOT NULL PRIMARY KEY", self.sql(d)),
-        }
+    /// The database's own words for the type, as [`Db::columns`](crate::record::Db::columns)
+    /// tells them.
+    pub(super) fn shown_by(&self, d: Dialect) -> String {
+        let name = match (self, d) {
+            (_, Dialect::Sqlite) | (ColumnType::Custom(_), _) => return self.sql(d),
+            (ColumnType::String(limit), Dialect::Postgres) => return format!("character varying({})", limit.unwrap_or(255)),
+            (ColumnType::Decimal(Some((precision, scale))), Dialect::Postgres) => return format!("numeric({precision},{scale})"),
+            (ColumnType::Decimal(None), Dialect::Postgres) => "numeric",
+            (ColumnType::DateTime, Dialect::Postgres) => "timestamp with time zone",
+            (ColumnType::Time, Dialect::Postgres) => "time without time zone",
+            (ColumnType::Integer, Dialect::MySql) => "int",
+            (ColumnType::Boolean, Dialect::MySql) => "tinyint(1)",
+            _ => return self.sql(d).to_lowercase().replace(", ", ","),
+        };
+        name.to_string()
+    }
+
+    /// The type as a primary key that the database numbers itself, if it does that.
+    fn numbered_sql(&self, d: Dialect) -> Option<&'static str> {
+        Some(match (self, d) {
+            (ColumnType::Integer | ColumnType::BigInt, Dialect::Sqlite) => "INTEGER PRIMARY KEY AUTOINCREMENT",
+            (ColumnType::BigInt, Dialect::Postgres) => "BIGSERIAL PRIMARY KEY",
+            (ColumnType::Integer, Dialect::Postgres) => "SERIAL PRIMARY KEY",
+            (ColumnType::BigInt, Dialect::MySql) => "BIGINT AUTO_INCREMENT PRIMARY KEY",
+            (ColumnType::Integer, Dialect::MySql) => "INTEGER AUTO_INCREMENT PRIMARY KEY",
+            _ => return None,
+        })
     }
 
     /// MySQL accepts only expressions as defaults for these.
@@ -236,6 +255,10 @@ pub struct ColumnDef {
     pub polymorphic: bool,
     /// The expression that computes the column.
     pub generated: Option<String>,
+    /// Whether that happens when the column is read, instead of keeping the value.
+    pub is_virtual: bool,
+    pub collation: Option<String>,
+    pub comment: Option<String>,
 }
 
 /// The value of a column that isn't given one.
@@ -253,8 +276,24 @@ impl ColumnDefault {
                 format!("({})", d.literal(value))
             }
             ColumnDefault::Value(value) => d.literal(value),
+            ColumnDefault::Sql(sql) if d == Dialect::MySql && is_time_of_change(sql, ty) => sql.clone(),
             ColumnDefault::Sql(sql) => format!("({sql})"),
         }
+    }
+}
+
+/// `CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)`: MySQL has a rule of its own for this,
+/// which is not an expression.
+fn is_time_of_change(sql: &str, ty: Option<&ColumnType>) -> bool {
+    let words = tokens(sql, Dialect::MySql);
+    let words: Vec<String> = words.iter().map(|word| word.to_ascii_uppercase()).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let ty = ty.map(|ty| ty.sql(Dialect::MySql)).unwrap_or_default();
+    let same_precision = |digits: &str| ty.find('(').map_or("", |start| &ty[start..]) == digits;
+    match words[..] {
+        ["CURRENT_TIMESTAMP"] => same_precision(""),
+        ["CURRENT_TIMESTAMP", digits] => same_precision(digits),
+        _ => words.windows(2).any(|pair| pair == ["ON", "UPDATE"]),
     }
 }
 
@@ -266,6 +305,13 @@ impl AddedDefault {
     pub fn sql(&self, d: Dialect) -> Option<String> {
         (!self.0.is_null()).then(|| d.literal(&self.0))
     }
+}
+
+/// PostgreSQL's statement about a column; `None` removes the comment.
+pub(super) fn comment_on_column(table: &str, column: &str, comment: Option<&str>) -> String {
+    let d = Dialect::Postgres;
+    let text = comment.map_or("NULL".into(), |comment| d.literal(&comment.into()));
+    format!("COMMENT ON COLUMN {}.{} IS {text}", d.quote_ident(table), d.quote_ident(column))
 }
 
 impl ColumnDef {
@@ -281,6 +327,9 @@ impl ColumnDef {
             primary_key: false,
             polymorphic: false,
             generated: None,
+            is_virtual: false,
+            collation: None,
+            comment: None,
         }
     }
 
@@ -301,7 +350,9 @@ impl ColumnDef {
         self
     }
 
-    /// A default that the database computes: `default_sql("CURRENT_TIMESTAMP")`.
+    /// A default that the database computes: `default_sql("CURRENT_TIMESTAMP")`. On MySQL it can
+    /// also do that whenever the row changes:
+    /// `default_sql("CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)")`.
     pub fn default_sql(&mut self, expression: &str) -> &mut Self {
         self.default = Some(ColumnDefault::Sql(expression.to_string()));
         self
@@ -312,6 +363,27 @@ impl ColumnDef {
     /// it an `Option` with `#[model(readonly)]`.
     pub fn generated_as(&mut self, expression: &str) -> &mut Self {
         self.generated = Some(expression.to_string());
+        self
+    }
+
+    /// Like [`ColumnDef::generated_as`], but the value isn't kept in the table: it's computed
+    /// whenever it is read (`t.virtual`). PostgreSQL can do that since version 18.
+    pub fn virtual_as(&mut self, expression: &str) -> &mut Self {
+        self.is_virtual = true;
+        self.generated_as(expression)
+    }
+
+    /// How texts are compared and sorted: `NOCASE` on SQLite, `utf8mb4_bin` on MySQL, `C` or
+    /// `tr-TR-x-icu` on PostgreSQL.
+    pub fn collation(&mut self, name: &str) -> &mut Self {
+        self.collation = Some(name.to_string());
+        self
+    }
+
+    /// Say what the column is for, to those who look into the database. SQLite has no place for
+    /// that.
+    pub fn comment(&mut self, text: &str) -> &mut Self {
+        self.comment = Some(text.to_string());
         self
     }
 
@@ -400,19 +472,35 @@ impl ColumnDef {
     /// The definition for `CREATE TABLE`, without the foreign key.
     pub(super) fn sql(&self, d: Dialect) -> String {
         let name = d.quote_ident(&self.name);
-        if self.primary_key {
-            return format!("{name} {}", self.ty.primary_key_sql(d));
+        let numbered = self.ty.numbered_sql(d).filter(|_| self.primary_key);
+        let mut sql = format!("{name} {}", numbered.map_or_else(|| self.ty.sql(d), String::from));
+        if let Some(collation) = &self.collation {
+            sql.push_str(&format!(" COLLATE {}", d.quote_ident(collation)));
         }
-        let mut sql = format!("{name} {}", self.ty.sql(d));
         if let Some(expression) = &self.generated {
-            sql.push_str(&format!(" GENERATED ALWAYS AS ({expression}) STORED"));
+            let kept = if self.is_virtual { "VIRTUAL" } else { "STORED" };
+            sql.push_str(&format!(" GENERATED ALWAYS AS ({expression}) {kept}"));
         }
-        if self.null == Some(false) {
-            sql.push_str(" NOT NULL");
+        if numbered.is_none() {
+            if self.null == Some(false) || self.primary_key {
+                sql.push_str(" NOT NULL");
+            }
+            if let Some(default) = &self.default {
+                sql.push_str(&format!(" DEFAULT {}", default.sql(d, Some(&self.ty))));
+            }
+            if self.primary_key {
+                sql.push_str(" PRIMARY KEY");
+            }
         }
-        if let Some(default) = &self.default {
-            sql.push_str(&format!(" DEFAULT {}", default.sql(d, Some(&self.ty))));
+        if let Some(comment) = self.comment.as_ref().filter(|_| d == Dialect::MySql) {
+            sql.push_str(&format!(" COMMENT {}", d.literal(&comment.as_str().into())));
         }
         sql
+    }
+
+    /// The statement that says what the column is for, where that isn't part of the definition.
+    pub(super) fn comment_sql(&self, table: &str, d: Dialect) -> Option<String> {
+        let comment = self.comment.as_deref().filter(|_| d == Dialect::Postgres)?;
+        Some(comment_on_column(table, &self.name, Some(comment)))
     }
 }

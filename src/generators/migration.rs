@@ -17,6 +17,8 @@ fn module_of(database: Option<&str>) -> String {
     database.map_or("migrate".into(), |name| format!("{}_migrate", underscore(name)))
 }
 
+const SCHEMA: &str = "src/db/schema.rs";
+
 pub(super) fn migration(run: &Run) -> Result<()> {
     let name = run.plain_name()?.given;
     if run.files.is_undoing() {
@@ -120,13 +122,23 @@ fn declare_database(run: &Run, list: &str) -> Result<()> {
     let module = module_of(Some(name));
     run.create(list, "app/src/db/migrate/mod.rs", context! {})?;
     run.files.declare("src/db/mod.rs", &[&format!("pub mod {module};")])?;
-    let (own, main) = (format!("db::{module}::all()"), ".migrations(db::migrate::all())");
-    let registration = format!(".migrations_of(\"{name}\", {own})");
-    if run.files.is_undoing() {
-        return run.files.insert("src/lib.rs", "", &registration);
+    let mut registrations = vec![format!(".migrations_of(\"{name}\", db::{module}::all())")];
+    // It has a file with the schema if the main one does.
+    if let Some(dialect) = dialect_of(&run.files.read(SCHEMA)) {
+        let module = format!("{}_schema", underscore(name));
+        run.create(&format!("src/db/{module}.rs"), "app/src/db/schema.rs", context! { dialect })?;
+        run.files.declare("src/db/mod.rs", &[&format!("pub mod {module};")])?;
+        registrations.push(format!(".schema_of(\"{name}\", db::{module}::define)"));
     }
-    if !run.files.read("src/lib.rs").contains(&own) {
-        run.files.replace("src/lib.rs", main, &format!("{main}\n        {registration}"))?;
+    if run.files.is_undoing() {
+        return registrations.iter().try_for_each(|registration| run.files.insert("src/lib.rs", "", registration));
+    }
+    let known = run.files.read("src/lib.rs");
+    registrations.retain(|registration| !known.contains(registration));
+    if !registrations.is_empty() {
+        let main = [".schema(db::schema::define)", ".migrations(db::migrate::all())"];
+        let main = main.into_iter().find(|main| known.contains(main)).unwrap_or(main[1]);
+        run.files.replace("src/lib.rs", main, &format!("{main}\n        {}", registrations.join("\n        ")))?;
     }
     let settings: Option<toml::Table> = run.files.read("config/settings.toml").parse().ok();
     let is_known = settings.is_some_and(|settings| settings.get("databases").is_some_and(|databases| databases.get(name).is_some()));
@@ -136,6 +148,12 @@ fn declare_database(run: &Run, list: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The kind of database that a schema was written for: `Sqlite`.
+fn dialect_of(schema: &str) -> Option<&str> {
+    let (_, rest) = schema.split_once("s.version(")?;
+    rest.split_once("Dialect::")?.1.split(')').next()
 }
 
 /// The module of a migration: `m20260102030405_create_posts`.

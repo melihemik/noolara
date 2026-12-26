@@ -43,8 +43,13 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
   can't undo changes to tables).
 - Indexes on expressions, with an order, conditions, other columns in them, and the special kinds of
   PostgreSQL and MySQL. `remove_index` finds them by their columns.
-- New commands: `db:migrate:up`, `:down`, `:redo` and `:reset`, `db:forward`, `db:version`,
-  `db:abort_if_pending_migrations`. Migrations tell what they do and how long it takes.
+- **New:** `src/db/schema.rs` (`db/schema.rb`) shows how the tables look after all migrations.
+  `db:migrate` writes it, and new databases are made from it, those of tests too. Old migrations can
+  be deleted. It describes all that migrations can make, and views, functions, triggers and more.
+- Comments, collations, computed columns that aren't stored, keys of several columns.
+- New commands: `db:migrate:up`, `:down`, `:redo` and `:reset`, `db:forward`, `db:schema:dump` and
+  `:load`, `db:version`, `db:abort_if_pending_migrations`. Migrations tell what they do and how long it
+  takes.
 
 ### Requests
 
@@ -205,6 +210,9 @@ fn up(&self, s: &mut Schema) {
     }
 }
 ```
+
+For the file with the schema run `cargo run -- db:schema:dump`, which also says how to register it. An
+application works without one as before.
 
 **Visitors** have to sign in again, because cookies are encrypted in another way.
 

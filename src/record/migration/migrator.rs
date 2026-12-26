@@ -23,15 +23,28 @@ pub struct MigrationStatus {
 /// Each migration is one transaction, except on MySQL, which can't undo changes to tables. When
 /// several processes migrate at the same time, they wait for each other.
 pub struct Migrator<'a> {
-    db: &'a Db,
-    migrations: Vec<&'a dyn Migration>,
+    pub(super) db: &'a Db,
+    pub(super) migrations: Vec<&'a dyn Migration>,
+    /// Those that come from the framework, which aren't necessarily all among the others.
+    pub(super) framework: Vec<&'a dyn Migration>,
+    pub(super) schema: Option<Schema>,
     report: Option<Box<dyn Fn(&str) + Send + Sync + 'a>>,
 }
 
 /// Versions are numbers, however many digits they have.
-fn order(version: &str) -> (usize, &str) {
+pub(super) fn order(version: &str) -> (usize, &str) {
     let digits = version.trim_start_matches('0');
     (digits.len(), digits)
+}
+
+/// What is made at once, and the versions that are applied then, or not any more.
+pub(super) struct Changes<'c> {
+    pub ops: Vec<Op>,
+    pub versions: Vec<&'c str>,
+    pub up: bool,
+    pub transactional: bool,
+    /// Don't tell each of them.
+    pub quiet: bool,
 }
 
 impl<'a> Migrator<'a> {
@@ -42,7 +55,7 @@ impl<'a> Migrator<'a> {
     /// Build a migrator from borrowed migrations (app + framework migrations).
     pub fn from_refs(db: &'a Db, mut migrations: Vec<&'a dyn Migration>) -> Self {
         migrations.sort_by(|a, b| order(a.version()).cmp(&order(b.version())));
-        Migrator { db, migrations, report: None }
+        Migrator { db, migrations, framework: Vec::new(), schema: None, report: None }
     }
 
     /// Tell this function what happens, line by line, instead of the log.
@@ -58,7 +71,7 @@ impl<'a> Migrator<'a> {
         self
     }
 
-    fn report(&self, line: &str) {
+    pub(super) fn report(&self, line: &str) {
         match &self.report {
             Some(report) => report(line),
             None => log::info!("{line}"),
@@ -105,12 +118,28 @@ impl<'a> Migrator<'a> {
         Ok(status)
     }
 
-    /// Apply all pending migrations; returns the names applied.
+    /// Apply all pending migrations; returns the names applied. A database that hasn't seen any of
+    /// them is made from the [schema](Migrator::with_schema), if there is one.
     pub async fn migrate(&self) -> Result<Vec<String>> {
-        if self.pending().await?.is_empty() {
+        if !self.begins_with_schema().await? && self.pending().await?.is_empty() {
             return Ok(Vec::new());
         }
-        self.exclusively(async { self.run_all(self.pending().await?, true).await }).await
+        self.exclusively(async {
+            let mut done = if self.begins_with_schema().await? { self.make_schema().await? } else { Vec::new() };
+            done.extend(self.run_all(self.pending().await?, true).await?);
+            Ok(done)
+        })
+        .await
+    }
+
+    /// Whether there is anything for [`Migrator::migrate`] to do, in words.
+    pub(crate) async fn waiting(&self) -> Result<Vec<String>> {
+        let pending = self.pending().await?;
+        let mut waiting: Vec<String> = pending.iter().map(|migration| format!("{} {}", migration.version(), migration.name())).collect();
+        if waiting.is_empty() && self.begins_with_schema().await? {
+            waiting.push("the tables of the schema".into());
+        }
+        Ok(waiting)
     }
 
     /// Apply or revert migrations so the schema is at `version`; `0` reverts all of them.
@@ -198,7 +227,7 @@ impl<'a> Migrator<'a> {
     }
 
     /// Let only one process migrate the database at a time.
-    async fn exclusively<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+    pub(super) async fn exclusively<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
         let work = Box::pin(work);
         let lock = match self.db.dialect() {
             // Every migration locks the whole database anyway.
@@ -230,7 +259,7 @@ impl<'a> Migrator<'a> {
         self.db.execute(sql, &[]).await.map(|_| ())
     }
 
-    async fn run_all(&self, migrations: Vec<&'a dyn Migration>, up: bool) -> Result<Vec<String>> {
+    pub(super) async fn run_all(&self, migrations: Vec<&'a dyn Migration>, up: bool) -> Result<Vec<String>> {
         let mut done = Vec::new();
         for migration in migrations {
             let name = format!("{} {}", migration.version(), migration.name());
@@ -244,21 +273,22 @@ impl<'a> Migrator<'a> {
                 }
                 // Another process was faster.
                 Ok(false) => {}
-                Err(e) => {
-                    let reason = match e {
-                        Error::Migration(reason) => reason,
-                        other => other.to_string(),
-                    };
-                    let partly = self.db.dialect() == Dialect::MySql;
-                    let hint = if partly { "\nMySQL can't undo changes to tables: what came before this may be done already" } else { "" };
-                    return Err(Error::Migration(format!("{name}: {reason}{hint}")));
-                }
+                Err(e) => return Err(self.failed(&name, e)),
             }
         }
         Ok(done)
     }
 
-    /// Run one migration, unless another process was faster.
+    pub(super) fn failed(&self, name: &str, error: Error) -> Error {
+        let reason = match error {
+            Error::Migration(reason) => reason,
+            other => other.to_string(),
+        };
+        let partly = self.db.dialect() == Dialect::MySql;
+        let hint = if partly { "\nMySQL can't undo changes to tables: what came before this may be done already" } else { "" };
+        Error::Migration(format!("{name}: {reason}{hint}"))
+    }
+
     async fn run(&self, migration: &dyn Migration, up: bool) -> Result<bool> {
         let mut schema = Schema::new();
         if up {
@@ -266,34 +296,46 @@ impl<'a> Migrator<'a> {
         } else {
             migration.down(&mut schema)
         }
-        let ops = Op::for_dialect(schema.ops, self.db.dialect());
+        let (ops, versions) = (schema.ops, vec![migration.version()]);
+        self.make(Changes { ops, versions, up, transactional: migration.transactional(), quiet: false }).await
+    }
+
+    /// Make changes, unless another process was faster.
+    pub(super) async fn make(&self, changes: Changes<'_>) -> Result<bool> {
+        let Changes { ops, versions, up, transactional, quiet } = changes;
+        let ops = Op::for_dialect(ops, self.db.dialect());
         // Changes that can't be made at all are better found before anything is done.
         for op in &ops {
-            if let Op::Irreversible(_) = op {
+            if let Op::Impossible(_) = op {
                 op.statements(self.db.dialect())?;
             }
         }
         let rebuilds = self.db.dialect() == Dialect::Sqlite && ops.iter().any(Op::rebuilds);
-        let version: [Value; 1] = [migration.version().into()];
+        let versions: Vec<[Value; 1]> = versions.into_iter().map(|version| [version.into()]).collect();
         let body = |db: Db| {
-            let (ops, version) = (&ops, &version);
+            let (ops, versions) = (&ops, &versions);
             Box::pin(async move {
-                let applied = db.scalar::<i64>("SELECT COUNT(*) FROM schema_migrations WHERE version = ?", version).await? > 0;
+                let applied = db.scalar::<i64>("SELECT COUNT(*) FROM schema_migrations WHERE version = ?", &versions[0]).await? > 0;
                 if applied == up {
                     return Ok(false);
                 }
                 for op in ops {
                     let started = Instant::now();
                     apply(&db, op).await?;
-                    self.report(&format!("   {op} ({:.4}s)", started.elapsed().as_secs_f64()));
+                    if !quiet {
+                        self.report(&format!("   {op} ({:.4}s)", started.elapsed().as_secs_f64()));
+                    }
                 }
                 if rebuilds {
                     check_foreign_keys(&db).await?;
                 }
-                if up {
-                    db.execute("INSERT INTO schema_migrations (version) VALUES (?)", version).await?;
+                let note = if up {
+                    "INSERT INTO schema_migrations (version) VALUES (?)"
                 } else {
-                    db.execute("DELETE FROM schema_migrations WHERE version = ?", version).await?;
+                    "DELETE FROM schema_migrations WHERE version = ?"
+                };
+                for version in versions {
+                    db.execute(note, version).await?;
                 }
                 Ok(true)
             })
@@ -301,7 +343,7 @@ impl<'a> Migrator<'a> {
         if rebuilds && !self.db.in_transaction() {
             return self.db.without_foreign_keys(|db| async move { db.transaction(body).await }).await;
         }
-        if migration.transactional() && self.db.dialect().supports_ddl_transactions() {
+        if transactional && self.db.dialect().supports_ddl_transactions() {
             self.db.transaction(body).await
         } else {
             body(self.db.clone()).await

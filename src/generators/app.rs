@@ -47,6 +47,7 @@ pub(super) const FILES: &[(&str, &str)] = templates![
     "app/src/controllers/pages_controller.rs",
     "app/src/db/migrate/mod.rs",
     "app/src/db/mod.rs",
+    "app/src/db/schema.rs",
     "app/src/db/seeds.rs",
     "app/src/jobs/mod.rs",
     "app/src/lib.rs",
@@ -198,19 +199,22 @@ fn name_of(root: &Path) -> Result<String> {
     Ok(name)
 }
 
-const DATABASES: &[(&str, &str)] = &[
-    ("sqlite", "sqlite"),
-    ("sqlite3", "sqlite"),
-    ("postgresql", "postgresql"),
-    ("postgres", "postgresql"),
-    ("pg", "postgresql"),
-    ("mysql", "mysql"),
-    ("mariadb", "mysql"),
+/// What someone may write, the name that it stands for, and that of its [`Dialect`].
+///
+/// [`Dialect`]: crate::record::Dialect
+const DATABASES: &[(&str, &str, &str)] = &[
+    ("sqlite", "sqlite", "Sqlite"),
+    ("sqlite3", "sqlite", "Sqlite"),
+    ("postgresql", "postgresql", "Postgres"),
+    ("postgres", "postgresql", "Postgres"),
+    ("pg", "postgresql", "Postgres"),
+    ("mysql", "mysql", "MySql"),
+    ("mariadb", "mysql", "MySql"),
 ];
 
 fn write(files: &Files, app: &str, options: &Options) -> Result<()> {
-    let Some((_, database)) = DATABASES.iter().find(|(name, _)| *name == options.database) else {
-        let hint = similar(&options.database, DATABASES.iter().map(|(name, _)| *name)).map(|name| format!(", did you mean {name}?"));
+    let Some((_, database, dialect)) = DATABASES.iter().find(|(name, ..)| *name == options.database) else {
+        let hint = similar(&options.database, DATABASES.iter().map(|(name, ..)| *name)).map(|name| format!(", did you mean {name}?"));
         let hint = hint.unwrap_or_default();
         return Err(Error::msg(format!("there is no database {}{hint} Use sqlite, postgresql or mysql.", options.database)));
     };
@@ -239,6 +243,7 @@ fn write(files: &Files, app: &str, options: &Options) -> Result<()> {
         library,
         title => humanize(&library),
         database,
+        dialect,
         urls => context! { development => url("development"), test => url("test"), production => url("production") },
         noolara => format!("{{ {source}{features} }}"),
         is_api => options.is_api,

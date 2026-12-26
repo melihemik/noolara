@@ -50,7 +50,11 @@ impl Db {
                 result
             }
             Dialect::Sqlite => {
-                let mut statements: Vec<String> = tables.iter().map(|table| format!("DELETE FROM {table}")).collect();
+                // Indexes for full text searches can only forget rows that are still there.
+                let first = self.texts("SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'virtual'").await?;
+                let first: Vec<String> = first.iter().map(|table| dialect.quote_ident(table)).collect();
+                let others = tables.iter().filter(|table| !first.contains(table));
+                let mut statements: Vec<String> = first.iter().chain(others).map(|table| format!("DELETE FROM {table}")).collect();
                 if self.scalar::<i64>("SELECT COUNT(*) FROM sqlite_master WHERE name = 'sqlite_sequence'", &[]).await? > 0 {
                     statements.push("DELETE FROM sqlite_sequence".into());
                 }
@@ -136,6 +140,30 @@ pub(crate) fn name_of(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn emptying_tables() {
+        let db = Db::memory().await.unwrap();
+        db.execute_batch(
+            "CREATE TABLE schema_migrations (version TEXT); INSERT INTO schema_migrations VALUES ('1');
+             CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT);
+             CREATE VIRTUAL TABLE words USING fts5(title, content='posts', content_rowid='id');
+             CREATE TRIGGER posts_words AFTER INSERT ON posts BEGIN INSERT INTO words (rowid, title) VALUES (new.id, new.title); END;
+             INSERT INTO posts (title) VALUES ('one'), ('two')",
+        )
+        .await
+        .unwrap();
+        let found = async |word: &str| {
+            let sql = "SELECT rowid FROM words WHERE words MATCH ?";
+            db.fetch_all(sql, &[word.into()]).await.unwrap().into_iter().map(|row| row.first().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(db.tables().await.unwrap(), ["posts", "schema_migrations", "words"], "and not where the words are kept");
+        assert_eq!(found("two").await, ["2"]);
+        db.truncate_all().await.unwrap();
+        db.execute("INSERT INTO posts (title) VALUES ('new')", &[]).await.unwrap();
+        assert_eq!((found("one").await, found("two").await, found("new").await), (vec![], vec![], vec!["1".to_string()]));
+        assert_eq!(db.scalar::<i64>("SELECT COUNT(*) FROM schema_migrations", &[]).await.unwrap(), 1);
+    }
 
     #[test]
     fn names() {

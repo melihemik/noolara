@@ -22,7 +22,8 @@ cargo run -- db:migrate
 |---|---|
 | `src/routes.rs` | which address leads to which action |
 | `src/controllers`, `src/models` | what the actions do, and the records in the database |
-| `src/db/migrate`, `src/db/seeds.rs` | the tables, and what is in them from the start |
+| `src/db/migrate`, `src/db/schema.rs` | the changes to the tables, and how they look after all of them |
+| `src/db/seeds.rs` | what is in the tables from the start |
 | `src/jobs`, `src/mailers`, `src/channels`, `src/tasks` | work in the background, mails, live updates, commands |
 <% if not is_api %>
 | `app/views`, `app/assets`, `app/javascript` | templates, styles and pictures, scripts |

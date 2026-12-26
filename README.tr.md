@@ -66,7 +66,7 @@ bulacağınızı kendi README'si anlatır.
 | Routes | `resources`, `resource`, `namespace`, `scope`, iç içe ve kısaltılmış rotalar, kısıtlar, alt alan adları, yönlendirmeler, her rota için bir yol fonksiyonu | `routing` |
 | Action Controller | `before_action`, `around_action`, `after_action`, `rescue_from`, güçlü parametreler, oturumlar, flash, çerezler, `respond_to`, ETag'ler, akışlar, sunucudan gelen olaylar (SSE), `rate_limit`, `allow_browser`, HTTP kimlik doğrulaması | `controller` |
 | Active Record | Her türden ilişki, sorgular, doğrulamalar, geri çağrılar, değişiklik takibi, enum'lar, normalleştirme, şifreleme, tek tabloda kalıtım, iyimser ve kötümser kilitler, iç içe kayıtlar, sayaçlar, imzalı kimlikler, okuma kopyaları, birden çok veritabanı | `record` |
-| Migrations | SQLite, PostgreSQL ve MySQL için aynı migration'lar; geri almak için ayrıca kod yazılmaz | `record` |
+| Migrations, `db/schema.rb` | SQLite, PostgreSQL ve MySQL için aynı migration'lar; geri almak için ayrıca kod yazılmaz. Sonuç `src/db/schema.rs` dosyasındadır, yeni veritabanları ondan kurulur | `record::migration` |
 | Action View | Yerleşimler, parçalar, koleksiyonlar, `form_with`; bağlantı, dosya, sayı, tarih ve metin yardımcıları; önbelleğe alınan parçalar, varyantlar, dile göre şablonlar | `view` |
 | Hotwire, import maps | Frame'leri ve stream'leriyle Turbo, Stimulus, paketleyici istemeyen `importmap`, kurulabilir uygulama (PWA) dosyaları | `view` |
 | Active Job, Solid Queue | Kuyruklar, öncelikler, yeniden denemeler, ileri tarihli ve yinelenen işler, aynı anda çalışanlara sınır, kaldığı yerden süren uzun işler | `jobs` |
@@ -92,8 +92,8 @@ Rails'i biliyorsanız, şunlar farklıdır:
 - Şablonlar [Jinja](https://docs.rs/minijinja) diliyle yazılır.
 - Rust'ta bulunmadığı için konsol yoktur. `noolara dbconsole` veritabanını açar,
   `noolara generate task` size özel komutlar yazar.
-- Olmayanlar ya da henüz olmayanlar: `db/schema.rb`, delegated types, gerçek tarayıcıda sistem
-  testleri, PDF ve video önizlemeleri, engine'ler.
+- Olmayanlar ya da henüz olmayanlar: delegated types, gerçek tarayıcıda sistem testleri, PDF ve
+  video önizlemeleri, engine'ler.
 
 ## Kısa bir tur
 
@@ -369,7 +369,7 @@ Crate'in özellikleri `Cargo.toml` içinde seçilir:
 | | |
 |---|---|
 | Uygulama | `server` `routes` `about` `generate` `destroy` `stats` `notes` `time:zones` `cache:clear` `tmp:clear` `help` |
-| Veritabanı | `db:prepare` `db:migrate` `db:migrate:status` `db:migrate:up` `db:migrate:down` `db:migrate:redo` `db:migrate:reset` `db:rollback` `db:forward` `db:version` `db:abort_if_pending_migrations` `db:create` `db:drop` `db:setup` `db:reset` `db:seed` `db:seed:replant` `db:truncate_all` `db:fixtures:load` `db:encryption:init` `dbconsole` |
+| Veritabanı | `db:prepare` `db:migrate` `db:migrate:status` `db:migrate:up` `db:migrate:down` `db:migrate:redo` `db:migrate:reset` `db:rollback` `db:forward` `db:schema:dump` `db:schema:load` `db:version` `db:abort_if_pending_migrations` `db:create` `db:drop` `db:setup` `db:reset` `db:seed` `db:seed:replant` `db:truncate_all` `db:fixtures:load` `db:encryption:init` `dbconsole` |
 | İşler, e-postalar, dosyalar | `jobs:work` `jobs:stats` `jobs:failed` `jobs:retry` `jobs:discard` `jobs:clear` `mailbox:receive` `storage:purge_unattached` |
 | Gizli bilgiler | `credentials:edit` `credentials:show` `credentials:fetch` `secret` |
 | Üreticiler | `scaffold` `scaffold_controller` `resource` `model` `migration` `controller` `authentication` `rich_text` `mailer` `mailbox` `job` `channel` `stimulus` `task` `integration_test` |

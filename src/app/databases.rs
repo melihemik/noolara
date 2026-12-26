@@ -2,7 +2,7 @@
 
 use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::record::{Db, Migration, Migrator};
+use crate::record::{Db, Migration, Migrator, Schema};
 use crate::support::similar;
 use chrono::Duration;
 use std::collections::BTreeMap;
@@ -10,8 +10,22 @@ use std::collections::BTreeMap;
 /// What the main one is called where there has to be a name.
 pub(crate) const PRIMARY: &str = "primary";
 
-/// The migrations of an application, by the name of the database.
-pub(crate) type Migrations = BTreeMap<String, Vec<Box<dyn Migration>>>;
+/// How an application makes the tables of a database.
+#[derive(Default)]
+pub(crate) struct Migrations {
+    pub all: Vec<Box<dyn Migration>>,
+    /// What they lead to, for new databases.
+    pub schema: Option<Schema>,
+}
+
+impl Migrations {
+    pub fn is_empty(&self) -> bool {
+        self.all.is_empty() && self.schema.is_none()
+    }
+}
+
+/// Those of all databases, by their names.
+pub(crate) type AllMigrations = BTreeMap<String, Migrations>;
 
 #[derive(Default)]
 pub(crate) struct Databases {
@@ -88,7 +102,7 @@ impl Databases {
 
 /// A migrator for the database of this name, with the migrations of the application and those of
 /// the framework that it needs.
-pub(crate) fn migrator<'a>(config: &Config, name: &str, db: &'a Db, own: &'a Migrations) -> Migrator<'a> {
+pub(crate) fn migrator<'a>(config: &Config, name: &str, db: &'a Db, own: &'a AllMigrations) -> Migrator<'a> {
     let of_framework = [
         (None, crate::storage::migrations()),
         (None, crate::rich_text::migrations()),
@@ -97,7 +111,11 @@ pub(crate) fn migrator<'a>(config: &Config, name: &str, db: &'a Db, own: &'a Mig
         (config.cable.database.as_deref(), crate::cable::migrations()),
         (config.cache.database.as_deref(), crate::cache::migrations()),
     ];
-    let needed = of_framework.into_iter().filter(|(used_by, _)| name == PRIMARY || *used_by == Some(name));
-    let own = own.get(name).into_iter().flatten().map(|migration| migration.as_ref());
-    Migrator::from_refs(db, own.chain(needed.flat_map(|(_, migrations)| migrations.iter().copied())).collect())
+    let needed = of_framework.iter().filter(|(used_by, _)| name == PRIMARY || *used_by == Some(name));
+    let own = own.get(name);
+    let all = own.into_iter().flat_map(|own| &own.all).map(|migration| migration.as_ref());
+    let all = all.chain(needed.flat_map(|(_, migrations)| migrations.iter().copied())).collect();
+    // There may be more of them, from times with other settings.
+    let of_framework = of_framework.iter().flat_map(|(_, migrations)| migrations.iter().copied()).collect();
+    Migrator::from_refs(db, all).with_framework(of_framework).with_schema_of(own.and_then(|own| own.schema.as_ref()))
 }

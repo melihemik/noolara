@@ -66,7 +66,7 @@ tells where to find what.
 | Routes | `resources`, `resource`, `namespace`, `scope`, nested and shallow ones, constraints, subdomains, redirects, a path helper for each | `routing` |
 | Action Controller | `before_action`, `around_action`, `after_action`, `rescue_from`, strong parameters, sessions, flash, cookies, `respond_to`, ETags, streams, server-sent events, `rate_limit`, `allow_browser`, HTTP authentication | `controller` |
 | Active Record | Associations of all kinds, queries, validations, callbacks, dirty tracking, enums, normalization, encryption, single table inheritance, optimistic and pessimistic locks, nested attributes, counter caches, signed ids, read replicas, several databases | `record` |
-| Migrations | The same ones for SQLite, PostgreSQL and MySQL, which can be undone without extra code | `record` |
+| Migrations, `db/schema.rb` | The same ones for SQLite, PostgreSQL and MySQL, which can be undone without extra code; `src/db/schema.rs` has the result, and makes new databases | `record::migration` |
 | Action View | Layouts, partials, collections, `form_with`, helpers for links, assets, numbers, dates and texts, cached fragments, variants, templates in several languages | `view` |
 | Hotwire, import maps | Turbo with frames and streams, Stimulus, `importmap` without a bundler, files for an installable app (PWA) | `view` |
 | Active Job, Solid Queue | Queues, priorities, retries, jobs for later, recurring jobs, limits on what runs at the same time, long jobs that go on where they stopped | `jobs` |
@@ -92,8 +92,8 @@ If you know Rails, this is different:
 - Templates are written in the language of [Jinja](https://docs.rs/minijinja).
 - There is no console, since Rust has none. `noolara dbconsole` opens the database, and
   `noolara generate task` writes commands of your own.
-- Not there, or not yet: `db/schema.rb`, delegated types, system tests in a real browser, previews
-  of PDFs and videos, engines.
+- Not there, or not yet: delegated types, system tests in a real browser, previews of PDFs and
+  videos, engines.
 
 ## A tour
 
@@ -370,7 +370,7 @@ The features of the crate are chosen in `Cargo.toml`:
 | | |
 |---|---|
 | Application | `server` `routes` `about` `generate` `destroy` `stats` `notes` `time:zones` `cache:clear` `tmp:clear` `help` |
-| Database | `db:prepare` `db:migrate` `db:migrate:status` `db:migrate:up` `db:migrate:down` `db:migrate:redo` `db:migrate:reset` `db:rollback` `db:forward` `db:version` `db:abort_if_pending_migrations` `db:create` `db:drop` `db:setup` `db:reset` `db:seed` `db:seed:replant` `db:truncate_all` `db:fixtures:load` `db:encryption:init` `dbconsole` |
+| Database | `db:prepare` `db:migrate` `db:migrate:status` `db:migrate:up` `db:migrate:down` `db:migrate:redo` `db:migrate:reset` `db:rollback` `db:forward` `db:schema:dump` `db:schema:load` `db:version` `db:abort_if_pending_migrations` `db:create` `db:drop` `db:setup` `db:reset` `db:seed` `db:seed:replant` `db:truncate_all` `db:fixtures:load` `db:encryption:init` `dbconsole` |
 | Jobs, mails, files | `jobs:work` `jobs:stats` `jobs:failed` `jobs:retry` `jobs:discard` `jobs:clear` `mailbox:receive` `storage:purge_unattached` |
 | Secrets | `credentials:edit` `credentials:show` `credentials:fetch` `secret` |
 | Generators | `scaffold` `scaffold_controller` `resource` `model` `migration` `controller` `authentication` `rich_text` `mailer` `mailbox` `job` `channel` `stimulus` `task` `integration_test` |

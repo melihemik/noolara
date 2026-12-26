@@ -160,6 +160,14 @@ static COMMANDS: &[(&str, &[Command])] = &[
                 Run::App(|app, args| Box::pin(database::forward(app, args)))
             })
             .options(ANOTHER),
+            Command::new("db:schema:dump", "", "Write down how the tables look, as src/db/schema.rs", {
+                Run::App(|app, args| Box::pin(database::dump_schema(app, args)))
+            })
+            .options(ONLY),
+            Command::new("db:schema:load", "", "Make the tables of an empty database from src/db/schema.rs", {
+                Run::App(|app, args| Box::pin(database::load_schema(app, args)))
+            })
+            .options(ONLY),
             Command::new("db:version", "", "Show the version of the last migration", {
                 Run::App(|app, args| Box::pin(database::version(app, args)))
             })

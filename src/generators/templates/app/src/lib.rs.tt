@@ -16,6 +16,7 @@ pub fn application(config: Config) -> Application {
     Application::with_config(config)
         .routes(routes::draw)
         .migrations(db::migrate::all())
+        .schema(db::schema::define)
         .seeds(db::seeds::run)
         .include(jobs::register)
         .include(mailers::register)
