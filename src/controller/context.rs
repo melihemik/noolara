@@ -304,7 +304,7 @@ impl Context {
 
     pub fn session_remove(&self, key: &str) -> Option<Value> {
         let mut s = self.state();
-        let removed = s.session.remove(key);
+        let removed = s.session.shift_remove(key);
         s.session_changed |= removed.is_some();
         removed
     }

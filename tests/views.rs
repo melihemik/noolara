@@ -1019,18 +1019,18 @@ async fn scripts() {
         map["imports"].as_object().unwrap().iter().map(|(name, url)| (name.as_str(), url.as_str().unwrap())).collect();
     let names: Vec<&str> = modules.iter().map(|(name, _)| *name).collect();
     let expected = [
+        "@hotwired/turbo-rails",
+        "@hotwired/turbo",
         "@hotwired/stimulus",
         "@hotwired/stimulus-loading",
-        "@hotwired/turbo",
-        "@hotwired/turbo-rails",
         "@rails/actioncable",
-        "@rails/actiontext",
         "@rails/activestorage",
-        "application",
-        "chart.js",
-        "controllers",
-        "controllers/hello_controller",
         "trix",
+        "@rails/actiontext",
+        "application",
+        "controllers/hello_controller",
+        "controllers",
+        "chart.js",
     ];
     assert_eq!(names, expected);
     assert!(lines.contains(&format!("<script type=\"module\" nonce=\"{nonce}\">import \"application\"</script>").as_str()));

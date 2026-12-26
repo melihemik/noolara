@@ -185,7 +185,7 @@ impl Params {
     }
 
     pub fn remove(&mut self, key: &str) -> Option<Value> {
-        self.values.remove(key)
+        self.values.shift_remove(key)
     }
 
     /// Deep merge `other` into `self` (other wins on conflicts).

@@ -230,7 +230,7 @@ pub(super) fn details_of(attachment: &Element) -> Map<String, Json> {
 /// place in the text and not to the attachment.
 pub(super) fn for_editor(mut details: Map<String, Json>) -> String {
     let looks: Map<String, Json> =
-        ["presentation", "caption"].iter().filter_map(|name| details.remove(*name).map(|value| (name.to_string(), value))).collect();
+        ["presentation", "caption"].iter().filter_map(|name| details.shift_remove(*name).map(|value| (name.to_string(), value))).collect();
     // The editor's sanitizer drops attributes with tags.
     let json = |values: Map<String, Json>| Json::Object(values).to_string().replace('<', "\\u003c").replace('>', "\\u003e");
     let mut figure = Element::new("figure");
@@ -278,8 +278,8 @@ mod tests {
     fn what_the_editor_gets() {
         let html = format!("<{TAG} content-type=\"image\" url=\"/a?b&amp;c\" width=\"20\" height=\"x\" caption=\"&lt;b&gt;\"></{TAG}>");
         let attachment = all(parse(&html)).remove(0);
-        let expected = "<figure data-trix-attachment=\"{&quot;contentType&quot;:&quot;image&quot;,&quot;height&quot;:null,\
-                        &quot;url&quot;:&quot;/a?b&amp;c&quot;,&quot;width&quot;:20}\" \
+        let expected = "<figure data-trix-attachment=\"{&quot;contentType&quot;:&quot;image&quot;,\
+                        &quot;url&quot;:&quot;/a?b&amp;c&quot;,&quot;width&quot;:20,&quot;height&quot;:null}\" \
                         data-trix-attributes=\"{&quot;caption&quot;:&quot;\\u003cb\\u003e&quot;}\"></figure>";
         assert_eq!(for_editor(details_of(&attachment)), expected);
         assert_eq!(stored(expected, Origin::Outside), html.replace(" height=\"x\"", ""));

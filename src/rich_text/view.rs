@@ -156,7 +156,7 @@ impl<'a> Renderer<'a> {
         let mut details = details_of(attachment);
         let is_harmful = |name: &str| details.get(name).and_then(Json::as_str).is_some_and(|url| !is_harmless_url(url, name == "url"));
         let harmful: Vec<&str> = ["url", "href"].into_iter().filter(|name| is_harmful(name)).collect();
-        harmful.into_iter().for_each(|name| drop(details.remove(name)));
+        harmful.into_iter().for_each(|name| drop(details.shift_remove(name)));
         if let Some(key) = Key::of(attachment) {
             details.insert("sgid".into(), signed(&key)?.into());
         }
@@ -172,7 +172,7 @@ impl<'a> Renderer<'a> {
             }
             What::Image(_) => {}
             What::Missing => {
-                details.remove("url");
+                details.shift_remove("url");
                 details.insert("content".into(), self.attachment(attachment, false)?.into());
             }
             What::Unknown => return Err(not_loaded()),

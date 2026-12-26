@@ -45,7 +45,8 @@ bytes = "1"
 multer = "3"
 
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Nested fields of forms are saved in the order that they have on the page.
+serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9"
 toml = "0.8"
 form_urlencoded = "1"

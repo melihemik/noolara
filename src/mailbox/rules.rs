@@ -168,8 +168,8 @@ mod tests {
             ("support", "support2@example.com", None),
             ("reply+:token@example.com", "reply+Abc123@example.com", Some(r#"{"token":"Abc123"}"#)),
             ("reply+:token@example.com", "reply+@example.com", None),
-            (":kind-:id", "posts-12-7@example.com", Some(r#"{"id":"12-7","kind":"posts"}"#)),
-            (":user@:tenant.example.com", "ada@acme.example.com", Some(r#"{"tenant":"acme","user":"ada"}"#)),
+            (":kind-:id", "posts-12-7@example.com", Some(r#"{"kind":"posts","id":"12-7"}"#)),
+            (":user@:tenant.example.com", "ada@acme.example.com", Some(r#"{"user":"ada","tenant":"acme"}"#)),
             ("*@replies.example.com", "a.b@replies.example.com", Some("{}")),
             ("sales*", "sales-eu@example.com", Some("{}")),
             ("*", "", Some("{}")),
@@ -183,7 +183,7 @@ mod tests {
         assert_eq!(found(["help", "support"], "support@example.com").as_deref(), Some("{}"));
         assert_eq!(found(vec!["help".to_string()], "support@example.com"), None);
         let pattern = || Regex::new(r"^(?<name>\w+)\+(?<id>\d+)@").unwrap();
-        assert_eq!(found(pattern(), "ada+7@example.com").as_deref(), Some(r#"{"id":"7","name":"ada"}"#));
+        assert_eq!(found(pattern(), "ada+7@example.com").as_deref(), Some(r#"{"name":"ada","id":"7"}"#));
         assert_eq!(found(pattern(), "ada@example.com"), None);
         assert_eq!(found(when(|mail| mail.to().len() == 2), "ada@example.com").as_deref(), Some("{}"));
     }

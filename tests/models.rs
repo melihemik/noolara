@@ -420,6 +420,13 @@ async fn records_saved_together() {
     let foreign = json!({ "articles_attributes": [{ "id": 12345, "title": "Not hers" }] });
     assert!(matches!(ada.update(&db, &Params::from_value(foreign)).await, Err(Error::RecordNotFound(_))));
 
+    // Records are created in the order of the form, whatever the numbers of its fields are.
+    let form: String = (0..12).map(|i| format!("&articles_attributes[{}][title]=Part {i}", 12 - i)).collect();
+    let mut grace = Author { name: "Grace".into(), ..Default::default() };
+    grace.update(&db, &Params::parse_query(&form)).await.unwrap();
+    let parts: Vec<String> = grace.articles().order("id").pluck(&db, "title").await.unwrap();
+    assert_eq!(parts, (0..12).map(|i| format!("Part {i}")).collect::<Vec<_>>());
+
     // A new `has_one` takes the place of the old one.
     let mut ada = Author::find(&db, ada.id.unwrap()).await.unwrap();
     ada.profile = Profile { bio: "Programmer".into(), ..Default::default() }.into();

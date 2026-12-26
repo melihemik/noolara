@@ -349,7 +349,7 @@ async fn events() {
     };
     let ((), events) = client.capture_events("process.mailbox", work).await;
     let told: Vec<_> = events.iter().map(|event| (event.payload.to_string(), event.error.as_deref())).collect();
-    let payload = |id: i64, status: &str| json!({ "id": id, "mailbox": "NotesMailbox", "status": status }).to_string();
+    let payload = |id: i64, status: &str| json!({ "mailbox": "NotesMailbox", "id": id, "status": status }).to_string();
     assert_eq!(told, [(payload(1, "delivered"), None), (payload(2, "failed"), Some("NotesMailbox failed: no"))]);
 }
 
