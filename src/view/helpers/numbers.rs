@@ -39,7 +39,7 @@ fn write(
     write: impl FnOnce(&RenderState, Number, &NumberFormat) -> String,
 ) -> Result<Value, Error> {
     let page = RenderState::of(state)?;
-    let mut format = page.services.i18n.number_format(&page.locale, style);
+    let mut format = page.i18n().number_format(&page.locale, style);
     change(&mut format);
     format.delimiter = kwargs.get::<Option<String>>("delimiter")?.unwrap_or(format.delimiter);
     format.separator = kwargs.get::<Option<String>>("separator")?.unwrap_or(format.separator);
@@ -90,13 +90,13 @@ fn to_percentage(state: &State, value: Value, precision: Option<usize>, kwargs: 
 
 /// `number_to_human_size(1234567)`: "1.18 MB"
 fn to_human_size(state: &State, value: Value, kwargs: Kwargs) -> Result<Value, Error> {
-    let size = |page: &RenderState, number, format: &NumberFormat| page.services.i18n.number_to_human_size(&page.locale, number, format);
+    let size = |page: &RenderState, number, format: &NumberFormat| page.i18n().number_to_human_size(&page.locale, number, format);
     write(state, &value, "human", &kwargs, |_| {}, size)
 }
 
 /// `number_to_human(1234567)`: "1.23 Million"
 fn to_human(state: &State, value: Value, kwargs: Kwargs) -> Result<Value, Error> {
-    let words = |page: &RenderState, number, format: &NumberFormat| page.services.i18n.number_to_human(&page.locale, number, format);
+    let words = |page: &RenderState, number, format: &NumberFormat| page.i18n().number_to_human(&page.locale, number, format);
     write(state, &value, "human", &kwargs, |_| {}, words)
 }
 

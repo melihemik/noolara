@@ -10,7 +10,7 @@ use crate::config::Config;
 use crate::controller::Context;
 use crate::error::{Error, Result};
 use crate::http::Format;
-use crate::i18n::I18n;
+use crate::i18n::{I18n, Translations};
 use crate::monitoring;
 use crate::rich_text::{self, TextValue, as_json};
 use crate::routing::RouteTable;
@@ -153,7 +153,11 @@ impl RenderState {
 
     /// Translate with the language of the page.
     pub fn translate(&self, key: &str, vars: &[(&str, &str)]) -> String {
-        self.services.i18n.t(&self.locale, key, vars)
+        self.i18n().t(&self.locale, key, vars)
+    }
+
+    pub fn i18n(&self) -> &I18n {
+        &self.templates.i18n
     }
 
     /// How templates tell their helpers which page they belong to.
@@ -224,7 +228,7 @@ pub struct Page {
 /// What helpers work with.
 pub(crate) struct Services {
     pub routes: Arc<RouteTable>,
-    pub i18n: Arc<I18n>,
+    pub translations: Arc<Translations>,
     pub assets: Arc<Assets>,
     pub import_map: ImportMap,
     /// Kept parts of pages.
@@ -241,9 +245,10 @@ pub(crate) struct Services {
     pub extensions: Vec<Extension>,
 }
 
-/// The templates as they are now.
+/// The templates and translations as they are now.
 pub(crate) struct Templates {
     pub environment: Environment<'static>,
+    i18n: Arc<I18n>,
     dir: PathBuf,
     reload: bool,
     /// All files: `posts/show.html`.
@@ -271,7 +276,8 @@ impl Templates {
         }
         let mut files = BTreeSet::new();
         list_files(dir, "", &mut files);
-        Templates { environment, dir: dir.to_path_buf(), reload, files, version: OnceLock::new() }
+        let i18n = services.translations.get();
+        Templates { environment, i18n, dir: dir.to_path_buf(), reload, files, version: OnceLock::new() }
     }
 
     /// The file of a template. `about` is `about.tr+phone.html`, `about.tr.html`,
@@ -310,10 +316,10 @@ impl Templates {
         extensions
     }
 
-    /// Changes whenever a template does.
+    /// Changes whenever a template or a translation does.
     pub fn version(&self) -> &str {
         self.version.get_or_init(|| {
-            let mut all = String::new();
+            let mut all = self.i18n.fingerprint().to_string();
             for file in &self.files {
                 let path = self.dir.join(file);
                 let version = if self.reload { modified(&path) } else { std::fs::read(&path).map(sha256_hex).unwrap_or_default() };
@@ -365,8 +371,8 @@ impl ViewEngine {
         if self.reload { new() } else { self.templates.get_or_init(new).clone() }
     }
 
-    /// Changes whenever a template does, so that pages which browsers have kept can be told apart
-    /// from those that look different now.
+    /// Changes whenever a template or a translation does, so that pages which browsers have kept can
+    /// be told apart from those that look different now.
     pub fn version(&self) -> String {
         self.templates().version().to_string()
     }

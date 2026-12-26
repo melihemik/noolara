@@ -86,7 +86,7 @@ impl Choices {
     /// (Sunday is 0).
     pub fn of_weekdays(page: &RenderState, kwargs: &Kwargs) -> Result<Self, Error> {
         let start = kwargs.get::<Option<usize>>("start")?.unwrap_or(1);
-        let names = page.services.i18n.lookup_value(&page.locale, "date.day_names").and_then(|names| names.as_array());
+        let names = page.i18n().lookup_value(&page.locale, "date.day_names").and_then(|names| names.as_array());
         let name = |day: usize| names.and_then(|names| names.get(day)?.as_str()).unwrap_or_default().to_string();
         let days = (0..7).map(|i| (start + i) % 7).map(|day| Choice::One(name(day).into(), day.into(), Attributes::default()));
         Ok(Choices::List(days.collect()))

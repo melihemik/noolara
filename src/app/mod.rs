@@ -49,7 +49,7 @@ use crate::controller::Context;
 use crate::error::{Error, Result};
 use crate::http::Response;
 use crate::http::network::TrustedProxies;
-use crate::i18n::I18n;
+use crate::i18n::{I18n, Translations};
 use crate::monitoring::Watchers;
 use crate::record::{Db, Migration, Migrator};
 use crate::routing::{BoxFuture, Handler, RouteTable};
@@ -90,7 +90,7 @@ pub(crate) struct AppInner {
     routes: Arc<RouteTable>,
     views: ViewEngine,
     assets: Arc<Assets>,
-    i18n: Arc<I18n>,
+    translations: Arc<Translations>,
     cache: Cache,
     /// Counts for rate limits.
     limits: Cache,
@@ -167,8 +167,9 @@ impl App {
         &self.0.assets
     }
 
-    pub fn i18n(&self) -> &I18n {
-        &self.0.i18n
+    /// The [translations](crate::i18n) as they are now.
+    pub fn i18n(&self) -> Arc<I18n> {
+        self.0.translations.get()
     }
 
     /// The [cache](crate::cache).
@@ -347,7 +348,9 @@ impl App {
 
     /// What requests and jobs start with.
     pub(crate) fn surroundings(&self) -> current::Surroundings {
-        current::Surroundings { app: Some(self.clone()), i18n: self.0.i18n.clone(), region: self.region(), ..Default::default() }
+        // If there is a mistake in one of the files, `respond` shows it.
+        self.0.translations.refresh().ok();
+        current::Surroundings { app: Some(self.clone()), i18n: self.i18n(), region: self.region(), ..Default::default() }
     }
 
     /// The language and time zone of those who haven't chosen any.

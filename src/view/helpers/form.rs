@@ -398,7 +398,7 @@ impl FormBuilder {
     /// The text for an attribute: `helpers.label.post.title`, `activerecord.attributes.post.title`
     /// or "Title".
     fn text_for(&self, page: &RenderState, kind: &str, attribute: &str) -> String {
-        let (i18n, locale) = (&page.services.i18n, &page.locale);
+        let (i18n, locale) = (page.i18n(), &page.locale);
         let model = (!self.model.is_empty()).then_some(self.model.as_str());
         let keys: Vec<String> = model.iter().map(|model| format!("helpers.{kind}.{model}.{attribute}")).collect();
         i18n.first_of(locale, &keys, &[]).unwrap_or_else(|| i18n.human_attribute_name(locale, model, attribute))
@@ -424,7 +424,7 @@ impl FormBuilder {
     /// The name of one value: `activerecord.attributes.post.status.draft`, or "Draft".
     fn text_for_value(&self, page: &RenderState, attribute: &str, value: &Value) -> String {
         let keys = ["helpers.label", "activerecord.attributes"].map(|scope| format!("{scope}.{}.{attribute}.{value}", self.model));
-        page.services.i18n.first_of(&page.locale, &keys, &[]).unwrap_or_else(|| humanize(&value.to_string()))
+        page.i18n().first_of(&page.locale, &keys, &[]).unwrap_or_else(|| humanize(&value.to_string()))
     }
 
     fn input(&self, page: &RenderState, kind: &str, args: &[Value]) -> Result<Value, Error> {
@@ -551,7 +551,7 @@ impl FormBuilder {
 
     /// "Create Post", or `helpers.submit.post.create`.
     fn submit_text(&self, page: &RenderState) -> String {
-        let (i18n, locale) = (&page.services.i18n, &page.locale);
+        let (i18n, locale) = (page.i18n(), &page.locale);
         let action = match () {
             _ if self.object.is_undefined() => "submit",
             _ if is_saved(&self.object) => "update",
@@ -673,7 +673,7 @@ impl FormBuilder {
         if self.errors.is_empty() {
             return Ok(safe(""));
         }
-        let (i18n, locale) = (&page.services.i18n, &page.locale);
+        let (i18n, locale) = (page.i18n(), &page.locale);
         let mut model = i18n.human_model_name(locale, &self.model, 1);
         if locale.starts_with("en") {
             // It is in the middle of the sentence.

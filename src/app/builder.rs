@@ -9,7 +9,7 @@ use crate::controller::Context;
 use crate::error::{Error, Result};
 use crate::http::Response;
 use crate::http::network::TrustedProxies;
-use crate::i18n::I18n;
+use crate::i18n::{self, I18n, Translations};
 use crate::mailer::Mail;
 use crate::monitoring::{self, ErrorReport, Event, Watchers};
 use crate::record::{Db, Migration, Migrator};
@@ -34,7 +34,7 @@ pub struct Application {
     middleware: Vec<Middleware>,
     extensions: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
     initializers: Vec<Box<dyn FnOnce(&App) + Send>>,
-    i18n_setup: Vec<Box<dyn FnOnce(&mut I18n) + Send>>,
+    i18n_setup: Vec<i18n::Setup>,
     helpers: Vec<Extension>,
     jobs: crate::jobs::JobRegistry,
     recurring: Vec<crate::jobs::Recurring>,
@@ -152,8 +152,9 @@ impl Application {
         self
     }
 
-    /// Add translations in code.
-    pub fn i18n(mut self, f: impl FnOnce(&mut I18n) + Send + 'static) -> Self {
+    /// Add translations in code. The closure runs again when a file in `config/locales` has changed
+    /// and `views.reload` is on, as it is in development.
+    pub fn i18n(mut self, f: impl Fn(&mut I18n) + Send + Sync + 'static) -> Self {
         self.i18n_setup.push(Box::new(f));
         self
     }
@@ -485,17 +486,7 @@ impl Application {
             return Err(Error::Config("cable.adapter = \"database\" needs a database: set database.url".into()));
         }
 
-        let mut i18n = I18n::new(&config.i18n.default_locale);
-        i18n.set_available_locales(config.i18n.available_locales.clone());
-        let locales_dir = config.path("config/locales");
-        if locales_dir.is_dir() {
-            i18n.load_dir(&locales_dir)?;
-        }
-        for setup in self.i18n_setup {
-            setup(&mut i18n);
-        }
-        let i18n = Arc::new(i18n);
-
+        let translations = Arc::new(Translations::new(&config, self.i18n_setup)?);
         let assets = Arc::new(Assets::new(&config));
         let cache = Cache::configured(&config, databases.get(config.cache.database.as_deref()).ok(), &self.caches)?;
         let kept = cache.or_memory();
@@ -504,7 +495,7 @@ impl Application {
         let rich_text = Arc::new(self.rich_text);
         let services = Services {
             routes: routes.clone(),
-            i18n: i18n.clone(),
+            translations: translations.clone(),
             assets: assets.clone(),
             import_map: ImportMap::new(&config)?,
             fragments: cache.fragments(),
@@ -535,7 +526,7 @@ impl Application {
             routes,
             views,
             assets,
-            i18n,
+            translations,
             cache,
             limits: kept.with_namespace("rate-limit"),
             sessions,

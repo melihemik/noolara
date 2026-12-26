@@ -69,7 +69,7 @@ mod tests {
     use super::*;
     use crate::config::{Config, Environment};
     use crate::controller::Context;
-    use crate::i18n::I18n;
+    use crate::i18n::Translations;
     use std::path::Path;
     use std::sync::Arc;
 
@@ -83,7 +83,7 @@ mod tests {
         config.assets.paths = vec!["assets".into()];
         let services = Services {
             routes: Arc::new(r.build().unwrap()),
-            i18n: Arc::new(I18n::new("en")),
+            translations: Arc::new(Translations::new(&config, Vec::new()).unwrap()),
             assets: Arc::new(crate::app::Assets::new(&config)),
             import_map: crate::app::ImportMap::new(&config).unwrap(),
             fragments: Some(Arc::default()),

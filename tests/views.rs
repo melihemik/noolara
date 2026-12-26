@@ -782,7 +782,40 @@ fn turkish(app: Application) -> Application {
             "hello_html": "<b>Merhaba</b> %{name}", "steps": ["Bir", "İki"], "count": { "one": "%{count} yazı", "other": "%{count} yazı var" },
         },
     });
-    app.configure(|config| config.i18n.default_locale = "tr".into()).i18n(|i18n| i18n.add_translations("tr", texts))
+    app.configure(|config| config.i18n.default_locale = "tr".into()).i18n(move |i18n| i18n.add_translations("tr", texts.clone()))
+}
+
+#[tokio::test]
+async fn translations_that_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |file: &str, text: &str| {
+        let path = dir.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("app/views/posts/index.html", "{{ t('.title') }}: {{ hello }}");
+    write("config/locales/en.yml", "en: { hello: Hi, posts: { index: { title: Posts } } }");
+    let mut config = Config::defaults(Environment::Development);
+    (config.root, config.database.url) = (dir.path().into(), String::new());
+    let routes = |r: &mut Router| {
+        r.get("/posts", |c: Context| async move {
+            c.fresh_when(&"always the same")?;
+            c.render("posts/index", context! { hello => c.t("hello") })
+        });
+    };
+    let client = TestClient::build(Application::with_config(config).routes(routes)).await.unwrap();
+    let first = client.get("/posts").await.assert_ok();
+    assert_eq!(first.body, "Posts: Hi");
+
+    let again = || client.request(Request::new("GET", "/posts").with_header("if-none-match", first.header("etag").unwrap()));
+    again().await.assert_status(304);
+    write("config/locales/en.yml", "en: { hello: Good morning, posts: { index: { title: Articles } } }");
+    assert_eq!(again().await.assert_ok().body, "Articles: Good morning");
+
+    write("config/locales/tr.yml", "tr: { hello: ");
+    client.get("/posts").await.assert_status(500).assert_contains("config/locales/tr.yml: ");
+    write("config/locales/tr.yml", "tr: { hello: Merhaba }");
+    client.get("/posts").await.assert_ok();
 }
 
 #[tokio::test]

@@ -70,7 +70,7 @@ impl Moment {
 }
 
 fn write(page: &RenderState, moment: Moment, format: Option<&str>) -> String {
-    let (i18n, locale, time) = (&page.services.i18n, &page.locale, moment.in_zone(page.zone));
+    let (i18n, locale, time) = (page.i18n(), &page.locale, moment.in_zone(page.zone));
     match (moment, format) {
         (Moment::Date(_), format) => i18n.localize_date(locale, &time, format.unwrap_or("default")),
         (Moment::Clock(_), None) => i18n.localize(locale, &time, "%H:%M"),
@@ -116,7 +116,7 @@ fn distance(state: &State, from: &Value, to: Option<&Value>, kwargs: &Kwargs) ->
     let (Some(from), Some(to)) = (Moment::of(from)?, to) else { return Ok(Value::from(())) };
     let page = RenderState::of(state)?;
     let [from, to] = [from, to].map(|moment| moment.in_zone(page.zone).to_utc());
-    Ok(page.services.i18n.distance_of_time_in_words(&page.locale, from, to, include_seconds).into())
+    Ok(page.i18n().distance_of_time_in_words(&page.locale, from, to, include_seconds).into())
 }
 
 /// `<time datetime="2026-12-22T10:00:00Z">December 22, 2026 10:00</time>`, with a text or block of

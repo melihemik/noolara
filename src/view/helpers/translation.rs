@@ -12,11 +12,11 @@ pub(super) fn register(env: &mut Environment<'static>) {
     env.add_filter("t", translate);
     env.add_function("human_model_name", |state: &State, model: String, count: Option<i64>| -> Result<String, Error> {
         let page = RenderState::of(state)?;
-        Ok(page.services.i18n.human_model_name(&page.locale, &model, count.unwrap_or(1)))
+        Ok(page.i18n().human_model_name(&page.locale, &model, count.unwrap_or(1)))
     });
     env.add_function("human_attribute_name", |state: &State, model: String, attribute: String| -> Result<String, Error> {
         let page = RenderState::of(state)?;
-        Ok(page.services.i18n.human_attribute_name(&page.locale, Some(&model), &attribute))
+        Ok(page.i18n().human_attribute_name(&page.locale, Some(&model), &attribute))
     });
 }
 
@@ -28,7 +28,7 @@ pub(super) fn register(env: &mut Environment<'static>) {
 /// * A list is a list: `{% for step in t("help.steps") %}`.
 fn translate(state: &State, key: String, kwargs: Kwargs) -> Result<Value, Error> {
     let page = RenderState::of(state)?;
-    let i18n = &page.services.i18n;
+    let i18n = page.i18n();
     let mut key = match key.strip_prefix('.') {
         Some(rest) => {
             let template = state.name().split(['.', '+']).next().unwrap_or_default();

@@ -64,6 +64,7 @@ impl App {
 
     async fn respond(&self, request: Request, readable: Result<()>) -> Response {
         let id = request_id(&request).into();
+        let readable = readable.and(self.0.translations.refresh());
         // In a box, so that callers don't need much room for it, such as tests with many requests.
         Box::pin(self.scope_for(Some(id), None, self.answer(Arc::new(request), readable))).await
     }

@@ -238,7 +238,7 @@ fn strip_links(html: Value) -> Value {
 fn to_sentence(state: &State, list: Value, kwargs: Kwargs) -> Result<Value, Error> {
     let page = RenderState::of(state)?;
     let connector = |name: &str, key: &str| -> Result<String, Error> {
-        let translated = || page.services.i18n.translate(&page.locale, &format!("support.array.{key}"), &[]);
+        let translated = || page.i18n().translate(&page.locale, &format!("support.array.{key}"), &[]);
         Ok(kwargs.get::<Option<String>>(name)?.or_else(translated).unwrap_or_else(|| ", ".into()))
     };
     let words = connector("words_connector", "words_connector")?;

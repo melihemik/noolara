@@ -1,6 +1,8 @@
 //! Internationalization (`I18n.t`, `I18n.l`) with locale files in
 //! `config/locales/*.{yml,yaml,toml,json}`. English and Turkish defaults are built in.
 //!
+//! In development, the files are read again as soon as they change.
+//!
 //! ```
 //! use noolara::i18n::I18n;
 //! let mut i18n = I18n::new("en");
@@ -13,14 +15,19 @@
 //! assert_eq!(i18n.t("tr", "date.formats.default", &[]), "%d.%m.%Y");
 //! ```
 
+mod translations;
+
 use crate::error::{Error, Result};
+use crate::security::sha256_hex;
 use crate::support::{current, humanize};
 use chrono::{DateTime, Datelike, TimeZone, Timelike};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::future::Future;
 use std::path::Path;
+use std::sync::OnceLock;
+pub(crate) use translations::{Setup, Translations};
 
 const BUILT_IN: [&str; 2] = [include_str!("locales/en.yml"), include_str!("locales/tr.yml")];
 
@@ -30,6 +37,7 @@ pub struct I18n {
     default_locale: String,
     available: Vec<String>,
     store: HashMap<String, Value>,
+    fingerprint: OnceLock<String>,
 }
 
 fn deep_merge(base: &mut Value, overlay: Value) {
@@ -51,11 +59,12 @@ fn deep_merge(base: &mut Value, overlay: Value) {
 impl I18n {
     /// A store with the built-in English and Turkish translations.
     pub fn new(default_locale: &str) -> Self {
-        let mut i = I18n { default_locale: default_locale.to_string(), available: Vec::new(), store: HashMap::new() };
+        let mut i18n =
+            I18n { default_locale: default_locale.to_string(), available: Vec::new(), store: HashMap::new(), fingerprint: OnceLock::new() };
         for locale in BUILT_IN {
-            i.add_document(serde_yaml::from_str(locale).expect("built-in locales parse"));
+            i18n.add_document(serde_yaml::from_str(locale).expect("built-in locales parse"));
         }
-        i
+        i18n
     }
 
     pub fn default_locale(&self) -> &str {
@@ -89,6 +98,7 @@ impl I18n {
     pub fn add_translations(&mut self, locale: &str, tree: Value) {
         let entry = self.store.entry(locale.to_string()).or_insert_with(|| Value::Object(Map::new()));
         deep_merge(entry, tree);
+        self.fingerprint.take();
     }
 
     /// Merge a document whose top-level keys are locales (`{"en": {...}, "tr": {...}}`).
@@ -112,20 +122,27 @@ impl I18n {
                 self.load_dir(&path)?;
                 continue;
             }
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            let raw = std::fs::read_to_string(&path)?;
-            let doc: Value = match ext {
-                "yml" | "yaml" => serde_yaml::from_str(&raw).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?,
-                "toml" => {
-                    let t: toml::Value = toml::from_str(&raw).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
-                    serde_json::to_value(t)?
-                }
-                "json" => serde_json::from_str(&raw)?,
-                _ => continue,
-            };
-            self.add_document(doc);
+            let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if !["yml", "yaml", "toml", "json"].contains(&extension) {
+                continue;
+            }
+            let mistake = |e: &dyn Display| Error::Config(format!("{}: {e}", path.display()));
+            let text = std::fs::read_to_string(&path).map_err(|e| mistake(&e))?;
+            self.add_document(match extension {
+                "toml" => serde_json::to_value(text.parse::<toml::Table>().map_err(|e| mistake(&e))?)?,
+                "json" => serde_json::from_str(&text).map_err(|e| mistake(&e))?,
+                _ => serde_yaml::from_str(&text).map_err(|e| mistake(&e))?,
+            });
         }
         Ok(())
+    }
+
+    /// Something that is different for other translations.
+    pub(crate) fn fingerprint(&self) -> &str {
+        self.fingerprint.get_or_init(|| {
+            let sorted: BTreeMap<_, _> = self.store.iter().collect();
+            sha256_hex(serde_json::to_string(&sorted).unwrap_or_default())
+        })
     }
 
     fn lookup(&self, locale: &str, key: &str) -> Option<&Value> {
