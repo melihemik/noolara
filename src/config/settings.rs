@@ -3,6 +3,7 @@
 use crate::cable::Adapter as CableAdapter;
 use crate::http::SameSite;
 use crate::jobs::Adapter;
+use crate::mailbox::Ingress;
 use crate::mailer::DeliveryMethod;
 use crate::record::Encryption;
 use crate::record::db::redact_url;
@@ -374,6 +375,48 @@ impl Default for MailerConfig {
             previews: false,
             smtp: SmtpConfig::default(),
         }
+    }
+}
+
+/// `[mailbox]`, see [incoming mails](crate::mailbox).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MailboxConfig {
+    /// Who sends mails to the app: `relay`, `postmark`, `sendgrid`, `mailgun` or `mandrill`.
+    pub ingress: Option<Ingress>,
+    /// The password that they know, or the key with which they sign what they send. It belongs into
+    /// the [credentials](crate::config::Credentials).
+    pub secret: String,
+    /// For how many days mails are kept after a mailbox has processed them
+    /// (`config.action_mailbox.incinerate_after`).
+    pub keep_days: u32,
+    /// The [service](StorageConfig::services) that they are kept in, `storage.service` if it's
+    /// empty.
+    pub service: String,
+    /// How large a mail may be. `security.max_payload_bytes` is for other requests.
+    pub max_megabytes: usize,
+    /// Whether `/noolara/mailbox` shows the mails to everybody, and lets them write some. In
+    /// development it does by default.
+    pub pages: bool,
+}
+
+impl Default for MailboxConfig {
+    fn default() -> Self {
+        MailboxConfig { ingress: None, secret: String::new(), keep_days: 30, service: String::new(), max_megabytes: 50, pages: false }
+    }
+}
+
+/// Without the secret, because what is printed ends up in a log.
+impl std::fmt::Debug for MailboxConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let MailboxConfig { ingress, keep_days, service, max_megabytes, pages, secret: _ } = self;
+        f.debug_struct("MailboxConfig")
+            .field("ingress", ingress)
+            .field("keep_days", keep_days)
+            .field("service", service)
+            .field("max_megabytes", max_megabytes)
+            .field("pages", pages)
+            .finish_non_exhaustive()
     }
 }
 

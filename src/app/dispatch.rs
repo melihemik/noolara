@@ -127,8 +127,8 @@ impl App {
     async fn process(&self, mut request: Arc<Request>, readable: Result<()>) -> (Response, Processed) {
         let level = self.log_level(&request);
         let mut problem = readable.err();
-        let is_file = self.storage().receives(&request);
-        let (mut params, body) = read_params(&request, is_file, &mut problem).await;
+        let is_unread = self.storage().receives(&request) || self.mailboxes().receives(&request);
+        let (mut params, body) = read_params(&request, is_unread, &mut problem).await;
         if let Some(method) = overridden_method(&request, &body) {
             Arc::make_mut(&mut request).method = method;
         }
@@ -186,6 +186,9 @@ impl App {
         }
         if let Some(preview) = crate::mailer::preview::find(self, request) {
             return preview;
+        }
+        if let Some(mail) = self.mailboxes().find(request) {
+            return mail;
         }
         if request.path == MIGRATE_PATH && request.method == "POST" && self.config().env.is_development() {
             return (Target::default(), settle(handler(run_migrations)));
@@ -386,13 +389,14 @@ fn timing(elapsed: std::time::Duration) -> String {
     parts.join(", ")
 }
 
-/// The parameters of the query string and of the body, as far as they can be read.
-async fn read_params(request: &Request, is_file: bool, problem: &mut Option<Error>) -> (Params, Params) {
+/// The parameters of the query string and of the body, as far as they can be read. Files and mails
+/// have none.
+async fn read_params(request: &Request, is_unread: bool, problem: &mut Option<Error>) -> (Params, Params) {
     let query = request.query_params().unwrap_or_else(|e| {
         problem.get_or_insert(e);
         Params::new()
     });
-    if problem.is_some() || is_file {
+    if problem.is_some() || is_unread {
         return (query, Params::new());
     }
     match request.parse_body().await {

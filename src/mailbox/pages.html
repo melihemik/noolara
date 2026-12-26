@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width">
+  <title>{% if mail %}Mail #{{ mail.id }}{% else %}Incoming mails{% endif %}</title>
+  <style>
+    :root { color-scheme: light dark; --box: light-dark(#f4f4f5, #27272a); --line: light-dark(#d4d4d8, #3f3f46); }
+    * { box-sizing: border-box; }
+    body { font: 16px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 80rem; padding: 1rem; }
+    a { color: light-dark(#1d4ed8, #93c5fd); }
+    h1 { font-size: 1.3rem; margin: 0 0 1rem; }
+    h2 { font-size: 1.1rem; margin: 2rem 0 .5rem; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border-bottom: 1px solid var(--line); overflow-wrap: anywhere; padding: .3rem 1rem .3rem 0; text-align: left; vertical-align: top; }
+    dl { display: grid; gap: .1rem 1rem; grid-template-columns: max-content 1fr; margin: 0 0 1rem; }
+    dt { opacity: .65; }
+    dd { margin: 0; overflow-wrap: anywhere; }
+    label { display: grid; gap: .2rem; margin-bottom: .6rem; }
+    input, textarea { background: var(--box); border: 1px solid var(--line); border-radius: .3rem; color: inherit; font: inherit; padding: .4rem; width: 100%; }
+    textarea { min-height: 9rem; }
+    button { background: #1d4ed8; border: 0; border-radius: .3rem; color: #fff; cursor: pointer; font: inherit; padding: .4rem 1rem; }
+    button.danger { background: #b91c1c; }
+    .forms { display: grid; gap: 0 2rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); }
+    .actions { display: flex; flex-wrap: wrap; gap: .5rem; margin: 0 0 1rem; }
+    .choices { border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: .25rem 1rem; padding-bottom: .5rem; }
+    .status { border-radius: .3rem; background: var(--box); padding: .1rem .4rem; white-space: nowrap; }
+    .status.delivered { background: light-dark(#dcfce7, #14532d); }
+    .status.failed { background: light-dark(#fee2e2, #7f1d1d); }
+    .status.bounced { background: light-dark(#fef3c7, #78350f); }
+    .message { background: var(--box); border-radius: .3rem; overflow-wrap: anywhere; padding: .6rem 1rem; white-space: pre-wrap; }
+    .message.alert { background: light-dark(#fee2e2, #7f1d1d); }
+    [aria-current] { color: inherit; font-weight: 600; text-decoration: none; }
+    iframe { background: #fff; border: 0; color-scheme: light; height: 70vh; width: 100%; }
+    pre { margin: 1rem 0; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; }
+    code { background: var(--box); border-radius: .25rem; padding: .1rem .3rem; }
+  </style>
+</head>
+<body>
+  {%- if notice %}
+  <p class="message" role="status">{{ notice }}</p>
+  {%- endif %}
+  {%- if alert %}
+  <p class="message alert" role="alert">{{ alert }}</p>
+  {%- endif %}
+  {%- if mail %}
+  <p><a href="{{ path }}">All mails</a></p>
+  <h1>Mail #{{ mail.id }} <span class="status {{ mail.status }}">{{ mail.status }}</span></h1>
+  <dl>
+    {%- for name, value in facts %}
+    <dt>{{ name }}</dt><dd>{{ value }}</dd>
+    {%- endfor %}
+    {%- if files %}
+    <dt>Attachments</dt><dd>{% for file in files %}<a href="{{ file.url }}">{{ file.name }}</a> ({{ file.size }}){% if not loop.last %}, {% endif %}{% endfor %}</dd>
+    {%- endif %}
+  </dl>
+  <div class="actions">
+    <form method="post" action="{{ mail.url }}/route">
+      <input type="hidden" name="authenticity_token" value="{{ authenticity_token }}">
+      <button>Give it to its mailbox again</button>
+    </form>
+    <form method="post" action="{{ mail.url }}/delete">
+      <input type="hidden" name="authenticity_token" value="{{ authenticity_token }}">
+      <button class="danger">Delete</button>
+    </form>
+  </div>
+  <div class="choices">
+    {%- for choice, url in parts %}
+    <a href="{{ url }}"{% if choice == part %} aria-current="true"{% endif %}>{{ {"html": "HTML", "text": "Text", "headers": "Headers", "source": "Source"}[choice] }}</a>
+    {%- endfor %}
+  </div>
+  {%- if part == "html" %}
+  <iframe src="{{ frame }}" title="The mail"></iframe>
+  {%- else %}
+  <pre>{{ content }}</pre>
+  {%- endif %}
+  {%- else %}
+  <h1>Incoming mails</h1>
+  {%- if mails %}
+  <table>
+    <thead><tr><th>Received</th><th>From</th><th>Subject</th><th>Mailbox</th><th>Status</th></tr></thead>
+    <tbody>
+      {%- for mail in mails %}
+      <tr>
+        <td><a href="{{ mail.url }}">{{ mail.received_at }}</a></td>
+        <td>{{ mail.from }}</td>
+        <td>{{ mail.subject }}</td>
+        <td>{{ mail.mailbox or "" }}</td>
+        <td><span class="status {{ mail.status }}">{{ mail.status }}</span></td>
+      </tr>
+      {%- endfor %}
+    </tbody>
+  </table>
+  {%- else %}
+  <p>There are none yet.</p>
+  {%- endif %}
+  <h2>Mailboxes</h2>
+  {%- if mailboxes %}
+  <table>
+    <tbody>
+      {%- for name, rule in mailboxes %}
+      <tr><td>{{ name }}</td><td><code>{{ rule }}</code></td></tr>
+      {%- endfor %}
+    </tbody>
+  </table>
+  {%- else %}
+  <p>There are none. <code>noolara generate mailbox NAME</code> writes one.</p>
+  {%- endif %}
+  <div class="forms">
+    <form method="post" action="{{ path }}" enctype="multipart/form-data">
+      <h2>Write a mail</h2>
+      <input type="hidden" name="authenticity_token" value="{{ authenticity_token }}">
+      <label>From <input name="from" value="{{ form.from }}" required></label>
+      <label>To <input name="to" value="{{ form.to }}" required></label>
+      <label>Cc <input name="cc" value="{{ form.cc }}"></label>
+      <label>In reply to <input name="in_reply_to" value="{{ form.in_reply_to }}" placeholder="&lt;id@example.com&gt;"></label>
+      <label>Subject <input name="subject" value="{{ form.subject }}"></label>
+      <label>Text <textarea name="body">{{ form.body }}</textarea></label>
+      <label>Attachments <input type="file" name="files[]" multiple></label>
+      <button>Send</button>
+    </form>
+    <form method="post" action="{{ path }}">
+      <h2>Or paste the source of one</h2>
+      <input type="hidden" name="authenticity_token" value="{{ authenticity_token }}">
+      <label>Source <textarea name="source" rows="20" spellcheck="false" required></textarea></label>
+      <button>Send</button>
+    </form>
+  </div>
+  {%- endif %}
+</body>
+</html>

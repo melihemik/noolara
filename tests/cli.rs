@@ -3,8 +3,9 @@
 mod support;
 
 use noolara::prelude::*;
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 mod m20260101000001_create_posts {
     use noolara::prelude::*;
@@ -96,6 +97,17 @@ async fn fail(app: App, _: Vec<String>) -> Result<()> {
     app.jobs().work_off().await.map(|_| ())
 }
 
+struct PostsMailbox;
+impl Mailbox for PostsMailbox {
+    async fn process(mail: IncomingMail) -> Result<()> {
+        Post::create(mail.db()?, Post { title: mail.subject().into(), ..Default::default() }).await.map(|_| ())
+    }
+}
+
+async fn work(app: App, _: Vec<String>) -> Result<()> {
+    app.jobs().work_off().await.map(|_| ())
+}
+
 fn application(config: Config) -> Application {
     let has_animals = config.databases.contains_key("animals");
     let application = Application::with_config(config)
@@ -103,7 +115,9 @@ fn application(config: Config) -> Application {
         .seeds(seeds)
         .job::<Broken>()
         .task("posts:count", "Count the posts", count)
+        .mailbox::<PostsMailbox>("posts")
         .task("jobs:fail", "Do a job that fails", fail)
+        .task("jobs:work_off", "Do the jobs that wait", work)
         .routes(|r| {
             r.controller::<PostsController>(|r| {
                 r.get("/posts", PostsController::index).name("posts");
@@ -197,11 +211,44 @@ impl Site {
 }
 
 fn outcome(command: &mut Command) -> (bool, String) {
-    let output = command.output().unwrap();
+    outcome_of(command.output().unwrap())
+}
+
+fn outcome_of(output: std::process::Output) -> (bool, String) {
     let (text, errors) = (String::from_utf8(output.stdout).unwrap(), String::from_utf8(output.stderr).unwrap());
     let text = text.split_once(&format!("{START}\n")).unwrap_or_else(|| panic!("{text}{errors}")).1;
     let text = text.split_once(END).unwrap_or_else(|| panic!("{text}{errors}")).0;
     (output.status.success(), format!("{text}{errors}").trim().to_string())
+}
+
+/// Mail servers run a program for each mail, and give it to its standard input.
+#[test]
+fn mails() {
+    let site = Site::new("mails");
+    let receive = |source: &[u8], environment: &[(&str, &str)]| {
+        let mut command = site.command(&["mailbox:receive"]);
+        command.envs(environment.iter().copied()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut program = command.spawn().unwrap();
+        program.stdin.take().unwrap().write_all(source).unwrap();
+        let output = program.wait_with_output().unwrap();
+        (output.status.code(), String::from_utf8(output.stderr).unwrap())
+    };
+    let source = b"To: posts@example.com\r\nSubject: =?iso-8859-1?q?Caf\xe9?=\r\n\r\nHi \xff\r\n";
+    // Everything that may be better later makes the mail server try again.
+    let (code, error) = receive(source, &[("DATABASE_URL", "sqlite://nowhere/at/all.sqlite3?mode=ro")]);
+    assert_eq!((code, error.lines().last().unwrap().starts_with("error: ")), (Some(75), true), "{error}");
+    site.ok("db:prepare");
+    site.ok("db:truncate_all");
+    let (code, error) = receive(b"", &[]);
+    assert_eq!((code, error.trim()), (Some(75), "error: there is no mail in the standard input"));
+
+    for _ in 0..2 {
+        assert_eq!(receive(source, &[]).0, Some(0));
+    }
+    assert!(site.ok("jobs:stats").contains("ready:     1"), "the same mail is taken once");
+    assert_eq!(site.posts(), "0");
+    site.ok("jobs:work_off");
+    assert_eq!(site.posts(), "1");
 }
 
 /// The names of the migrations that did something, and what.

@@ -109,11 +109,9 @@ pub trait ModelSchema: Sized + Send + Sync + Unpin + Clone + 'static {
     fn timestamps(&mut self) -> Vec<(&'static str, &mut dyn TimestampField)> {
         Vec::new()
     }
-    /// `#[secure_token]`: the fields and the length of their tokens.
+    /// `#[secure_token]`: fill in the tokens that are missing.
     #[doc(hidden)]
-    fn secure_tokens(&mut self) -> Vec<(&mut dyn TextField, usize)> {
-        Vec::new()
-    }
+    fn generate_tokens(&mut self) {}
 
     #[doc(hidden)]
     fn associations() -> &'static [Association] {

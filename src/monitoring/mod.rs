@@ -37,6 +37,7 @@
 //! | `enqueue.jobs` | `job`, `queue`, `priority`, `run_at` |
 //! | `perform.jobs` | `job`, `id`, `queue`, `attempt`, `outcome`: `done`, `retry`, `failed`, `discarded` or `interrupted`, `queries`, `query_time` |
 //! | `deliver.mailer` | `subject`, `from`, `to`, `cc`, `bcc`, `message_id`, `delivery_method` |
+//! | `process.mailbox` | `mailbox`, `id` of the [mail](crate::mailbox::InboundEmail), `status` |
 //! | `subscribe.cable` | `channel`, `params` |
 //! | `perform_action.cable` | `channel`, `action`, `params` |
 //! | `broadcast.cable` | `stream`, `bytes` |

@@ -21,6 +21,7 @@ pub struct Author {
     #[normalizes(strip, downcase, blank_to_none)]
     pub email: Option<String>,
     #[secure_token]
+    #[normalizes(downcase)]
     pub token: String,
     pub articles_count: i64,
     #[has_many(dependent = "destroy", nested(allow_destroy, reject_blank))]
@@ -1161,7 +1162,8 @@ async fn tokens_and_normalized_queries() {
     assert_eq!((ada.email.as_deref(), ada.token.len()), (Some("ada@example.com"), 24));
     let before = ada.token.clone();
     ada.regenerate_token(&db).await.unwrap();
-    assert!(ada.token != before && Author::where_eq("token", ada.token.clone()).exists(&db).await.unwrap());
+    assert!(ada.token != before && Author::where_eq("token", ada.token.to_uppercase()).exists(&db).await.unwrap());
+    assert!(![&before, &ada.token].iter().any(|token| token.contains(char::is_uppercase)), "{before} {}", ada.token);
     assert!(Author::find_by(&db, "email", " ADA@example.com").await.unwrap().is_some(), "queries normalize as well");
     let mut again = Author { name: "Ada II".into(), email: Some("ada@example.com".into()), ..Default::default() };
     assert_eq!(again.validate_record(&db).await.unwrap().full_messages(), ["Email has already been taken"]);

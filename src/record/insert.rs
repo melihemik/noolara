@@ -9,7 +9,6 @@ use super::persistence::refresh;
 use super::query::Sql;
 use super::value::Value;
 use crate::error::{Error, Result};
-use crate::support::secure_random_base58;
 use crate::support::time::now;
 use chrono::{DateTime, Utc};
 
@@ -25,11 +24,7 @@ fn prepare<M: ModelSchema>(record: &mut M, now: DateTime<Utc>) -> Result<()> {
             field.set_timestamp(now);
         }
     }
-    for (field, length) in record.secure_tokens() {
-        if field.text().is_none_or(str::is_empty) {
-            field.set_text(secure_random_base58(length));
-        }
-    }
+    record.generate_tokens();
     if let Some((column, name)) = M::inheritance() {
         record.set_attribute(column, name.into())?;
     }

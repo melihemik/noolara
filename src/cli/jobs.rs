@@ -1,10 +1,11 @@
-//! Commands about jobs.
+//! Commands about jobs, and about the mails that some of them are for.
 
 use super::args::Args;
 use super::in_app;
 use crate::app::{App, Application};
 use crate::error::{Error, Result};
-use crate::support::StringExt;
+use crate::support::{StringExt, unblock};
+use std::io::Read;
 
 pub(super) async fn work(application: Application, args: Args) -> Result<()> {
     let queues = args.option("--queues").map(|names| names.split(',').map(|name| name.trim().to_string()).collect());
@@ -58,5 +59,22 @@ pub(super) async fn discard(app: App, args: Args) -> Result<()> {
 
 pub(super) async fn clear(app: App) -> Result<()> {
     println!("Finished jobs that were removed: {}", app.jobs().clear_finished().await?);
+    Ok(())
+}
+
+/// Something else than 75 would tell the mail server to send the mail back.
+pub(super) async fn receive_mail(application: Application) -> Result<()> {
+    let receive = async |app: App| {
+        let mut source = Vec::new();
+        let source = unblock(move || std::io::stdin().read_to_end(&mut source).map(|_| source)).await??;
+        if source.is_empty() {
+            return Err(Error::msg("there is no mail in the standard input"));
+        }
+        app.mailboxes().receive(source).await.map(|_| ())
+    };
+    if let Err(error) = in_app(application, receive).await {
+        eprintln!("error: {error}");
+        std::process::exit(75);
+    }
     Ok(())
 }

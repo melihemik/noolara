@@ -31,6 +31,7 @@ const OWN: &[&str] = &[
     "enqueue.jobs",
     "perform.jobs",
     "deliver.mailer",
+    "process.mailbox",
     "subscribe.cable",
     "perform_action.cable",
     "broadcast.cable",

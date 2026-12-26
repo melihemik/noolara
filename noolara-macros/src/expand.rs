@@ -299,18 +299,33 @@ fn automatic(model: &Model) -> TokenStream {
     });
     let tokens: Vec<TokenStream> = tokens(model)
         .map(|(f, length)| {
-            let ident = &f.ident;
-            quote!((&mut self.#ident as &mut dyn ::noolara::record::model::TextField, #length))
+            let (ident, token) = (&f.ident, new_token(f, length));
+            quote! {
+                if ::noolara::record::model::TextField::text(&self.#ident).is_none_or(str::is_empty) {
+                    #token
+                    ::noolara::record::model::TextField::set_text(&mut self.#ident, token);
+                }
+            }
         })
         .collect();
     let tokens = (!tokens.is_empty()).then(|| {
         quote! {
-            fn secure_tokens(&mut self) -> ::std::vec::Vec<(&mut dyn ::noolara::record::model::TextField, usize)> {
-                ::std::vec![#(#tokens),*]
+            fn generate_tokens(&mut self) {
+                #(#tokens)*
             }
         }
     });
     quote!(#stamps #tokens)
+}
+
+/// `let mut token = ..;`, the way that the field would have it.
+fn new_token(field: &Field, length: usize) -> TokenStream {
+    let changes = &field.normalizers;
+    quote! {
+        #[allow(unused_mut)]
+        let mut token = ::noolara::support::secure_random_base58(#length);
+        #(::noolara::record::model::normalize_text(&mut token, #changes);)*
+    }
 }
 
 fn tokens(model: &Model) -> impl Iterator<Item = (&Field, usize)> {
@@ -355,12 +370,12 @@ fn secure_password(model: &Model) -> Option<TokenStream> {
 /// The model's own methods: associations, attachments and `regenerate_<token>`.
 fn methods(model: &Model, others: TokenStream) -> TokenStream {
     let regenerate = tokens(model).map(|(f, length)| {
-        let (vis, column, method) = (&f.vis, &f.column, format_ident!("regenerate_{}", f.name));
+        let (vis, column, method, token) = (&f.vis, &f.column, format_ident!("regenerate_{}", f.name), new_token(f, length));
         let doc = format!("Replace `{}` by a new random value, and save that.", f.name);
         quote! {
             #[doc = #doc]
             #vis async fn #method(&mut self, db: &::noolara::record::Db) -> ::noolara::Result<()> {
-                let token = ::noolara::support::secure_random_base58(#length);
+                #token
                 ::noolara::record::Record::update_column(self, db, #column, token).await
             }
         }

@@ -51,6 +51,7 @@ struct FileConfig {
     session: SessionConfig,
     i18n: I18nConfig,
     mailer: MailerConfig,
+    mailbox: MailboxConfig,
     jobs: JobsConfig,
     cable: CableConfig,
     cache: CacheConfig,
@@ -81,6 +82,7 @@ pub struct Config {
     pub session: SessionConfig,
     pub i18n: I18nConfig,
     pub mailer: MailerConfig,
+    pub mailbox: MailboxConfig,
     pub jobs: JobsConfig,
     pub cable: CableConfig,
     pub cache: CacheConfig,
@@ -125,6 +127,8 @@ fn env_defaults(env: Environment) -> toml::Value {
             strict_loading = true
             [mailer]
             previews = true
+            [mailbox]
+            pages = true
             [log]
             level = "debug"
             "#
@@ -319,6 +323,7 @@ impl Config {
             session,
             i18n: file.i18n,
             mailer: file.mailer,
+            mailbox: file.mailbox,
             jobs: file.jobs,
             cable: file.cable,
             cache: file.cache,
@@ -351,6 +356,11 @@ impl Config {
         }
         if !self.cable.path.is_empty() && !self.cable.path.starts_with('/') {
             return Err(Error::Config(format!("cable.path starts with a slash: \"/{}\"", self.cable.path)));
+        }
+        if self.mailbox.ingress.is_some() && self.mailbox.secret.is_empty() {
+            return Err(Error::Config(
+                "mailbox.ingress needs mailbox.secret, so that not everybody can send mails to the app: add it to the credentials".into(),
+            ));
         }
         if self.session.same_site == crate::http::SameSite::None && !self.session.secure {
             return Err(Error::Config("session.same_site = \"none\" needs session.secure = true".into()));

@@ -196,7 +196,7 @@ static COMMANDS: &[(&str, &[Command])] = &[
         ],
     ),
     (
-        "Jobs and files",
+        "Jobs, mails and files",
         &[
             Command::new(
                 "jobs:work",
@@ -224,6 +224,9 @@ static COMMANDS: &[(&str, &[Command])] = &[
                 Run::App(|app, args| Box::pin(jobs::discard(app, args))),
             ),
             Command::new("jobs:clear", "", "Remove finished jobs from the database", Run::App(|app, _| Box::pin(jobs::clear(app)))),
+            Command::new("mailbox:receive", "", "Take a mail from the standard input, for mail servers", {
+                Run::Application(|app, _| Box::pin(jobs::receive_mail(app)))
+            }),
             Command::new("storage:purge_unattached", "", "Delete files that no record needs", {
                 Run::App(|app, args| Box::pin(application::purge_unattached(app, args)))
             })

@@ -85,6 +85,7 @@ fn everything_can_be_taken_back() {
         "authentication",
         "rich_text",
         "mailer User welcome receipt",
+        "mailbox Replies",
         "job WeeklyReport --queue=low",
         "job SendInvoice order:references copies:integer note:text at:datetime",
         "channel Chat speak",
@@ -305,6 +306,36 @@ fn jobs_know_what_they_need() {
     );
     app.generate("job Cleanup");
     app.contains("src/jobs/cleanup_job.rs", &["`CleanupJob {}.perform_later()", "CleanupJob {\n    // What it needs to know"]);
+}
+
+#[test]
+fn the_first_mailbox_is_connected_with_the_application() {
+    let app = App::new("--api");
+    let before = app.files();
+    app.generate("mailbox replies");
+    app.contains("src/lib.rs", &["pub mod mailboxes;\npub mod mailers;", "mailers::register)\n        .include(mailboxes::register)\n"]);
+    app.generate("mailbox SupportMailbox --no-test");
+    app.contains(
+        "src/mailboxes/mod.rs",
+        &[
+            "mod replies_mailbox;\nmod support_mailbox;\n",
+            "    app.mailbox::<RepliesMailbox>(\"replies\").mailbox::<SupportMailbox>(\"support\")\n",
+        ],
+    );
+    app.contains("tests/app/replies_mailbox.rs", &["replies@example.com"]);
+    app.destroy("mailbox replies");
+    app.contains("src/lib.rs", &["mailboxes::register"]);
+    // Somebody has written this, and it may be all that there is.
+    let change = |from: &str, to: &str| {
+        let text = app.read("src/mailboxes/mod.rs").replace(from, to);
+        std::fs::write(app.root().join("src/mailboxes/mod.rs"), text).unwrap();
+    };
+    change("    app.", "    app.mailbox::<Rest>(\"*\").");
+    app.destroy("mailbox support");
+    app.contains("src/mailboxes/mod.rs", &["    app.mailbox::<Rest>(\"*\")\n"]);
+    change(".mailbox::<Rest>(\"*\")", "");
+    app.destroy("mailbox support");
+    assert_eq!(app.files(), before);
 }
 
 #[test]

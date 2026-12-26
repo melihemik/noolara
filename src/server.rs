@@ -99,7 +99,8 @@ async fn dispatch(http: HttpRequest, payload: web::Payload, app: web::Data<App>)
         let response = pass_on(&app, request, payload).await;
         return Ok(to_http(&app, response, &method));
     }
-    let response = match read_body(&request, payload, app.config().security.max_payload_bytes).await {
+    let limit = app.mailboxes().limit_for(&request).unwrap_or(app.config().security.max_payload_bytes);
+    let response = match read_body(&request, payload, limit).await {
         Ok(body) => {
             request.body = body;
             app.handle(request).await

@@ -28,6 +28,7 @@ mod field;
 mod files;
 mod integration_test;
 mod job;
+mod mailbox;
 mod mailer;
 mod migration;
 mod model;
@@ -147,6 +148,20 @@ Example:
   generate mailer User welcome receipt
 ",
         run: mailer::mailer,
+    },
+    Generator {
+        name: "mailbox",
+        arguments: "NAME",
+        about: "Does something with the mails that the application gets",
+        options: &["test"],
+        details: "
+src/mailboxes/mod.rs says which mails these are: at first those to the name of the mailbox. There can
+be parameters in the address, such as `reply+:token@example.com`.
+
+Example:
+  generate mailbox support           gets the mails to support@example.com
+",
+        run: mailbox::mailbox,
     },
     Generator {
         name: "job",

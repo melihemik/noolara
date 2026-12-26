@@ -203,6 +203,7 @@ mod view;
 
 pub use attachable::Attachable;
 pub use attached::{Attachment, HasManyAttached, HasOneAttached};
+pub(crate) use blob::tidy_filename;
 pub use blob::{Blob, Metadata};
 pub use jobs::{MirrorJob, PurgeJob, PurgeUnattachedJob, TransformJob};
 pub use migrations::migrations;
@@ -331,7 +332,7 @@ impl Storage {
         App::upgrade(&self.app).ok_or_else(|| Error::msg("the app has ended"))
     }
 
-    fn service(&self, name: &str) -> Result<&SharedService> {
+    pub(crate) fn service(&self, name: &str) -> Result<&SharedService> {
         let service = self.services.get(name).ok_or_else(|| Error::Config(unknown(name)))?;
         service.as_ref().map_err(|problem| Error::Config(problem.clone()))
     }

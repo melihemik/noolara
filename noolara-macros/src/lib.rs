@@ -70,7 +70,8 @@ use syn::{DeriveInput, parse_macro_input};
 ///   `#[encrypts(deterministic)]`, records can still be found by it. Needs a key, see
 ///   `noolara::record::encryption`.
 /// * `#[secure_token]` or `#[secure_token(length = 36)]`: gets a random value when the record is
-///   created, and a method `regenerate_<field>(db)`.
+///   created, and a method `regenerate_<field>(db)`. With `#[normalizes(downcase)]` it has no capital
+///   letters, which is good for mail addresses.
 ///
 /// # Validations: `#[validates(...)]`
 ///

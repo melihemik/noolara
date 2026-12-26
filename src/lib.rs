@@ -31,6 +31,7 @@ pub mod generators;
 pub mod http;
 pub mod i18n;
 pub mod jobs;
+pub mod mailbox;
 pub mod mailer;
 #[cfg(feature = "mongodb")]
 pub mod mongo;
@@ -67,6 +68,7 @@ pub mod prelude {
     pub use crate::error::{Error, Result};
     pub use crate::http::{CookieOptions, Format, Params, Permit, Request, Response, SetCookie, UploadedFile};
     pub use crate::jobs::Job;
+    pub use crate::mailbox::{IncomingMail, Mailbox};
     pub use crate::mailer::Mail;
     pub use crate::monitoring::ReportError;
     pub use crate::record::{

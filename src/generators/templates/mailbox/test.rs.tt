@@ -1,0 +1,11 @@
+use crate::support::client;
+use noolara::prelude::*;
+
+#[tokio::test]
+async fn takes_mails() {
+    let client = client().await;
+    let mail = Mail::new().from("ada@example.org").to("<%= name %>@example.com").subject("Hello").text("How are you?");
+    let received = client.receive_mail(mail).await.unwrap();
+    assert!(received.is_delivered());
+    assert_eq!(received.mailbox.as_deref(), Some("<%= class %>"));
+}

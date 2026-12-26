@@ -92,6 +92,7 @@ pub(crate) fn migrator<'a>(config: &Config, name: &str, db: &'a Db, own: &'a Mig
     let of_framework = [
         (None, crate::storage::migrations()),
         (None, crate::rich_text::migrations()),
+        (None, crate::mailbox::migrations()),
         (config.jobs.database.as_deref(), crate::jobs::migrations()),
         (config.cable.database.as_deref(), crate::cable::migrations()),
         (config.cache.database.as_deref(), crate::cache::migrations()),

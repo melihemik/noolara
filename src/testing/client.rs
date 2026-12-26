@@ -6,6 +6,7 @@ use crate::app::{App, Application};
 use crate::error::Result;
 use crate::http::cookies::cookie_pair;
 use crate::http::{Body, Request, UploadedFile, url};
+use crate::mailbox::{InboundEmail, IntoSource};
 use crate::record::{Db, Model};
 use crate::support::current;
 use chrono::{DateTime, Duration, Utc};
@@ -76,6 +77,25 @@ impl TestClient {
     pub async fn fixture<M: Model>(&self, label: &str) -> M {
         let find = async || self.fixtures.find(self.app.db_of(self.fixtures.database_of::<M>()?)?, label).await;
         find().await.unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Let the app get a mail, and wait until its [mailbox](crate::mailbox) has processed it. The
+    /// mail may also be the source of one, such as an `.eml` file:
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # use noolara::testing::TestClient;
+    /// # async fn f(client: TestClient) -> Result<()> {
+    /// let mail = Mail::new().from("ada@example.com").to("support@example.com").subject("Help!");
+    /// assert!(client.receive_mail(mail).await?.is_delivered());
+    /// assert!(client.receive_mail("To: nobody@example.com\n\nHello?").await?.is_bounced());
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// If the mailbox fails, that's the error.
+    pub async fn receive_mail(&self, mail: impl IntoSource) -> Result<InboundEmail> {
+        self.app.mailboxes().receive_now(mail).await
     }
 
     /// Send this header with every request.

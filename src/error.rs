@@ -2,6 +2,7 @@
 //! Rails' `config.action_dispatch.rescue_responses` does.
 
 use crate::http::Response;
+use crate::mailer::Mail;
 use crate::record::Errors;
 use futures_util::FutureExt;
 use std::future::Future;
@@ -138,6 +139,14 @@ pub enum Error {
     #[error("The mail can't be delivered: {0}")]
     Undeliverable(String),
 
+    /// A [mailbox](crate::mailbox) doesn't want a mail, and has this answer for the sender -> 500
+    #[error("The mail bounced")]
+    Bounced(Option<Box<Mail>>),
+
+    /// The [mailbox](crate::mailbox) of this name has failed -> 500
+    #[error("{0} failed: {1}")]
+    Mailbox(String, Box<Error>),
+
     #[error("Migration error: {0}")]
     Migration(String),
 
@@ -246,6 +255,8 @@ impl Error {
             Error::Database(_) => "database_error",
             Error::NotConnected(_) => "not_connected",
             Error::Undeliverable(_) => "undeliverable",
+            Error::Bounced(_) => "bounced",
+            Error::Mailbox(..) => "mailbox_error",
             Error::Migration(_) => "migration_error",
             Error::Template(_) => "template_error",
             Error::Config(_) => "config_error",

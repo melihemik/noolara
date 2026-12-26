@@ -213,7 +213,10 @@ impl JobRegistry {
     /// them as well.
     pub fn new() -> Self {
         let mut registry = JobRegistry(HashMap::new());
-        let own = registry.register::<crate::mailer::DeliverMailJob>().and_then(|()| crate::storage::register_jobs(&mut registry));
+        let own = registry
+            .register::<crate::mailer::DeliverMailJob>()
+            .and_then(|()| crate::storage::register_jobs(&mut registry))
+            .and_then(|()| crate::mailbox::jobs::register(&mut registry));
         own.expect("their names are different");
         registry
     }
@@ -316,11 +319,7 @@ impl JobSystem {
     /// Do a job now, and wait for it.
     pub async fn perform_now<J: Job>(&self, job: J) -> Result<()> {
         let (app, name) = (&self.app()?, J::job_name());
-        let work = async { Performance::begin(&name, None, J::queue(), 1).of(app, job.perform(app.clone())).await };
-        match current::app() {
-            Some(_) => work.await,
-            None => app.scope(work).await,
-        }
+        app.ensure_scope(async { Performance::begin(&name, None, J::queue(), 1).of(app, job.perform(app.clone())).await }).await
     }
 
     async fn push(&self, jobs: Vec<NewJob>) -> Result<()> {

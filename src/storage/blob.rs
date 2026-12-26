@@ -155,7 +155,7 @@ impl Blob {
 const AWAITED: &str = "awaited";
 
 /// What a file may be called: no path, nothing invisible, and not longer than its column.
-pub(super) fn tidy_filename(name: &str) -> String {
+pub(crate) fn tidy_filename(name: &str) -> String {
     const LONGEST: usize = 200;
     let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
     // Among them those that make "gpj.exe" look like "exe.jpg".

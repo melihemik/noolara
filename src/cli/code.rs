@@ -129,6 +129,7 @@ const PARTS: &[(&str, &str)] = &[
     ("Controllers", "src/controllers"),
     ("Models", "src/models"),
     ("Mailers", "src/mailers"),
+    ("Mailboxes", "src/mailboxes"),
     ("Jobs", "src/jobs"),
     ("Channels", "src/channels"),
     ("Tasks", "src/tasks"),

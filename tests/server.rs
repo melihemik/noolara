@@ -303,6 +303,32 @@ async fn bodies() {
 }
 
 #[tokio::test]
+async fn mails_may_be_larger() {
+    let configure = |config: &mut Config| {
+        config.database.url = "sqlite::memory:".into();
+        config.security.max_payload_bytes = 1000;
+        config.mailbox.ingress = Some(noolara::mailbox::Ingress::Relay);
+        config.mailbox.secret = "top secret".into();
+        config.mailbox.max_megabytes = 1;
+    };
+    let server = Server::start(&[], configure, |_| ()).await;
+    server.app.migrate().await.unwrap();
+    let send = async |password: &str, size: usize| {
+        let authorization = format!("authorization: Basic {}", BASE64.encode(format!("mail:{password}")));
+        let body = format!("Subject: Large\r\n\r\n{}", "x".repeat(size));
+        server.send("POST /noolara/mailbox/relay", &["content-type: message/rfc822", &authorization], body.as_bytes()).await
+    };
+    let answer = send("top secret", 900_000).await;
+    assert_eq!((answer.status, answer.text().as_str()), (200, ""));
+    assert_eq!(send("top secret", 1_100_000).await.status, 413);
+    // Whoever doesn't know the password can't make the server read all of it.
+    assert_eq!((send("wrong", 900_000).await.status, send("wrong", 100).await.status), (413, 401));
+    let mails = noolara::mailbox::InboundEmail::query().all(server.app.db().unwrap()).await.unwrap();
+    assert_eq!(mails.len(), 1);
+    assert_eq!(mails[0].source(server.app.db().unwrap()).await.unwrap().len(), 900_018);
+}
+
+#[tokio::test]
 async fn proxies() {
     let configure = |config: &mut Config| config.server.trusted_proxies = vec!["127.0.0.0/8".into(), "10.0.0.0/8".into()];
     let server = Server::start(&[], configure, |r| {

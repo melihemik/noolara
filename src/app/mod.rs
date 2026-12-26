@@ -110,6 +110,7 @@ pub(crate) struct AppInner {
     mailer: crate::mailer::Mailer,
     cable: crate::cable::Cable,
     storage: crate::storage::Storage,
+    mailboxes: crate::mailbox::Mailboxes,
     rich_text: Arc<crate::rich_text::Settings>,
     watchers: Watchers,
     /// Whether the server has been asked to stop.
@@ -197,6 +198,11 @@ impl App {
 
     pub fn storage(&self) -> &crate::storage::Storage {
         &self.0.storage
+    }
+
+    /// Where [incoming mails](crate::mailbox) are taken.
+    pub fn mailboxes(&self) -> &crate::mailbox::Mailboxes {
+        &self.0.mailboxes
     }
 
     pub(crate) fn rich_text(&self) -> &Arc<crate::rich_text::Settings> {
@@ -318,6 +324,14 @@ impl App {
     /// ```
     pub fn scope<F: Future>(&self, future: F) -> impl Future<Output = F::Output> + use<F> {
         current::scope_with(current::Surroundings { id: current::id(), context: current::context(), ..self.surroundings() }, future)
+    }
+
+    /// The same if there is no current app yet. What belongs to a request or a job stays there.
+    pub(crate) async fn ensure_scope<T>(&self, work: impl Future<Output = T>) -> T {
+        match current::app() {
+            Some(_) => work.await,
+            None => self.scope(work).await,
+        }
     }
 
     pub(crate) fn scope_for<F: Future>(

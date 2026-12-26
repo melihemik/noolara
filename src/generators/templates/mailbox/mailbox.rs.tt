@@ -1,0 +1,11 @@
+use noolara::prelude::*;
+
+/// Gets the mails to `<%= name %>@` any domain, as long as `src/mailboxes/mod.rs` says so.
+pub struct <%= class %>;
+
+impl Mailbox for <%= class %> {
+    async fn process(_mail: IncomingMail) -> Result<()> {
+        // Do something with `mail.from()`, `mail.subject()`, `mail.text()` or `mail.attachments()`.
+        Ok(())
+    }
+}

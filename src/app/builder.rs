@@ -42,6 +42,7 @@ pub struct Application {
     problems: Vec<Error>,
     cable: crate::cable::Registry,
     mail: crate::mailer::Hooks,
+    mailboxes: crate::mailbox::Registry,
     storage: crate::storage::Registered,
     rich_text: crate::rich_text::Settings,
     caches: HashMap<String, Cache>,
@@ -80,6 +81,7 @@ impl Application {
             problems: Vec::new(),
             cable: crate::cable::Registry::new(),
             mail: Default::default(),
+            mailboxes: Default::default(),
             storage: Default::default(),
             rich_text: Default::default(),
             caches: HashMap::new(),
@@ -259,6 +261,25 @@ impl Application {
         Fut: Future<Output = Result<Mail>> + Send + 'static,
     {
         self.mail.previews.push(crate::mailer::preview::Preview::new(name, f));
+        self
+    }
+
+    /// Give the mails for which the [rule](crate::mailbox#which-mail-goes-where) is right to a
+    /// [`Mailbox`](crate::mailbox::Mailbox), unless one before it gets them:
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # struct RepliesMailbox;
+    /// # impl Mailbox for RepliesMailbox { async fn process(_: IncomingMail) -> Result<()> { Ok(()) } }
+    /// # struct SupportMailbox;
+    /// # impl Mailbox for SupportMailbox { async fn process(_: IncomingMail) -> Result<()> { Ok(()) } }
+    /// # fn f(app: Application) -> Application {
+    /// app.mailbox::<RepliesMailbox>("reply+:token@example.com")
+    ///     .mailbox::<SupportMailbox>(["support@example.com", "help@example.com"])
+    /// # }
+    /// ```
+    pub fn mailbox<M: crate::mailbox::Mailbox>(mut self, rule: impl Into<crate::mailbox::Rule>) -> Self {
+        self.problems.extend(self.mailboxes.add::<M>(rule.into()).err());
         self
     }
 
@@ -497,6 +518,16 @@ impl Application {
 
         let mailer = crate::mailer::Mailer::new(&config, self.mail)?;
         let storage = crate::storage::Storage::new(&config, self.storage)?;
+        let mut recurring = self.recurring;
+        if !self.mailboxes.is_empty() || config.mailbox.ingress.is_some() {
+            if databases.primary().is_none() {
+                return Err(Error::Config("mailboxes need a database: set database.url".into()));
+            }
+            if !config.mailbox.service.is_empty() {
+                storage.service(&config.mailbox.service)?;
+            }
+            recurring.push(crate::jobs::Recurring::new("every day at 4:40am", &crate::mailbox::IncinerationJob {})?);
+        }
         let views = ViewEngine::new(&config, services);
 
         // The parts that need the whole app get to know it before it's complete.
@@ -517,10 +548,11 @@ impl Application {
             seeds: self.seeds,
             middleware: self.middleware,
             extensions: self.extensions,
-            jobs: crate::jobs::JobSystem::new(&config, self.jobs, self.recurring, app.clone()),
+            jobs: crate::jobs::JobSystem::new(&config, self.jobs, recurring, app.clone()),
             mailer: mailer.of_app(app.clone()),
             cable: crate::cable::Cable::new(&config, self.cable, app.clone()),
             storage: storage.of_app(app.clone()),
+            mailboxes: crate::mailbox::Mailboxes::new(&config, self.mailboxes, app.clone()),
             rich_text,
             watchers: self.watchers,
             ending: watch::channel(false).0,
