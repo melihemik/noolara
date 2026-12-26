@@ -292,7 +292,7 @@ fn sort<'n, 'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use crate::support::growth::assert_steady;
 
     /// The mail as an outline: `mixed(text/plain "Hello", image/png "...")`.
     fn outline(source: &str) -> String {
@@ -368,33 +368,34 @@ No, this is the end\r
 
     #[test]
     fn mails_that_mean_no_good() {
-        let deep =
-            |depth: usize| (0..depth).map(|i| format!("Content-Type: multipart/mixed; boundary=b{i}\n\n--b{i}\n")).collect::<String>();
-        let parts = |count: usize, headers: &str| {
+        fn deep(depth: usize) -> String {
+            (0..depth).map(|i| format!("Content-Type: multipart/mixed; boundary=b{i}\n\n--b{i}\n")).collect()
+        }
+        fn parts(count: usize, headers: &str) -> String {
             format!("Content-Type: multipart/mixed; boundary=a\n\n{}", format!("--a\n{headers}\n").repeat(count))
-        };
-        let mails = [
-            ("mails in mails", "Content-Type: message/rfc822\n\n".repeat(100_000)),
-            ("parts in parts", deep(20_000)),
-            ("many parts", parts(200_000, "")),
-            ("boundaries that never come", parts(50_000, "Content-Type: multipart/mixed; boundary=b\n\nx")),
-            ("many boundaries", format!("{}{}", deep(MAX_DEPTH), "--b\n".repeat(200_000))),
-            ("a long boundary", format!("Content-Type: multipart/mixed; boundary={0}\n\n--{0}\n\n1", "-".repeat(1_000_000))),
-            ("addresses", format!("To: {}\n\n", "a@b.c,".repeat(150_000))),
-            ("comments", format!("To: {}\n\n", "(".repeat(1_000_000))),
-            ("words", format!("Subject: {}\n\n", "=?utf-8?q?".repeat(100_000))),
-            ("parameters", format!("Content-Type: text/plain{}\n\n", "; a*1=b".repeat(140_000))),
-            (
-                "different parameters",
-                format!("Content-Type: text/plain{}\n\n", (0..70_000).map(|i| format!("; a{i}=b")).collect::<String>()),
-            ),
+        }
+        let mails: [(&str, fn(usize) -> String); 11] = [
+            ("mails in mails", |count| "Content-Type: message/rfc822\n\n".repeat(count)),
+            ("parts in parts", deep),
+            ("many parts", |count| parts(count, "")),
+            ("boundaries that never come", |count| parts(count, "Content-Type: multipart/mixed; boundary=b\n\nx")),
+            ("many boundaries", |count| format!("{}{}", deep(MAX_DEPTH), "--b\n".repeat(count))),
+            ("a long boundary", |length| format!("Content-Type: multipart/mixed; boundary={0}\n\n--{0}\n\n1", "-".repeat(20 * length))),
+            ("addresses", |count| format!("To: {}\n\n", "a@b.c,".repeat(count))),
+            ("comments", |count| format!("To: {}\n\n", "(".repeat(20 * count))),
+            ("words", |count| format!("Subject: {}\n\n", "=?utf-8?q?".repeat(count))),
+            ("parameters", |count| format!("Content-Type: text/plain{}\n\n", "; a*1=b".repeat(count))),
+            ("different parameters", |count| {
+                format!("Content-Type: text/plain{}\n\n", (0..count).map(|i| format!("; a{i}=b")).collect::<String>())
+            }),
         ];
         for (name, mail) in mails {
-            let started = Instant::now();
-            let (headers, node) = read(mail.as_bytes());
-            node.sort();
-            headers.into_text();
-            assert!(started.elapsed() < Duration::from_secs(5), "{name}: {:?}", started.elapsed());
+            assert_steady(name, |count| {
+                let mail = mail(count);
+                let (headers, node) = read(mail.as_bytes());
+                node.sort();
+                headers.into_text();
+            });
         }
         let mail = parts(5_000, "");
         let Node::Several(_, nodes) = read(mail.as_bytes()).1 else { panic!() };

@@ -135,6 +135,7 @@ pub fn mark_quotes(nodes: &mut [Node]) {
 mod tests {
     use super::*;
     use crate::mailbox::Message;
+    use crate::support::growth::assert_steady;
 
     const QUOTE: &str = "> Grace has commented:\n>\n> Nice!\n";
 
@@ -219,12 +220,12 @@ mod tests {
 
     #[test]
     fn long_texts() {
-        let started = std::time::Instant::now();
         for text in ["> a\n\n", "On 2026 wrote:\n> a\n", "a: b\n", "\n", "-----\n", "x\n> a\n", "<a@b>\n:\n", "2026:\n"] {
-            own_text(&text.repeat(100_000), "Re: b c");
+            assert_steady(text, |lines| drop(own_text(&text.repeat(lines), "Re: b c")));
         }
-        let nested = format!("{}x", "<blockquote>a<br>".repeat(30_000));
-        Message::parse(format!("Content-Type: text/html\n\n{nested}")).own_text();
-        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+        assert_steady("quotes in quotes", |depth| {
+            let nested = "<blockquote>a<br>".repeat(depth);
+            Message::parse(format!("Content-Type: text/html\n\n{nested}x")).own_text();
+        });
     }
 }

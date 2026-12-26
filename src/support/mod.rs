@@ -2,6 +2,8 @@
 //! string and number formatting.
 
 pub mod current;
+#[cfg(test)]
+pub(crate) mod growth;
 pub mod html;
 pub mod inflector;
 pub mod number;

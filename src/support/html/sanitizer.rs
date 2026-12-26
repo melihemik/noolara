@@ -110,7 +110,7 @@ pub(crate) fn is_harmless_url(url: &str, is_source: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use crate::support::growth::assert_steady;
 
     #[test]
     fn harmless_html_stays() {
@@ -175,14 +175,14 @@ mod tests {
     /// Nobody can keep the server busy with a text.
     #[test]
     fn it_takes_no_longer_for_strange_html() {
-        let attributes: String = (0..50_000).map(|n| format!(" a{n}=1")).collect();
-        let pieces =
-            ["<b>", "<li>", "<p>", "<b></i>", "</b>", "&", "<", "<!---->", "<!-- -- ", "<a b", "<a b=c>", "<script>", "<script></x>"];
-        let strange = pieces.iter().map(|piece| piece.repeat(50_000)).chain([format!("<p{attributes}>")]);
-        for html in strange {
-            let started = Instant::now();
-            sanitize(&html);
-            assert!(started.elapsed() < Duration::from_secs(10), "{}", &html[..20]);
+        for piece in
+            ["<b>", "<li>", "<p>", "<b></i>", "</b>", "&", "<", "<!---->", "<!-- -- ", "<a b", "<a b=c>", "<script>", "<script></x>"]
+        {
+            assert_steady(piece, |count| drop(sanitize(&piece.repeat(count))));
         }
+        assert_steady("attributes", |count| {
+            let attributes: String = (0..count).map(|n| format!(" a{n}=1")).collect();
+            sanitize(&format!("<p{attributes}>"));
+        });
     }
 }
