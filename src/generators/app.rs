@@ -228,7 +228,11 @@ fn write(files: &Files, app: &str, options: &Options) -> Result<()> {
     };
     let source = match &options.noolara_path {
         Some(path) => format!("path = {}", toml::Value::from(path.as_str())),
-        None => format!("git = {}", toml::Value::from(options.noolara_git.as_str())),
+        // With the version, `cargo update` doesn't take one that the app wasn't written for.
+        None => {
+            let version = concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"));
+            format!("git = {}, version = \"{version}\"", toml::Value::from(options.noolara_git.as_str()))
+        }
     };
     let values = context! {
         app,
@@ -328,7 +332,8 @@ mod tests {
             let root = dir.path().join(args.split(' ').next().unwrap());
             assert!(root.join(exists).exists() && !root.join(is_missing).exists(), "{args}");
             let manifest: toml::Table = std::fs::read_to_string(root.join("Cargo.toml")).unwrap().parse().unwrap();
-            assert!(manifest["dependencies"]["noolara"].get("git").is_some());
+            let noolara = &manifest["dependencies"]["noolara"];
+            assert!(noolara.get("git").is_some() && env!("CARGO_PKG_VERSION").starts_with(noolara["version"].as_str().unwrap()));
             for env in ["development", "test", "production"] {
                 let config = Config::load_from(&root, Environment::parse(env)).unwrap();
                 assert!(config.warnings.is_empty(), "{:?}", config.warnings);
