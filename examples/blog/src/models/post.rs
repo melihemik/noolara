@@ -11,8 +11,12 @@ pub struct Post {
     #[normalizes(squish)]
     #[validates(presence, length(max = 120))]
     pub title: String,
+    /// With formatting, pictures and files.
     #[validates(presence)]
-    pub body: String,
+    pub body: HasRichText,
+    /// The same without all of that, for lists and for the search.
+    #[model(protected)]
+    pub words: String,
     pub published_at: Option<DateTime<Utc>>,
     #[has_one_attached(
         variant(name = "wide", resize_to_fill = [1200, 500], format = "webp"),
@@ -36,6 +40,13 @@ impl Model for Post {
     /// `/posts/12-hello-world`: the number is what counts.
     fn to_param(&self) -> String {
         format!("{}-{}", self.id, self.title.parameterize())
+    }
+
+    async fn before_save(&mut self, _db: &Db) -> Result<()> {
+        if self.body.has_changes() {
+            self.words = self.body.get()?.to_plain_text();
+        }
+        Ok(())
     }
 
     async fn after_save(&mut self, db: &Db) -> Result<()> {
@@ -74,7 +85,7 @@ impl Post {
     }
 
     pub fn containing(text: &str) -> Query<Post> {
-        Post::query().where_contains("title", text).or(Post::query().where_contains("body", text))
+        Post::query().where_contains("title", text).or(Post::query().where_contains("words", text))
     }
 
     pub fn tagged(name: &str) -> Query<Post> {

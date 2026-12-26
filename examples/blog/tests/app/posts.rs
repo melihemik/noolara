@@ -14,14 +14,20 @@ async fn reading() {
     let post: Post = client.fixture("engine").await;
     let path = format!("/posts/{}-notes-on-the-engine", post.id);
     assert_eq!(post.to_param(), path.trim_start_matches("/posts/"));
-    client.get(&path).await.assert_contains("It weaves algebraic patterns.").assert_contains("Remarkable!");
+    client.get(&path).await.assert_contains("It weaves <em>algebraic</em> patterns.").assert_contains("Remarkable!");
     let draft: Post = client.fixture("draft").await;
     client.get(&format!("/posts/{}", draft.to_param())).await.assert_status(404);
 
     let json: serde_json::Value = client.get(&format!("{path}.json")).await.assert_ok().json();
     assert_eq!((&json["author"], &json["tags"], &json["comments_count"]), (&json!("Ada"), &json!(["hardware", "history"]), &json!(1)));
+    assert_eq!(json["body"], "<div>It weaves <em>algebraic</em> patterns.</div>");
     client.get("/posts.json").await.assert_ok().assert_not_contains("example.com");
-    client.get("/posts.atom").await.assert_ok().assert_contains("<title>The first compiler</title>");
+    // Turbo asks like this for the page that comes after a form.
+    client.default_header("accept", "text/vnd.turbo-stream.html, text/html");
+    client.get("/posts").await.assert_ok().assert_contains("The first compiler");
+
+    let feed = client.get("/posts.atom").await.assert_ok().assert_contains("<title>The first compiler</title>");
+    feed.assert_contains("&lt;em&gt;algebraic&lt;/em&gt;");
 }
 
 #[tokio::test]
@@ -34,12 +40,16 @@ async fn writing() {
     let form = [("post[title]", ""), ("post[body]", "Text"), ("post[tag_names]", "")];
     client.post_form("/posts", &form).await.assert_status(422).assert_contains("Title can&#39;t be blank");
 
-    let form = [("post[title]", "  Hello,  world "), ("post[body]", "Text"), ("post[tag_names]", "Rust, history, rust,")];
+    let text = "<h1>Hello</h1><div onclick=\"evil()\">I'm <strong>Ada</strong></div>";
+    let form = [("post[title]", "  Hello,  world "), ("post[body]", text), ("post[tag_names]", "Rust, history, rust,")];
     let created = client.post_form("/posts", &form).await;
     let post = Post::query().includes("tags").last(client.db()).await.unwrap().unwrap();
     created.assert_redirected_to(&format!("/posts/{}-hello-world", post.id));
     assert_eq!(post.tags.get().unwrap().iter().map(|tag| &tag.name).collect::<Vec<_>>(), ["history", "rust"]);
     assert_eq!(Tag::count(client.db()).await.unwrap(), 4);
+    let page = client.get(&format!("/posts/{}", post.id)).await;
+    page.assert_contains("<h1>Hello</h1><div>I&#39;m <strong>Ada</strong></div>").assert_not_contains("evil");
+    client.get("/posts?q=i%27m+ada").await.assert_contains("1 post");
 
     // It's a draft, so others don't see it.
     client.get("/").await.assert_contains("Hello, world").assert_contains("Draft");

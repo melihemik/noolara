@@ -72,6 +72,6 @@ async fn importing_files() {
 
     args.pop();
     tasks::posts::import(client.app().clone(), args).await.unwrap();
-    let post = Post::query().last(client.db()).await.unwrap().unwrap();
-    assert_eq!((&*post.title, &*post.body, post.published_at), ("One title", "And its text.", None));
+    let post = Post::query().includes("body").last(client.db()).await.unwrap().unwrap();
+    assert_eq!((&*post.title, post.body.get().unwrap().source(), post.published_at), ("One title", "<div>And its text.</div>", None));
 }

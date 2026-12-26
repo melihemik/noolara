@@ -9,7 +9,7 @@
     {{ image_tag(post.cover.variant("wide"), width=1200, height=500, alt="", class="cover") }}
   {% endif %}
 
-  {{ post.body | simple_format }}
+  {{ post.body }}
 </article>
 
 <div class="actions" data-controller="mine" data-mine-users-value="[{{ post.user_id }}]" hidden>

@@ -41,7 +41,7 @@ footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--line);
 .actions { display: flex; gap: 0.8rem; margin: 1.5rem 0; }
 .actions[hidden] { display: none; }
 
-form div { margin-bottom: 1rem; }
+form > div { margin-bottom: 1rem; }
 label { display: block; font-weight: 600; }
 
 input:not([type=checkbox], [type=submit], [type=file]), textarea {
@@ -69,4 +69,4 @@ button.link { padding: 0; color: var(--accent); background: none; }
 .alert, #error_explanation { background: var(--bad); }
 #error_explanation h2 { margin: 0; font-size: 1rem; }
 .field_with_errors { display: contents; }
-.field_with_errors input, .field_with_errors textarea { border-color: var(--accent); }
+.field_with_errors :is(input, textarea, trix-editor) { border-color: var(--accent); }

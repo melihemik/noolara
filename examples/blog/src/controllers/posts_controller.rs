@@ -13,7 +13,7 @@ impl Resource for PostsController {
         let posts = Post::visible_to(c.local::<User>().as_ref())
             .scope_some(q.as_ref(), |posts, q| posts.merge(Post::containing(q)))
             .scope_some(tag.as_ref(), |posts, tag| posts.merge(Post::tagged(tag)))
-            .includes("user, tags, cover")
+            .includes("user, tags, cover, body")
             .order_by(Order::desc("published_at").nulls_first())
             .paginate(c.db()?, c.param_as("page").unwrap_or(1), 5)
             .await?;
@@ -28,7 +28,7 @@ impl Resource for PostsController {
     /// GET /posts/1-hello-world
     async fn show(c: Context) -> Result<Response> {
         let posts = Post::visible_to(c.local::<User>().as_ref());
-        let post = posts.includes("user, tags, cover, comments.user").find(c.db()?, c.id()?).await?;
+        let post = posts.includes("user, tags, cover, body, comments.user").find(c.db()?, c.id()?).await?;
         c.respond_to().html(|| c.render("show", context! { post })).json(|| c.json(&post.to_json()?)).finish()
     }
 
@@ -74,7 +74,7 @@ impl Resource for PostsController {
 
 /// Only its author can change a post. For everybody else it isn't there: that's a 404.
 async fn own_post(c: &Context) -> Result<Post> {
-    current_user(c)?.posts().includes("tags, cover").find(c.db()?, c.id()?).await
+    current_user(c)?.posts().includes("tags, cover, body").find(c.db()?, c.id()?).await
 }
 
 /// What people may fill in.

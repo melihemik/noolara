@@ -1,0 +1,14 @@
+engine_body:
+  record: engine (Post)
+  name: body
+  body: <div>It weaves <em>algebraic</em> patterns.</div>
+
+compiler_body:
+  record: compiler (Post)
+  name: body
+  body: <div>Nobody believed that it could be done.</div>
+
+draft_body:
+  record: draft (Post)
+  name: body
+  body: <div>Only Ada sees this.</div>

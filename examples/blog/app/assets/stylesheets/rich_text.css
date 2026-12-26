@@ -1,0 +1,28 @@
+/* Texts with formatting, and the editor for them. This comes after trix.css, which is only made for
+   light pages. */
+
+trix-editor {
+  min-height: 12rem;
+}
+
+/* The pictures on the buttons are dark. */
+trix-toolbar {
+  color-scheme: light;
+}
+
+trix-toolbar .trix-button-group {
+  background: white;
+}
+
+.trix-content p:not(:last-child) {
+  margin-bottom: 1em;
+}
+
+.trix-content pre {
+  background: light-dark(#eee, #333);
+}
+
+.trix-content .attachment--file,
+.trix-content .attachment--preview .attachment__caption {
+  color: inherit;
+}

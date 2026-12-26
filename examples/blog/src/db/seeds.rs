@@ -52,22 +52,23 @@ async fn user(db: &Db, name: &str) -> Result<User> {
 }
 
 const HELLO: &str = "\
-This page is app/views/posts/show.html, and what it says comes from src/db/seeds.rs.
-
-Open it in two windows, sign in as ada@example.com in one of them and as grace@example.com in the other, and \
-write a comment: it appears in both. The password is \"password\".
-
-What happens in the background is in the log, such as the mail that the author of a post gets about a comment. \
-/noolara/mailers shows what the mails look like.";
+<div>This page is <strong>app/views/posts/show.html</strong>, and what it says comes from <strong>src/db/seeds.rs</strong>.</div>
+<h1>To begin with</h1>
+<ol>
+<li>Open it in two windows, and sign in as <strong>ada@example.com</strong> in one of them and as \
+<strong>grace@example.com</strong> in the other. The password is <strong>password</strong>.</li>
+<li>Write a comment: it appears in both.</li>
+<li>Ada can edit this text, and drag a picture into it.</li>
+</ol>
+<div>What happens in the background is in the log, such as the mail that the author of a post gets about a comment. \
+In development, <a href=\"/noolara/mailers\">this page</a> shows what the mails look like.</div>";
 
 const NANOSECONDS: &str = "\
-That is how far light gets in a billionth of a second, which is why computers have to be small if they are to be fast.
-
+<div>That is how far light gets in a billionth of a second, which is why computers have to be small if they are to be fast.<br><br>\
 I have a wire of this length on my desk. A microsecond is a coil of almost a thousand feet, and programmers should \
-wear one around their neck, so that they know what they throw away.";
+wear one around their neck, so that they know what they <em>throw away</em>.</div>";
 
 const ENGINE: &str = "\
-It weaves algebraical patterns just as the loom weaves flowers and leaves.
-
-It can do whatever we know how to order it to perform, and it might act upon other things besides numbers: \
-if somebody taught it how sounds relate to each other, it could compose pieces of music.";
+<blockquote>It weaves algebraical patterns just as the loom weaves flowers and leaves.</blockquote>
+<div>It can do whatever we know how to order it to perform, and it might act upon other things besides numbers: \
+if somebody taught it how sounds relate to each other, it could compose pieces of music.</div>";

@@ -21,6 +21,7 @@ It began with `noolara new blog` and the generators, and has this in it:
 | Models with associations, validations, callbacks and scopes | `src/models/post.rs`, `comment.rs` |
 | Tags as text in a form, and as records in the database | `src/models/tag.rs`, `after_save` of `Post` |
 | Pictures in several sizes, checked before they are kept | `cover` of `Post` |
+| Texts with formatting and pictures, and an editor for them | `body` of `Post`, `app/views/rich_text`, `app/assets/stylesheets/rich_text.css` |
 | Signing in and up, forgotten passwords, attempts that are limited | `src/controllers/authentication.rs` and what is next to it |
 | Who may do what: drafts, posts and comments of others | `Post::visible_to`, `own_post`, `Comment::is_deletable_by` |
 | One action, several formats: HTML, JSON, Atom, Turbo Streams | `src/controllers/posts_controller.rs`, `comments_controller.rs` |

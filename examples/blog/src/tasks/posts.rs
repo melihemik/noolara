@@ -13,7 +13,8 @@ pub async fn import(app: App, args: Vec<String>) -> Result<()> {
             for file in files {
                 let text = tokio::fs::read_to_string(file).await?;
                 let (title, body) = text.trim().split_once('\n').unwrap_or((&text, ""));
-                let mut post = Post { title: title.into(), body: body.trim().into(), ..Default::default() };
+                let body = RichText::from_plain_text(body.trim());
+                let mut post = Post { title: title.into(), body: body.into(), ..Default::default() };
                 post.user = user.clone().into();
                 post.save(&db).await?;
                 println!("{file} is /posts/{}", post.to_param());

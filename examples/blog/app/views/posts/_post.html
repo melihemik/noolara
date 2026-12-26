@@ -6,7 +6,7 @@
     <div>
       <h2>{{ link_to(post.title, post) }}</h2>
       {{ render("byline", post=post) }}
-      <p>{{ post.body | truncate(180, separator=" ") }}</p>
+      <p>{{ post.words | truncate(180, separator=" ") }}</p>
     </div>
   </article>
 {% endcall %}

@@ -1,7 +1,7 @@
 engine:
   user: ada
   title: Notes on the Engine
-  body: It weaves algebraic patterns.
+  words: It weaves algebraic patterns.
   published_at: "2026-01-02T03:04"
   comments_count: 1
   tags: history, hardware
@@ -9,11 +9,11 @@ engine:
 compiler:
   user: grace
   title: The first compiler
-  body: Nobody believed that it could be done.
+  words: Nobody believed that it could be done.
   published_at: "2026-02-03T04:05"
   tags: software
 
 draft:
   user: ada
   title: Not finished yet
-  body: Only Ada sees this.
+  words: Only Ada sees this.
