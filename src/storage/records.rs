@@ -214,7 +214,7 @@ pub(crate) fn upload<'a, M: ModelSchema>(
                 let app = App::of(db)?;
                 let mut work: Vec<BoxFuture<'_, Result<()>>> = Vec::new();
                 for item in &mut state.items {
-                    work.push(Box::pin(app.storage().store(db, &mut item.file, options.service)));
+                    work.push(app.storage().store(db, &mut item.file, options.service));
                 }
                 let stored: Vec<Result<()>> = stream::iter(work).buffer_unordered(PARALLEL_UPLOADS).collect().await;
                 uploads.0.extend(state.items.iter().filter_map(|item| item.file.uploaded()));

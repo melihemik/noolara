@@ -229,7 +229,7 @@ use crate::app::{App, AppInner};
 use crate::config::{Config, ServiceConfig, StorageConfig};
 use crate::error::{Error, Result};
 use crate::http::Body;
-use crate::record::{Db, Query, Record};
+use crate::record::{BoxFuture, Db, Query, Record, boxed};
 use crate::security::MessageVerifier;
 use crate::support::time::now;
 use attachable::Source;
@@ -364,17 +364,19 @@ impl Storage {
     }
 
     /// Give a new file to a service.
-    async fn store(&self, db: &Db, file: &mut Attachable, service: Option<&str>) -> Result<()> {
-        if !file.source.is_here() {
-            return Ok(());
-        }
-        if !file.blob.key.is_empty() && Blob::where_eq("key", &file.blob.key).exists(&home(db)).await? {
-            return Err(Error::msg(format!("there is a file with the key {} already", file.blob.key)));
-        }
-        if file.blob.service_name.is_empty() {
-            file.blob.service_name = service.unwrap_or(&self.config.service).into();
-        }
-        file.upload(self.service(&file.blob.service_name)?).await
+    fn store<'a>(&'a self, db: &'a Db, file: &'a mut Attachable, service: Option<&'a str>) -> BoxFuture<'a, Result<()>> {
+        boxed(async move {
+            if !file.source.is_here() {
+                return Ok(());
+            }
+            if !file.blob.key.is_empty() && Blob::where_eq("key", &file.blob.key).exists(&home(db)).await? {
+                return Err(Error::msg(format!("there is a file with the key {} already", file.blob.key)));
+            }
+            if file.blob.service_name.is_empty() {
+                file.blob.service_name = service.unwrap_or(&self.config.service).into();
+            }
+            file.upload(self.service(&file.blob.service_name)?).await
+        })
     }
 
     /// Remember a file that was uploaded. It stays if the transaction is committed.

@@ -3,6 +3,7 @@
 use super::queue::NewJob;
 use super::{Adapter, Job, JobSystem, lock};
 use crate::error::Result;
+use crate::record::boxed;
 use crate::support::current;
 use crate::support::time::now;
 use chrono::{DateTime, Duration, Utc};
@@ -115,7 +116,7 @@ impl Enqueue<'_> {
             Ok(new)
         };
         let new = jobs.into_iter().map(new).collect::<Result<Vec<NewJob>>>()?;
-        if new.is_empty() { Ok(()) } else { Box::pin(self.jobs.push(new)).await }
+        if new.is_empty() { Ok(()) } else { boxed(self.jobs.push(new)).await }
     }
 
     /// Within a transaction, wait for its end like the other adapters.
@@ -123,7 +124,7 @@ impl Enqueue<'_> {
         let (app, region) = (self.jobs.app()?, current::region());
         let work = {
             let app = app.clone();
-            async move { app.scope_for(current::id(), Some(region), job.perform(app.clone())).await }
+            boxed(async move { app.scope_for(current::id(), Some(region), job.perform(app.clone())).await })
         };
         match app.database() {
             Some(db) => db.after_commit(|_| work).await,

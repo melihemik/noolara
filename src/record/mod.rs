@@ -83,3 +83,13 @@ pub use value::{FromValue, IntoValues, Json, ToValue, Value};
 
 /// A future whose type doesn't tell what it does.
 pub(crate) type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Put a future into a box that doesn't say what is in it.
+///
+/// Callbacks need that: those of two models may save each other's records, and a future can't
+/// contain itself. It's also for what applications use everywhere: the compiler gives up on futures
+/// that are nested too deeply ("overflow evaluating the requirement"), and only looks as far as the
+/// next box.
+pub(crate) fn boxed<'a, T>(future: impl Future<Output = T> + Send + 'a) -> BoxFuture<'a, T> {
+    Box::pin(future)
+}

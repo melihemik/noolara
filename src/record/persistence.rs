@@ -1,7 +1,7 @@
 //! Finding, saving and destroying records: the methods every model has.
 
-use super::BoxFuture;
 use super::associations::{count_associated, preload_all, update_parents};
+use super::boxed;
 use super::db::{Db, RecordEvent};
 use super::dirty::{self, LOCK_VERSION, overwrite};
 use super::encryption::conceal;
@@ -621,12 +621,6 @@ pub(crate) async fn refresh<M: Model>(record: &mut M, db: &Db, columns: &[&str])
         // A column without a value can't be read into every type, and the field has none already.
         if value.is_null() && record.attribute(column).is_none_or(|v| v.is_null()) { Ok(()) } else { overwrite(record, column, value) }
     })
-}
-
-/// Callbacks are boxed: those of two models may save each other's records, and a future can't
-/// contain itself.
-fn boxed<'a, T>(future: impl Future<Output = T> + Send + 'a) -> BoxFuture<'a, T> {
-    Box::pin(future)
 }
 
 /// Store the digest of a new `password`.

@@ -10,7 +10,7 @@ use crate::app::App;
 use crate::error::{Error, Result};
 use crate::monitoring::fault;
 use crate::record::key::LookupKey;
-use crate::record::{BoxFuture, ModelSchema, Value};
+use crate::record::{BoxFuture, ModelSchema, Value, boxed};
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::future::Future;
@@ -348,8 +348,7 @@ impl Db {
                 transaction.hooks().push(Hook::Committed(Box::new(|db, _| Box::pin(f(db)))));
                 Ok(())
             }
-            // In a box like all that apps do in callbacks, see `Db::run`.
-            None => Box::pin(f(self.clone())).await,
+            None => boxed(f(self.clone())).await,
         }
     }
 
@@ -381,7 +380,7 @@ impl Db {
                 transaction.hooks().push(Hook::Record(RecordHook { model: TypeId::of::<M>(), key, event, work }));
                 Ok(())
             }
-            _ => Box::pin(f(record, self.clone(), Some(event))).await,
+            _ => boxed(f(record, self.clone(), Some(event))).await,
         }
     }
 

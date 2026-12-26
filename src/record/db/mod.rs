@@ -98,6 +98,7 @@ pub(crate) use transaction::RecordEvent;
 
 use super::encryption::Encryption;
 use super::value::{FromValue, Value};
+use super::{BoxFuture, boxed};
 use crate::app::{App, AppInner};
 use crate::error::{Error, Result};
 use crate::monitoring;
@@ -343,10 +344,9 @@ impl Db {
         Ok(self.replicas.as_deref().filter(|_| is_question && asks_replica))
     }
 
-    /// The one way to the database: every statement passes through here. In a box, because the
-    /// compiler gives up on futures that are nested too deeply, and those of apps start here.
-    async fn run(&self, command: Command, sql: &str, params: &[Value]) -> Result<Reply> {
-        Box::pin(self.run_unboxed(command, sql, params)).await
+    /// The one way to the database: every statement passes through here.
+    fn run<'a>(&'a self, command: Command, sql: &'a str, params: &'a [Value]) -> BoxFuture<'a, Result<Reply>> {
+        boxed(self.run_unboxed(command, sql, params))
     }
 
     async fn run_unboxed(&self, command: Command, sql: &str, params: &[Value]) -> Result<Reply> {

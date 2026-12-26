@@ -86,6 +86,7 @@ use crate::config::{Config, MailerConfig};
 use crate::error::{Error, Result};
 use crate::jobs::{Job, Retry};
 use crate::monitoring;
+use crate::record::boxed;
 use crate::routing::BoxFuture;
 use crate::support::time::now;
 use crate::support::{current, humanize};
@@ -252,7 +253,7 @@ impl Mailer {
             return Ok(());
         };
         let message = Message::new(&mail, now())?;
-        let delivered = self.hand_over(&mail, &message).await;
+        let delivered = boxed(self.hand_over(&mail, &message)).await;
         if let Ok(app) = self.app() {
             let Mail { subject, from, to, cc, bcc, message_id, .. } = &mail;
             monitoring::publish_in(&app, "deliver.mailer", started, delivered.as_ref().err(), || {

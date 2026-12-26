@@ -80,7 +80,7 @@ use crate::app::{App, AppInner};
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::monitoring;
-use crate::record::Db;
+use crate::record::{BoxFuture, Db, boxed};
 use channel::{NewChannel, StreamsChannel, new_channel};
 use connection::{Anybody, Connect, connect};
 use database::Reader;
@@ -194,15 +194,17 @@ impl Cable {
     /// In a transaction the message waits until everybody can see what it's about: it is sent when
     /// the transaction is committed, and never if it's rolled back.
     pub async fn broadcast<T: Serialize + ?Sized>(&self, stream: impl Streamable, message: &T) -> Result<()> {
-        Box::pin(self.broadcast_json(stream.stream_name(), serde_json::to_string(message)?)).await
+        self.broadcast_json(stream.stream_name(), serde_json::to_string(message)?).await
     }
 
-    pub(crate) async fn broadcast_json(&self, stream: String, message: String) -> Result<()> {
-        let app = self.app()?;
-        match app.database().cloned() {
-            Some(db) => db.after_commit(move |_| async move { app.cable().publish(&stream, &message).await }).await,
-            None => self.publish(&stream, &message).await,
-        }
+    pub(crate) fn broadcast_json(&self, stream: String, message: String) -> BoxFuture<'_, Result<()>> {
+        boxed(async move {
+            let app = self.app()?;
+            match app.database().cloned() {
+                Some(db) => db.after_commit(move |_| async move { app.cable().publish(&stream, &message).await }).await,
+                None => self.publish(&stream, &message).await,
+            }
+        })
     }
 
     /// The database for the messages.
