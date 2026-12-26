@@ -1,3 +1,4 @@
 <p>{{ t(".intro", author=author, title=post.title) }}</p>
 <blockquote>{{ comment.body | simple_format }}</blockquote>
 <p>{{ link_to(t(".answer"), post_url(post, anchor=dom_id(comment))) }}</p>
+<p>{{ t(".by_mail") }}</p>

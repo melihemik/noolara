@@ -2,3 +2,4 @@ praise:
   post: engine
   user: grace
   body: Remarkable!
+  reply_token: praise

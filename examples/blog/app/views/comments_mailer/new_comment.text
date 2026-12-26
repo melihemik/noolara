@@ -3,3 +3,5 @@
 {{ comment.body | word_wrap }}
 
 {{ post_url(post, anchor=dom_id(comment)) }}
+
+{{ t(".by_mail") }}

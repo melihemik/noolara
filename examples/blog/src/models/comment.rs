@@ -13,6 +13,11 @@ pub struct Comment {
     pub user: BelongsTo<User>,
     #[validates(presence, length(max = 2000))]
     pub body: String,
+    /// Whoever has it can answer by mail, see `RepliesMailbox`.
+    #[secure_token]
+    #[normalizes(downcase)]
+    #[serde(skip)]
+    pub reply_token: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

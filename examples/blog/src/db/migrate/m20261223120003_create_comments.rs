@@ -8,6 +8,7 @@ impl Migration for CreateComments {
             t.references("post").not_null().foreign_key("posts");
             t.references("user").not_null().foreign_key("users");
             t.text("body").not_null();
+            t.string("reply_token").not_null().unique();
             t.timestamps();
         });
     }

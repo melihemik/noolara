@@ -29,6 +29,7 @@ It began with `noolara new blog` and the generators, and has this in it:
 | A channel with a script for it | `src/channels/readers_channel.rs`, `app/javascript/controllers/readers_controller.js` |
 | Work that is due later, and work that is due every day | `src/jobs` |
 | Mails, and what they look like at `/noolara/mailers` | `src/mailers`, `app/views/comments_mailer` |
+| Answers to these mails, which become comments. `/noolara/mailbox` has a form for trying it | `src/mailboxes` |
 | Two languages, chosen by the browser or the visitor | `config/locales`, `src/controllers/application_controller.rs` |
 | Parts of pages that are cached | `app/views/posts/_post.html` |
 | A command: `cargo run -- posts:import ada@example.com notes/*.txt` | `src/tasks/posts.rs` |

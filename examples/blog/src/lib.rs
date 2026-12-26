@@ -4,6 +4,7 @@ pub mod channels;
 pub mod controllers;
 pub mod db;
 pub mod jobs;
+pub mod mailboxes;
 pub mod mailers;
 pub mod models;
 pub mod routes;
@@ -19,6 +20,7 @@ pub fn application(config: Config) -> Application {
         .seeds(db::seeds::run)
         .include(jobs::register)
         .include(mailers::register)
+        .include(mailboxes::register)
         .include(channels::register)
         .include(tasks::register)
 }

@@ -80,6 +80,12 @@ en:
       subject: "%{author} has commented on “%{title}”"
       intro: "%{author} writes about “%{title}”:"
       answer: Answer
+      by_mail: "Answer this mail, and what you write becomes a comment, too."
+
+  replies_mailbox:
+    invalid:
+      subject: Your comment could not be published
+      intro: "Your answer to the comment on “%{title}” could not be published:"
 
   activerecord:
     models:

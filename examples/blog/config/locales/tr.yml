@@ -80,6 +80,12 @@ tr:
       subject: "%{author}, “%{title}” yazınıza yorum yaptı"
       intro: "%{author}, “%{title}” hakkında şunu yazdı:"
       answer: Yanıtla
+      by_mail: "Bu e-postayı yanıtlarsanız yazdıklarınız da yorum olarak eklenir."
+
+  replies_mailbox:
+    invalid:
+      subject: Yorumunuz yayımlanamadı
+      intro: "“%{title}” yazısındaki yoruma verdiğiniz yanıt yayımlanamadı:"
 
   activerecord:
     models:
