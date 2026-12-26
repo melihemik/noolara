@@ -1,6 +1,6 @@
 //! The tables for files.
 
-use crate::record::{ColumnType, Migration, Schema};
+use crate::record::{ColumnType, Dialect, Migration, Schema};
 
 pub(super) const BLOBS: &str = "active_storage_blobs";
 pub(super) const ATTACHMENTS: &str = "active_storage_attachments";
@@ -55,6 +55,12 @@ impl Migration for ExtendActiveStorageTables {
         // As long as MySQL allows with an index on all of these columns.
         s.change_column(ATTACHMENTS, "record_id", ColumnType::String(Some(191))).not_null();
         s.add_index(ATTACHMENTS, UNIQUE.0, true).name(UNIQUE.1);
+        s.only(Dialect::Postgres, |s| {
+            // Times were texts in version 0.2.
+            for table in [BLOBS, ATTACHMENTS] {
+                s.change_column(table, "created_at", ColumnType::DateTime);
+            }
+        });
         s.create_table(VARIANTS, |t| {
             t.references("blob").not_null().foreign_key(BLOBS);
             t.string("variation_digest").not_null();

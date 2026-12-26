@@ -1,7 +1,8 @@
 //! The operations of a migration, and how to undo them.
 
 use super::column::{AddedDefault, ColumnDef, ColumnDefault, ColumnType};
-use super::table::{AddedColumn, CheckDef, ForeignKeyDef, IndexDef, TableBuilder};
+use super::index::IndexDef;
+use super::table::{AddedColumn, CheckDef, ForeignKeyDef, TableBuilder};
 use crate::error::{Error, Result};
 use crate::record::BoxFuture;
 use crate::record::db::{Db, Dialect};
@@ -362,16 +363,25 @@ impl Schema {
 
     /// `add_index :posts, [:user_id, :created_at], unique: false`
     ///
+    /// Besides columns it can be about expressions, in some order:
+    ///
     /// ```
     /// # let mut s = noolara::record::Schema::new();
     /// s.add_index("posts", &["user_id", "created_at DESC"], false);
     /// s.add_index("users", &["LOWER(email)"], true).filter("deleted_at IS NULL").name("one_account");
+    /// s.add_index("posts", &["(likes + views)"], false);
+    /// // On MySQL only the beginning of a long text can be in an index.
+    /// s.add_index("posts", &["body(50)"], false);
+    /// // What only PostgreSQL knows: operator classes, collations and NULLS LAST.
+    /// s.add_index("posts", &["title gin_trgm_ops"], false).using("gin");
     /// ```
     pub fn add_index(&mut self, table: &str, columns: &[&str], unique: bool) -> &mut IndexDef {
         push!(self, AddIndex(=> IndexDef::new(table, columns, unique)))
     }
 
-    /// Give it the same options as when it was added, so that it can be added again.
+    /// Remove the index about these columns, whatever its name is, or the one that
+    /// [`name`](IndexDef::name) says. Give it the same options as when it was added, so that it
+    /// can be added again.
     pub fn remove_index(&mut self, table: &str, columns: &[&str]) -> &mut IndexDef {
         push!(self, RemoveIndex(=> IndexDef::new(table, columns, false)))
     }

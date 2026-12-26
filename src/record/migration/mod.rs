@@ -4,14 +4,16 @@
 mod apply;
 mod column;
 mod definition;
+mod index;
 mod migrator;
 mod schema;
 mod table;
 
 pub use column::{ColumnDef, ColumnDefault, ColumnType, OnDelete, Reference};
+pub use index::{IndexDef, index_name};
 pub use migrator::{MigrationStatus, Migrator};
 pub use schema::Schema;
-pub use table::{CheckDef, ForeignKeyDef, IndexDef, TableBuilder, index_name};
+pub use table::{CheckDef, ForeignKeyDef, TableBuilder};
 
 /// A schema migration. Implement either `change`, which is also run backwards to undo it, or `up`
 /// and `down`. The module it's in begins with its version, which is the time when it was written:
@@ -168,14 +170,6 @@ mod tests {
         let mut d = Schema::new();
         d.revert(|x| x.execute("SELECT 1"));
         assert!(d.to_sql(Dialect::Sqlite).is_err());
-    }
-
-    #[test]
-    fn long_index_names_are_shortened() {
-        assert_eq!(index_name("posts", &["user_id", "slug"]), "index_posts_on_user_id_and_slug");
-        let name = index_name("active_storage_attachments", &["record_type", "record_id", "name"]);
-        assert!(name.starts_with("idx_on_record_type_record_id_name_") && name.len() <= 62, "{name}");
-        assert_ne!(name, index_name("active_storage_attachment2", &["record_type", "record_id", "name"]));
     }
 
     #[tokio::test]

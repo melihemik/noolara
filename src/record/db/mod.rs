@@ -84,13 +84,13 @@ mod admin;
 mod dialect;
 mod driver;
 mod introspection;
+pub(crate) mod lexer;
 mod replicas;
 mod row;
 mod transaction;
 
 pub(crate) use admin::{name_of, numbered, sibling};
 pub use dialect::Dialect;
-pub(crate) use dialect::skip_opaque;
 pub use driver::PoolOptions;
 pub use introspection::{ColumnInfo, ForeignKeyInfo, IndexInfo};
 pub use row::{ExecResult, FromRow, Row};

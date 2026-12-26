@@ -1,7 +1,9 @@
 //! What the database knows about its tables.
 
+use super::lexer::{expression_length, is, mentions, source, tokens, unquoted};
 use super::{Db, Dialect, FromRow, Row};
 use crate::error::Result;
+use crate::record::value::{FromValue, Value};
 
 /// A column as it is in the database.
 #[derive(Debug, Clone, PartialEq)]
@@ -19,9 +21,81 @@ pub struct ColumnInfo {
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexInfo {
     pub name: String,
-    /// The columns; expressions are left out.
+    /// Columns and expressions, as migrations write them: `title`, `created_at DESC`,
+    /// `lower(email)`.
     pub columns: Vec<String>,
     pub unique: bool,
+    /// The condition of a partial index.
+    pub filter: Option<String>,
+    /// The kind of index, if it isn't the usual one: `gin`, `fulltext`.
+    pub using: Option<String>,
+    /// Columns that are only kept in the index.
+    pub include: Vec<String>,
+    /// Whether NULL counts as a value like others (PostgreSQL).
+    pub nulls_not_distinct: bool,
+}
+
+impl IndexInfo {
+    fn new(name: String, unique: bool, columns: Vec<String>) -> Self {
+        IndexInfo { name, columns, unique, filter: None, using: None, include: Vec::new(), nulls_not_distinct: false }
+    }
+
+    /// Read the statement that creates an index, which is all that SQLite and PostgreSQL say.
+    fn parse(name: String, unique: bool, sql: &str, d: Dialect) -> Option<Self> {
+        let all = tokens(sql, d);
+        let find = |keyword: &str| all.iter().position(|token| is(Some(token), keyword));
+        let items = |list: usize| {
+            let inner = all.get(list)?.strip_prefix('(')?.strip_suffix(')')?;
+            Some(tokens(inner, d).split(|token| *token == ",").map(|item| indexed(inner, item)).collect())
+        };
+        let list = find("ON").and_then(|on| (on..all.len()).find(|i| all[*i].starts_with('(')))?;
+        let mut index = Self::new(name, unique, items(list)?);
+        let condition = find("WHERE").map_or(&[][..], |start| &all[start + 1..]);
+        index.filter = match condition {
+            [] => None,
+            // PostgreSQL adds parentheses.
+            [only] => Some(only.strip_prefix('(').and_then(|sql| sql.strip_suffix(')')).unwrap_or(only).to_string()),
+            _ => Some(source(sql, condition)),
+        };
+        index.using =
+            find("USING").filter(|i| *i < list).and_then(|i| all.get(i + 1)).filter(|method| **method != "btree").map(|m| m.to_string());
+        index.include = find("INCLUDE").and_then(|i| items(i + 1)).unwrap_or_default();
+        index.nulls_not_distinct = find("DISTINCT").is_some_and(|i| i > list && is(all.get(i - 1), "NOT"));
+        Some(index)
+    }
+
+    /// Whether a column is in the index, in an expression or in the condition.
+    pub(crate) fn mentions(&self, column: &str, d: Dialect) -> bool {
+        self.columns.iter().chain(&self.include).chain(&self.filter).any(|sql| mentions(sql, column, d))
+    }
+}
+
+/// A column or an expression with its options, the way that migrations write it.
+fn indexed(whole: &str, item: &[&str]) -> String {
+    let (target, options) = item.split_at(expression_length(item));
+    let target = match target {
+        [group] if group.starts_with('(') => {
+            let mut group = *group;
+            while let Some(inner) = group.strip_prefix('(').and_then(|inner| inner.strip_suffix(')')) {
+                match tokens(inner, Dialect::Postgres)[..] {
+                    [only] if only.starts_with('(') => group = only,
+                    _ => break,
+                }
+            }
+            group.to_string()
+        }
+        [only] => unquoted(only),
+        // PostgreSQL adds a cast to `LOWER(email)`: `lower((email)::text)`.
+        [function, arguments] if arguments.starts_with('(') => {
+            let inner = arguments.trim_start_matches('(').trim_end_matches(')');
+            let column = inner.strip_suffix(")::text").unwrap_or(inner);
+            let is_name = !column.is_empty() && unquoted(column).chars().all(|c| c.is_alphanumeric() || c == '_');
+            if is_name { format!("{function}({})", unquoted(column)) } else { source(whole, target) }
+        }
+        _ => format!("({})", source(whole, target)),
+    };
+    let options = options.iter().filter(|option| !option.eq_ignore_ascii_case("ASC")).map(|option| option.to_string());
+    [target].into_iter().chain(options).collect::<Vec<_>>().join(" ")
 }
 
 /// A foreign key as it is in the database.
@@ -88,32 +162,60 @@ impl Db {
 
     /// The indexes of a table, without its primary key.
     pub async fn indexes(&self, table: &str) -> Result<Vec<IndexInfo>> {
-        let sql = match self.dialect() {
+        let d = self.dialect();
+        let sql = match d {
+            // Those of UNIQUE constraints have no statement.
             Dialect::Sqlite => {
-                "SELECT l.name, l.\"unique\", (SELECT group_concat(i.name, ',') FROM pragma_index_info(l.name) i) \
-                 FROM pragma_index_list(?) l WHERE l.origin <> 'pk' ORDER BY l.name"
+                "SELECT l.name, l.\"unique\", m.sql, (SELECT group_concat(i.name, ',') FROM pragma_index_info(l.name) i) \
+                 FROM pragma_index_list(?) l LEFT JOIN sqlite_master m ON m.type = 'index' AND m.name = l.name \
+                 WHERE l.origin <> 'pk' ORDER BY l.name"
             }
             Dialect::Postgres => {
-                "SELECT ic.relname::text, i.indisunique, string_agg(a.attname::text, ',' ORDER BY k.position) \
+                "SELECT ic.relname::text, i.indisunique, pg_get_indexdef(i.indexrelid), NULL::text \
                  FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid \
-                 CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, position) \
-                 LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
                  WHERE i.indrelid = to_regclass(quote_ident(current_schema()) || '.' || quote_ident(?)) AND NOT i.indisprimary \
-                 GROUP BY ic.relname, i.indisunique ORDER BY ic.relname"
+                 ORDER BY ic.relname"
             }
-            Dialect::MySql => {
-                "SELECT index_name, MAX(non_unique) = 0, GROUP_CONCAT(column_name ORDER BY seq_in_index) \
-                 FROM information_schema.statistics \
-                 WHERE table_schema = DATABASE() AND table_name = ? AND index_name <> 'PRIMARY' GROUP BY index_name ORDER BY index_name"
-            }
+            Dialect::MySql => return self.indexes_of_mysql(table).await,
         };
-        let rows = self.fetch_all(sql, &[table.into()]).await?;
         let index = |row: Row| {
-            let (name, unique, columns) = <(String, bool, Option<String>)>::from_row(row)?;
-            let columns = columns.unwrap_or_default().split(',').filter(|c| !c.is_empty()).map(String::from).collect();
-            Ok(IndexInfo { name, columns, unique })
+            let (name, unique, sql, columns) = <(String, bool, Option<String>, Option<String>)>::from_row(row)?;
+            let columns = || columns.unwrap_or_default().split(',').filter(|c| !c.is_empty()).map(String::from).collect();
+            let parsed = sql.and_then(|sql| IndexInfo::parse(name.clone(), unique, &sql, d));
+            Ok(parsed.unwrap_or_else(|| IndexInfo::new(name, unique, columns())))
         };
-        rows.into_iter().map(index).collect()
+        self.fetch_all(sql, &[table.into()]).await?.into_iter().map(index).collect()
+    }
+
+    async fn indexes_of_mysql(&self, table: &str) -> Result<Vec<IndexInfo>> {
+        // Not all versions have the column `expression`.
+        let sql = "SELECT index_name, non_unique = 0, index_type, column_name, sub_part, collation, s.* \
+                   FROM information_schema.statistics s \
+                   WHERE table_schema = DATABASE() AND table_name = ? AND index_name <> 'PRIMARY' ORDER BY index_name, seq_in_index";
+        let mut indexes: Vec<IndexInfo> = Vec::new();
+        for row in self.fetch_all(sql, &[table.into()]).await? {
+            let expression = row.columns().iter().position(|name| name.eq_ignore_ascii_case("expression"));
+            let expression = expression.map_or(Ok(None), |i| Option::<String>::from_value(row.values()[i].clone()))?;
+            type Part = (String, bool, String, Option<String>, Option<i64>, Option<String>);
+            let (name, unique, kind, column, length, order) = <Part>::from_row(first_values(row, 6))?;
+            let mut part = match (column, expression) {
+                (Some(column), _) => length.map_or(column.clone(), |length| format!("{column}({length})")),
+                (None, Some(expression)) => {
+                    let expression = expression.replace("\\'", "'");
+                    indexed(&expression, &tokens(&expression, Dialect::MySql))
+                }
+                (None, None) => continue,
+            };
+            if order.as_deref() == Some("D") {
+                part.push_str(" DESC");
+            }
+            if indexes.last().is_none_or(|last| last.name != name) {
+                let using = Some(kind.to_lowercase()).filter(|kind| ["fulltext", "spatial"].contains(&kind.as_str()));
+                indexes.push(IndexInfo { using, ..IndexInfo::new(name, unique, Vec::new()) });
+            }
+            indexes.last_mut().expect("just pushed").columns.push(part);
+        }
+        Ok(indexes)
     }
 
     /// The foreign keys of a table.
@@ -139,5 +241,38 @@ impl Db {
             Ok(ForeignKeyInfo { name, column, to_table, to_column })
         };
         rows.into_iter().map(key).collect()
+    }
+}
+
+fn first_values(row: Row, count: usize) -> Row {
+    let columns = row.columns()[..count].to_vec();
+    let values: Vec<Value> = row.into_values().into_iter().take(count).collect();
+    Row::new(columns.into(), values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statements_of_indexes() {
+        let parse = |sql: &str, d: Dialect| IndexInfo::parse("i".into(), false, sql, d).unwrap();
+        let index = parse(
+            "CREATE UNIQUE INDEX i ON public.posts USING btree (lower((email)::text), \"userId\" DESC NULLS LAST, ((likes + views))) \
+             INCLUDE (title) NULLS NOT DISTINCT WITH (fillfactor='70') WHERE ((deleted_at IS NULL) AND (on_sale IS NULL))",
+            Dialect::Postgres,
+        );
+        assert_eq!(index.columns, ["lower(email)", "userId DESC NULLS LAST", "(likes + views)"]);
+        assert_eq!((index.include, index.nulls_not_distinct, index.using), (vec!["title".to_string()], true, None));
+        assert_eq!(index.filter.as_deref(), Some("(deleted_at IS NULL) AND (on_sale IS NULL)"));
+
+        let index = parse("CREATE INDEX i ON public.\"Posts\" USING gin (title gin_trgm_ops, COALESCE(a, b))", Dialect::Postgres);
+        assert_eq!(index.columns, ["title gin_trgm_ops", "COALESCE(a, b)"]);
+        assert_eq!((index.using.as_deref(), index.filter, index.nulls_not_distinct), (Some("gin"), None, false));
+
+        let index =
+            parse("create index if not exists `on` on [posts] (`title` ASC, a + b desc, LOWER(`name`)) where a <> ')'", Dialect::Sqlite);
+        assert_eq!(index.columns, ["title", "(a + b) desc", "LOWER(name)"]);
+        assert_eq!(index.filter.as_deref(), Some("a <> ')'"));
     }
 }

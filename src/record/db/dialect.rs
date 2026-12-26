@@ -1,5 +1,6 @@
 //! SQL dialects: identifier quoting, placeholders and feature differences.
 
+use super::lexer::skip_opaque;
 use crate::error::{Error, Result};
 use crate::record::value::Value;
 use std::borrow::Cow;
@@ -244,42 +245,6 @@ impl<'a> Iterator for Tokens<'a> {
             self.pos = skip_opaque(self.sql, self.pos, self.dialect).unwrap_or(self.pos + 1);
         }
         (self.pos > start).then(|| Token::Text(&self.sql[start..self.pos]))
-    }
-}
-
-/// If a string, quoted identifier, comment or dollar-quoted body starts at `pos`, return the
-/// position just after it.
-pub(crate) fn skip_opaque(sql: &str, pos: usize, dialect: Dialect) -> Option<usize> {
-    let bytes = sql.as_bytes();
-    let rest = &sql[pos..];
-    match bytes[pos] {
-        quote @ (b'\'' | b'"' | b'`') => {
-            let mut i = pos + 1;
-            while i < bytes.len() {
-                // Only MySQL treats a backslash inside a string as an escape.
-                if bytes[i] == b'\\' && dialect == Dialect::MySql && quote != b'`' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == quote {
-                    // A doubled quote continues the string; two adjacent strings look the same.
-                    return Some(i + 1);
-                }
-                i += 1;
-            }
-            Some(bytes.len())
-        }
-        b'-' if rest.starts_with("--") => Some(rest.find('\n').map(|n| pos + n + 1).unwrap_or(bytes.len())),
-        b'/' if rest.starts_with("/*") => Some(rest.find("*/").map(|n| pos + n + 2).unwrap_or(bytes.len())),
-        b'$' if dialect == Dialect::Postgres => {
-            let end = rest[1..].find('$')? + 1;
-            let tag = &rest[..=end];
-            if !tag[1..end].chars().all(|c| c.is_alphanumeric() || c == '_') || tag[1..end].starts_with(|c: char| c.is_ascii_digit()) {
-                return None;
-            }
-            rest[tag.len()..].find(tag).map(|n| pos + tag.len() + n + tag.len())
-        }
-        _ => None,
     }
 }
 

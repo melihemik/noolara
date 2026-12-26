@@ -5,7 +5,7 @@
 
 use super::queue::{Claimed, FailedJob, JobStats, NewJob, Outcome, Queues};
 use crate::error::{Error, Result};
-use crate::record::{Db, FromRow, Migration, Query, Row, Schema, ToValue, Value};
+use crate::record::{ColumnType, Db, Dialect, FromRow, Migration, Query, Row, Schema, ToValue, Value};
 use crate::support::current::Region;
 use crate::support::time::{Tz, now};
 use crate::values;
@@ -277,6 +277,14 @@ impl Migration for ExtendNoolaraJobs {
                 .filter("finished_at IS NULL AND failed_at IS NULL")
                 .name("index_noolara_jobs_unfinished");
             t.index(&["finished_at"], false);
+        });
+        s.up_only(|s| {
+            s.only(Dialect::Postgres, |s| {
+                // Times were texts in version 0.2.
+                for column in ["run_at", "locked_at", "finished_at", "failed_at", "created_at"] {
+                    s.change_column(TABLE, column, ColumnType::DateTime);
+                }
+            });
         });
     }
 }

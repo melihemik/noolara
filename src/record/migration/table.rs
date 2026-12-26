@@ -1,7 +1,8 @@
-//! Tables, indexes and constraints.
+//! Tables and constraints.
 
 use super::column::{ColumnDef, ColumnType, OnDelete, Reference};
-use crate::error::{Error, Result};
+use super::index::IndexDef;
+use crate::error::Result;
 use crate::record::db::{Dialect, ForeignKeyInfo};
 use crate::support::{pluralize, singularize};
 
@@ -9,7 +10,7 @@ use crate::support::{pluralize, singularize};
 const MAX_NAME: usize = 62;
 
 /// A name that is too long is cut and made unique with a digest of the whole.
-fn limited(name: &str, short: &str) -> String {
+pub(super) fn limited(name: &str, short: &str) -> String {
     if name.len() <= MAX_NAME {
         return name.to_string();
     }
@@ -19,111 +20,6 @@ fn limited(name: &str, short: &str) -> String {
         end -= 1;
     }
     format!("{}_{digest}", &short[..end])
-}
-
-/// `index_posts_on_user_id_and_slug`
-pub fn index_name(table: &str, columns: &[&str]) -> String {
-    let words = |column: &&str| {
-        let expression = column.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|word| !word.is_empty());
-        expression.collect::<Vec<_>>().join("_").to_lowercase()
-    };
-    let columns: Vec<String> = columns.iter().map(words).collect();
-    limited(&format!("index_{table}_on_{}", columns.join("_and_")), &format!("idx_on_{}", columns.join("_")))
-}
-
-/// An index, with chainable options.
-#[derive(Debug, Clone, PartialEq)]
-pub struct IndexDef {
-    pub table: String,
-    /// Column names, also with a direction (`created_at DESC`), or a function (`LOWER(email)`).
-    pub columns: Vec<String>,
-    pub unique: bool,
-    pub name: String,
-    /// The condition of a partial index.
-    pub filter: Option<String>,
-    pub using: Option<String>,
-    pub concurrently: bool,
-}
-
-impl IndexDef {
-    pub fn new(table: &str, columns: &[&str], unique: bool) -> Self {
-        IndexDef {
-            table: table.to_string(),
-            columns: columns.iter().map(|c| c.to_string()).collect(),
-            unique,
-            name: index_name(table, columns),
-            filter: None,
-            using: None,
-            concurrently: false,
-        }
-    }
-
-    pub fn unique(&mut self) -> &mut Self {
-        self.unique = true;
-        self
-    }
-
-    /// Another name than `index_posts_on_title`.
-    pub fn name(&mut self, name: &str) -> &mut Self {
-        self.name = name.to_string();
-        self
-    }
-
-    /// Index only some rows (`where: "deleted_at IS NULL"`). MySQL has no such indexes: there it
-    /// covers all rows, and a unique one is an error.
-    pub fn filter(&mut self, condition: &str) -> &mut Self {
-        self.filter = Some(condition.to_string());
-        self
-    }
-
-    /// PostgreSQL's kinds of indexes: `using("gin")`. Ignored by other databases.
-    pub fn using(&mut self, method: &str) -> &mut Self {
-        self.using = Some(method.to_string());
-        self
-    }
-
-    /// Build the index without blocking writes, on PostgreSQL. Needs a migration with
-    /// [`transactional`](super::Migration::transactional) turned off.
-    pub fn concurrently(&mut self) -> &mut Self {
-        self.concurrently = true;
-        self
-    }
-
-    pub(super) fn sql(&self, d: Dialect) -> Result<String> {
-        if d == Dialect::MySql && self.unique && self.filter.is_some() {
-            return Err(Error::Migration(format!("MySQL has no partial indexes, and {} would make all rows unique", self.name)));
-        }
-        let columns = self.columns.iter().map(|column| {
-            let (column, direction) = match column.rsplit_once(' ') {
-                Some((column, direction)) if ["ASC", "DESC"].contains(&direction.to_uppercase().as_str()) => {
-                    (column, format!(" {direction}"))
-                }
-                _ => (column.as_str(), String::new()),
-            };
-            let sql = d.quote(column);
-            if d == Dialect::MySql && sql.ends_with(')') { format!("({sql}){direction}") } else { format!("{sql}{direction}") }
-        });
-        let postgres = |sql: String| if d == Dialect::Postgres { sql } else { String::new() };
-        Ok(format!(
-            "CREATE {}INDEX {}{} ON {}{} ({}){}",
-            if self.unique { "UNIQUE " } else { "" },
-            if self.concurrently { postgres("CONCURRENTLY ".into()) } else { String::new() },
-            d.quote_ident(&self.name),
-            d.quote_ident(&self.table),
-            self.using.as_ref().map(|using| postgres(format!(" USING {using}"))).unwrap_or_default(),
-            columns.collect::<Vec<_>>().join(", "),
-            self.filter.as_ref().filter(|_| d != Dialect::MySql).map(|filter| format!(" WHERE {filter}")).unwrap_or_default(),
-        ))
-    }
-
-    pub(super) fn drop_sql(&self, d: Dialect) -> String {
-        let name = d.quote_ident(&self.name);
-        match d {
-            Dialect::MySql => format!("DROP INDEX {name} ON {}", d.quote_ident(&self.table)),
-            Dialect::Postgres if self.concurrently => format!("DROP INDEX CONCURRENTLY {name}"),
-            _ => format!("DROP INDEX {name}"),
-        }
-    }
 }
 
 /// A foreign key between two tables, with chainable options.

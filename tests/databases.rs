@@ -565,3 +565,53 @@ async fn databases_of_the_framework() -> Result<()> {
     assert_eq!(app.cache().read::<String>("weather").await.as_deref(), Some("rain"));
     Ok(())
 }
+
+/// `{ name }`, as version 0.2 has stored it.
+#[derive(Serialize, Deserialize)]
+struct RenameJob {
+    name: String,
+}
+
+impl Job for RenameJob {
+    async fn perform(self, app: App) -> Result<()> {
+        Cat::query().update_all(app.db()?, &[("name", self.name.into())]).await?;
+        Ok(())
+    }
+}
+
+/// The framework's tables of version 0.2, where times were texts, become those of today. That
+/// version couldn't make them on MySQL.
+#[tokio::test]
+async fn a_database_of_version_0_2() -> Result<()> {
+    let root = TempDir::new()?;
+    let url = place(&root, "old").await;
+    let number = match Dialect::from_url(&url)? {
+        Dialect::Sqlite => "INTEGER PRIMARY KEY AUTOINCREMENT",
+        Dialect::Postgres => "BIGSERIAL PRIMARY KEY",
+        Dialect::MySql => return Ok(()),
+    };
+    let db = Db::connect(&url).await?;
+    db.execute_batch(&include_str!("support/version_0_2.sql").replace("%number%", number)).await?;
+    std::fs::create_dir_all(root.path().join("storage/68/c9"))?;
+    std::fs::write(root.path().join("storage/68/c9/68c9baac740462c07fb74b0bc2f4"), "hello from 0.2")?;
+
+    let mut config = Config::defaults(Environment::Test);
+    (config.root, config.storage.root) = (root.path().to_path_buf(), "storage".into());
+    config.jobs.adapter = jobs::Adapter::Database;
+    let app = Application::with_config(config).database(db).migrations(vec![Box::new(CreateCats)]).job::<RenameJob>().build().await?;
+    assert_eq!(app.migrate().await?[0], "00000000000003 ExtendNoolaraJobs");
+
+    let db = app.db()?;
+    let tom = Cat::query().includes("photo").sole(db).await?;
+    let photo = tom.photo.get()?.expect("the file from before");
+    assert_eq!((photo.filename.as_str(), photo.created_at.timestamp()), ("note.txt", 1798319883));
+    let used = async {
+        let content = photo.download().await?;
+        photo.purge(db).await.map(|()| content)
+    };
+    assert_eq!(app.scope(used).await?, "hello from 0.2");
+    assert_eq!(app.jobs().stats().await?.ready, 1);
+    assert_eq!(app.jobs().work_off().await?, 1);
+    assert_eq!((Cat::query().sole(db).await?.name.as_str(), app.jobs().stats().await?.finished), ("Rex", 1));
+    Ok(())
+}

@@ -1,8 +1,9 @@
 //! Making the changes of a migration, including those that depend on what is in the database.
 
 use super::definition::{ColumnSql, Definition};
+use super::index::{IndexDef, index_name};
 use super::schema::Op;
-use super::table::{AddedColumn, index_name};
+use super::table::AddedColumn;
 use crate::error::{Error, Result};
 use crate::record::BoxFuture;
 use crate::record::db::{Db, Dialect};
@@ -26,12 +27,16 @@ pub(super) fn apply<'a>(db: &'a Db, op: &'a Op) -> BoxFuture<'a, Result<()>> {
             Op::RenameColumn(table, from, to) => {
                 run(db, op).await?;
                 let names = |columns: &[&str]| {
-                    let before: Vec<&str> = columns.iter().map(|column| if column == to { from } else { *column }).collect();
-                    (index_name(table, &before), index_name(table, columns))
+                    let before: Vec<String> = columns.iter().map(|column| rename_word(column, to, from)).collect();
+                    (index_name(table, &before.iter().map(String::as_str).collect::<Vec<_>>()), index_name(table, columns))
                 };
                 rename_indexes(db, table, names).await?;
             }
             Op::RenameIndex(table, from, to) => rename_index(db, table, from, to).await?,
+            Op::RemoveIndex(index) => match index.find(&db.indexes(&index.table).await?, d)? {
+                Some(found) => run(db, &Op::RemoveIndex(IndexDef { name: found.name.clone(), ..index.clone() })).await?,
+                None => return failed(format!("`{}` has no index `{}`", index.table, index.name)),
+            },
             Op::RemoveColumn(table, column, _) if d == Dialect::MySql => {
                 // Others drop its foreign key together with the column.
                 for key in db.foreign_keys(table).await?.into_iter().filter(|key| key.column == *column) {
@@ -57,6 +62,16 @@ pub(super) fn apply<'a>(db: &'a Db, op: &'a Op) -> BoxFuture<'a, Result<()>> {
         }
         Ok(())
     })
+}
+
+/// `lower(title) DESC` with another name for the column.
+fn rename_word(sql: &str, from: &str, to: &str) -> String {
+    let is_part = |c: char| c.is_alphanumeric() || c == '_';
+    let words = sql.split_inclusive(|c| !is_part(c)).map(|part| {
+        let word = part.trim_end_matches(|c| !is_part(c));
+        if word == from { part.replacen(from, to, 1) } else { part.to_string() }
+    });
+    words.collect()
 }
 
 async fn run(db: &Db, op: &Op) -> Result<()> {
@@ -170,8 +185,9 @@ async fn rebuild(db: &Db, op: &Op) -> Result<()> {
 
     // An index goes with its columns.
     let indexes = db.indexes(table).await?;
-    let is_left = |column: &String| new.columns.iter().any(|c| c.name.eq_ignore_ascii_case(column));
-    let lost: Vec<&str> = indexes.iter().filter(|i| !i.columns.iter().all(is_left)).map(|i| i.name.as_str()).collect();
+    let gone: Vec<&str> = old.columns.iter().map(|c| c.name.as_str()).filter(|name| new.column(name).is_none()).collect();
+    let lost = indexes.iter().filter(|index| gone.iter().any(|column| index.mentions(column, d)));
+    let lost: Vec<&str> = lost.map(|index| index.name.as_str()).collect();
     let sql = "SELECT name, sql FROM sqlite_master WHERE tbl_name = ? AND type IN ('index', 'trigger') AND sql IS NOT NULL ORDER BY rowid";
     let others = db.fetch_all(sql, &named).await?;
     let others = others.into_iter().map(crate::record::db::FromRow::from_row).collect::<Result<Vec<(String, String)>>>()?;

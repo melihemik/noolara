@@ -3,91 +3,8 @@
 
 use super::column::{ColumnDef, ColumnType};
 use super::table::{CheckDef, ForeignKeyDef};
-use crate::record::db::{Dialect, skip_opaque};
-use std::ops::Range;
-
-/// The words, names, strings and groups in parentheses of a piece of SQL.
-fn tokens(sql: &str, dialect: Dialect) -> Vec<&str> {
-    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.');
-    let mut tokens = Vec::new();
-    let mut pos = 0;
-    while pos < sql.len() {
-        let rest = &sql[pos..];
-        let first = rest.chars().next().unwrap_or(' ');
-        if first.is_whitespace() {
-            pos += first.len_utf8();
-            continue;
-        }
-        if let Some(end) = skip_opaque(sql, pos, dialect) {
-            if !rest.starts_with("--") && !rest.starts_with("/*") {
-                tokens.push(&sql[pos..end]);
-            }
-            pos = end;
-            continue;
-        }
-        let length = match first {
-            '(' => group(sql, pos, dialect) - pos,
-            '[' => rest.find(']').map_or(rest.len(), |end| end + 1),
-            c if is_word(c) => rest.find(|c| !is_word(c)).unwrap_or(rest.len()),
-            c => c.len_utf8(),
-        };
-        tokens.push(&sql[pos..pos + length]);
-        pos += length;
-    }
-    tokens
-}
-
-/// The end of the group that opens at `start`.
-fn group(sql: &str, start: usize, dialect: Dialect) -> usize {
-    let (mut pos, mut depth) = (start, 0);
-    while pos < sql.len() {
-        if let Some(end) = skip_opaque(sql, pos, dialect) {
-            pos = end;
-            continue;
-        }
-        match sql.as_bytes()[pos] {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            _ => {}
-        }
-        pos += 1;
-        while !sql.is_char_boundary(pos) {
-            pos += 1;
-        }
-        if depth == 0 {
-            return pos;
-        }
-    }
-    sql.len()
-}
-
-/// Where a token lies in the text it was cut from.
-fn span(whole: &str, token: &str) -> Range<usize> {
-    let start = token.as_ptr() as usize - whole.as_ptr() as usize;
-    start..start + token.len()
-}
-
-/// The text from the first to the last of some tokens, exactly as it was written.
-fn source(whole: &str, tokens: &[&str]) -> String {
-    match tokens {
-        [] => String::new(),
-        [first, .., last] => whole[span(whole, first).start..span(whole, last).end].to_string(),
-        [only] => only.to_string(),
-    }
-}
-
-fn unquoted(name: &str) -> String {
-    for (open, close) in [('"', '"'), ('`', '`'), ('[', ']')] {
-        if let Some(inner) = name.strip_prefix(open).and_then(|name| name.strip_suffix(close)) {
-            return inner.replace(&format!("{close}{close}"), &close.to_string());
-        }
-    }
-    name.to_string()
-}
-
-fn is(token: Option<&&str>, keyword: &str) -> bool {
-    token.is_some_and(|token| token.eq_ignore_ascii_case(keyword))
-}
+use crate::record::db::Dialect;
+use crate::record::db::lexer::{is, mentions, source, tokens, unquoted};
 
 /// The parts of a `CREATE TABLE` statement.
 #[derive(Debug, Clone, PartialEq)]
@@ -147,9 +64,15 @@ impl Definition {
         self.columns.extend(ColumnSql::parse(&sql, &tokens(&sql, self.dialect)));
     }
 
-    /// Remove a column with its foreign key; `false` if there is no such column.
+    /// Remove a column with its foreign key and all other constraints that speak of it, as other
+    /// databases do; `false` if there is no such column.
     pub fn remove_column(&mut self, name: &str) -> bool {
         self.remove_foreign_key(name, None);
+        let dialect = self.dialect;
+        let is_about = |sql: &String| {
+            tokens(sql, dialect).into_iter().find(|token| token.starts_with('(')).is_some_and(|c| mentions(c, name, dialect))
+        };
+        self.constraints.retain(|sql| !is_about(sql));
         let before = self.columns.len();
         self.columns.retain(|c| !c.name.eq_ignore_ascii_case(name));
         self.columns.len() < before
@@ -348,6 +271,8 @@ mod tests {
         assert_eq!(change("price", to_text), "`price` TEXT CONSTRAINT positive CHECK (price > 0)");
         assert!(posts.remove_foreign_key("user_id", Some("users")) && !posts.remove_foreign_key("user_id", None));
         assert!(!posts.remove_foreign_key("price", Some("users")) && posts.remove_foreign_key("price", None));
+        let mut without_title = posts.clone();
+        assert!(without_title.remove_column("title") && !without_title.remove_check("chk"));
         assert!(posts.remove_check("chk") && !posts.remove_check("chk"));
         assert!(posts.remove_column("key"));
         let sql = posts.sql("p");

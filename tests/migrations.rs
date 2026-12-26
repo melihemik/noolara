@@ -214,6 +214,125 @@ async fn references_keys_and_types_change() {
     assert_eq!(db.foreign_keys("posts").await.unwrap()[0].to_table, "users");
 }
 
+/// Indexes are read back the way that migrations write them, and found by what they are about.
+#[tokio::test]
+async fn all_kinds_of_indexes() {
+    let db = support::database("mig_indexes").await;
+    let migrations = steps(&[
+        create_tables,
+        |s| {
+            s.add_index("posts", &["title", "seen_at DESC"], false);
+            s.add_index("posts", &["LOWER(title)"], false).name("by_title");
+            s.add_index("posts", &["(views + 1)"], false).name("one_more");
+            s.add_index("posts", &["notes(20)"], false).filter("notes <> 'a, (b'").name("notes");
+            s.add_index("posts", &["COALESCE(views, 0) DESC", "id"], true).include(&["title"]).name("covering");
+            s.only(Dialect::Postgres, |s| {
+                s.add_index("posts", &["views DESC NULLS LAST"], true).nulls_not_distinct().name("one_null").filter("id > 5");
+                s.add_index("users", &["email text_pattern_ops"], false).name("beginnings").using("btree");
+                s.add_index("users", &["to_tsvector('simple', email)"], false).name("words").using("gin");
+            });
+            s.only(Dialect::MySql, |s| {
+                s.add_index("posts", &["title", "notes"], false).name("words").using("fulltext");
+            });
+        },
+        |s| {
+            // Somebody else has given it a name.
+            s.remove_index("posts", &["lower(title)"]);
+            s.remove_index("posts", &["(views + 1)"]).name("one_more");
+            s.remove_index("posts", &["title", "seen_at"]);
+        },
+        |s| {
+            s.remove_index("posts", &["title"]);
+        },
+    ]);
+    let migrator = Migrator::new(&db, &migrations);
+    migrator.migrate_to("2").await.unwrap();
+    let all: Vec<_> = db.indexes("posts").await.unwrap().into_iter().chain(db.indexes("users").await.unwrap()).collect();
+    let index = |name: &str| all.iter().find(|index| index.name == name).unwrap_or_else(|| panic!("{name} is not in {all:#?}"));
+    let long = index("index_posts_on_title_and_seen_at_desc");
+    assert_eq!((long.columns.join(", ").as_str(), long.unique, &long.filter, &long.using), ("title, seen_at DESC", false, &None, &None));
+    assert_eq!(index("by_title").columns[0].to_lowercase(), "lower(title)");
+    assert!(index("one_more").columns[0].starts_with("(") && index("one_more").columns[0].contains("views"), "{:?}", index("one_more"));
+    let covering = index("covering");
+    assert!(covering.unique && covering.columns.len() == 2 && covering.columns[0].to_lowercase().starts_with("coalesce("), "{covering:?}");
+    assert!(covering.columns[0].ends_with(" DESC") && covering.columns[1] == "id", "{covering:?}");
+    assert!(index("index_users_on_email").unique);
+    let notes = index("notes");
+    match db.dialect() {
+        Dialect::MySql => {
+            assert_eq!((notes.columns.as_slice(), &notes.filter), (["notes(20)".to_string()].as_slice(), &None));
+            assert_eq!((index("words").using.as_deref(), index("words").columns.len()), (Some("fulltext"), 2));
+        }
+        dialect => {
+            assert_eq!(notes.columns, ["notes"]);
+            assert!(notes.filter.as_ref().is_some_and(|filter| filter.contains("'a, (b'") && !filter.starts_with('(')), "{notes:?}");
+            assert_eq!(covering.include.is_empty(), dialect == Dialect::Sqlite);
+        }
+    }
+    if db.dialect() == Dialect::Postgres {
+        let one_null = index("one_null");
+        assert_eq!((one_null.columns.join("").as_str(), one_null.nulls_not_distinct), ("views DESC NULLS LAST", true));
+        assert_eq!((one_null.filter.as_deref(), &one_null.using), (Some("id > 5"), &None));
+        assert_eq!(index("beginnings").columns, ["email text_pattern_ops"]);
+        assert_eq!((index("words").using.as_deref(), index("words").columns[0].contains("to_tsvector(")), (Some("gin"), true));
+    }
+
+    migrator.migrate_to("3").await.unwrap();
+    let left = indexes(&db, "posts").await;
+    assert!(
+        !left.iter().any(|name| ["by_title", "one_more", "index_posts_on_title_and_seen_at_desc"].contains(&name.as_str())),
+        "{left:?}"
+    );
+    let error = migrator.migrate().await.unwrap_err().to_string();
+    assert!(error.contains("`posts` has no index `index_posts_on_title`"), "{error}");
+}
+
+/// Indexes go where their columns go, also those with expressions and conditions.
+#[tokio::test]
+async fn indexes_follow_their_columns() {
+    let db = support::database("mig_follow").await;
+    let migrations = steps(&[
+        create_tables,
+        |s| {
+            s.add_index("posts", &["views DESC", "title"], false);
+            // MySQL refuses to rename columns that are in expressions.
+            for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+                s.only(dialect, |s| {
+                    s.add_index("posts", &["LOWER(title)", "id DESC"], false);
+                    s.add_index("posts", &["user_id"], false).filter("(views) > 3").name("popular");
+                });
+            }
+        },
+        |s| {
+            s.rename_column("posts", "title", "headline");
+            s.rename_table("posts", "articles");
+        },
+    ]);
+    let migrator = Migrator::new(&db, &migrations);
+    migrator.migrate().await.unwrap();
+    let names = indexes(&db, "articles").await;
+    assert!(names.contains(&"index_articles_on_views_desc_and_headline".to_string()), "{names:?}");
+    if db.dialect() == Dialect::MySql {
+        return migrator.rollback(3).await.map(|_| ()).unwrap();
+    }
+    assert!(names.contains(&"index_articles_on_lower_headline_and_id_desc".to_string()), "{names:?}");
+    migrator.rollback(1).await.unwrap();
+
+    // Without the column there is nothing left of what was about it.
+    let migrations = steps(&[
+        create_tables,
+        |_| {},
+        |s| {
+            s.change_column_null("posts", "notes", true);
+            s.remove_column("posts", "views");
+        },
+    ]);
+    Migrator::new(&db, &migrations).migrate().await.unwrap();
+    let mut names = indexes(&db, "posts").await;
+    names.sort();
+    assert_eq!(names, ["index_posts_on_lower_title_and_id_desc", "index_posts_on_user_id"]);
+}
+
 #[derive(Model, Debug, Clone, Default)]
 pub struct Topic {
     pub id: Id,
