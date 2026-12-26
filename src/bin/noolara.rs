@@ -9,6 +9,7 @@
 
 use noolara::config::Config;
 use noolara::generators;
+use std::path::Path;
 use std::process::{Command, ExitCode};
 
 const HELP: &str = "\
@@ -40,7 +41,7 @@ fn main() -> ExitCode {
 fn run(args: &[String]) -> noolara::Result<ExitCode> {
     let (command, rest) = args.split_first().map_or(("--help", args), |(command, rest)| (command.as_str(), rest));
     let root = Config::find_root();
-    let is_inside = root.join("Cargo.toml").is_file();
+    let is_inside = is_application(&root);
     match command {
         "new" => generators::new_app(&std::env::current_dir()?, rest)?,
         "generate" | "g" => generators::generate(&root, rest)?,
@@ -57,7 +58,15 @@ fn run(args: &[String]) -> noolara::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cargo(root: &std::path::Path, command: &[&str], args: &[String]) -> noolara::Result<ExitCode> {
+/// Whether there is an application in this directory. What is in that of the framework is this
+/// command, which would start itself again and again.
+fn is_application(root: &Path) -> bool {
+    let Ok(manifest) = std::fs::read_to_string(root.join("Cargo.toml")) else { return false };
+    let manifest: toml::Table = manifest.parse().unwrap_or_default();
+    manifest.get("package").and_then(|package| package.get("name")?.as_str()) != Some(env!("CARGO_PKG_NAME"))
+}
+
+fn cargo(root: &Path, command: &[&str], args: &[String]) -> noolara::Result<ExitCode> {
     let status = Command::new("cargo").args(command).args(args).current_dir(root).status()?;
     Ok(if status.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }

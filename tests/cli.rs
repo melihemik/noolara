@@ -4,7 +4,7 @@ mod support;
 
 use noolara::prelude::*;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 mod m20260101000001_create_posts {
@@ -219,6 +219,24 @@ fn outcome_of(output: std::process::Output) -> (bool, String) {
     let text = text.split_once(&format!("{START}\n")).unwrap_or_else(|| panic!("{text}{errors}")).1;
     let text = text.split_once(END).unwrap_or_else(|| panic!("{text}{errors}")).0;
     (output.status.success(), format!("{text}{errors}").trim().to_string())
+}
+
+/// In the directory of the framework there is no application either, but the command itself.
+#[test]
+fn outside_of_applications() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    for dir in [elsewhere.path(), Path::new(env!("CARGO_MANIFEST_DIR"))] {
+        let run = |command: &str| {
+            // Without a path there is no cargo that it could start.
+            let mut program = Command::new(env!("CARGO_BIN_EXE_noolara"));
+            let output = program.arg(command).current_dir(dir).env("PATH", "").env_remove("NOOLARA_ROOT").output().unwrap();
+            (output.status.success(), String::from_utf8([output.stdout, output.stderr].concat()).unwrap())
+        };
+        let (is_ok, help) = run("help");
+        assert!(is_ok && help.starts_with("Usage: noolara COMMAND"), "{help}");
+        let (is_ok, error) = run("routes");
+        assert!(!is_ok && error.starts_with("error: routes is for applications, and this isn't the directory of one"), "{error}");
+    }
 }
 
 /// Mail servers run a program for each mail, and give it to its standard input.
