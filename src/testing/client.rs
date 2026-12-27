@@ -1,5 +1,6 @@
 //! A browser for tests.
 
+use super::browser::Site;
 use super::database::{self, Place};
 use super::{Fixtures, TestCable, TestResponse};
 use crate::app::{App, Application};
@@ -8,7 +9,7 @@ use crate::http::cookies::cookie_pair;
 use crate::http::{Body, Request, UploadedFile, url};
 use crate::mailbox::{InboundEmail, IntoSource};
 use crate::record::{Db, Model};
-use crate::support::current;
+use crate::support::{current, lock};
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -19,20 +20,40 @@ struct Cookie {
     expires_at: Option<DateTime<Utc>>,
 }
 
-/// A browser for tests: it sends requests to an app in the same process, and keeps the cookies.
+/// What all browsers of a test have in common. It ends with the last of them.
+#[derive(Default)]
+pub(super) struct Grounds {
+    /// Where the [real ones](super::browser) go.
+    site: Mutex<Option<Arc<Site>>>,
+    fixtures: Fixtures,
+    /// Other tests get the databases when nobody is there to use them any more.
+    _places: Vec<Place>,
+}
+
+impl Grounds {
+    pub fn site(&self, app: &App) -> Result<Arc<Site>> {
+        let mut site = lock(&self.site);
+        if let Some(site) = &*site {
+            return Ok(site.clone());
+        }
+        Ok(site.insert(Site::start(app)?.into()).clone())
+    }
+}
+
+/// A browser for tests: it sends requests to an app in the same process, and keeps the cookies. It
+/// doesn't run any scripts. For that there is a [real one](Self::browser).
 pub struct TestClient {
     app: App,
-    fixtures: Arc<Fixtures>,
-    _places: Arc<Vec<Place>>,
     cookies: Mutex<BTreeMap<String, Cookie>>,
     headers: Mutex<Vec<(String, String)>>,
+    pub(super) grounds: Arc<Grounds>,
 }
 
 impl TestClient {
     /// A browser for this app, which is the [current one](App::current) for the test from now on.
     pub fn new(app: App) -> Self {
         current::set_app_of_test(&app);
-        TestClient { app, fixtures: Arc::default(), _places: Arc::default(), cookies: Mutex::default(), headers: Mutex::default() }
+        TestClient { app, cookies: Mutex::default(), headers: Mutex::default(), grounds: Arc::default() }
     }
 
     /// Build the application, run its migrations, and load the [`Fixtures`] in `tests/fixtures`.
@@ -40,12 +61,13 @@ impl TestClient {
     /// Each test has the [database for itself](super#the-database).
     pub async fn build(application: Application) -> Result<Self> {
         let (app, fixtures, places) = Box::pin(database::prepare(application)).await?;
-        Ok(TestClient { fixtures: fixtures.into(), _places: places.into(), ..TestClient::new(app) })
+        let grounds = Grounds { fixtures, _places: places, ..Grounds::default() };
+        Ok(TestClient { grounds: grounds.into(), ..TestClient::new(app) })
     }
 
     /// Another browser on the same app, without the cookies of this one (`open_session`).
     pub fn new_session(&self) -> Self {
-        TestClient { fixtures: self.fixtures.clone(), _places: self._places.clone(), ..TestClient::new(self.app.clone()) }
+        TestClient { grounds: self.grounds.clone(), ..TestClient::new(self.app.clone()) }
     }
 
     pub fn app(&self) -> &App {
@@ -59,7 +81,7 @@ impl TestClient {
     }
 
     pub fn fixtures(&self) -> &Fixtures {
-        &self.fixtures
+        &self.grounds.fixtures
     }
 
     /// A record from the [`Fixtures`], as it's in the database now:
@@ -75,7 +97,7 @@ impl TestClient {
     /// # }
     /// ```
     pub async fn fixture<M: Model>(&self, label: &str) -> M {
-        let find = async || self.fixtures.find(self.app.db_of(self.fixtures.database_of::<M>()?)?, label).await;
+        let find = async || self.fixtures().find(self.app.db_of(self.fixtures().database_of::<M>()?)?, label).await;
         find().await.unwrap_or_else(|e| panic!("{e}"))
     }
 
@@ -100,7 +122,16 @@ impl TestClient {
 
     /// Send this header with every request.
     pub fn default_header(&self, name: &str, value: &str) {
-        self.headers.lock().unwrap().push((name.to_ascii_lowercase(), value.to_string()));
+        lock(&self.headers).push((name.to_ascii_lowercase(), value.to_string()));
+    }
+
+    pub(super) fn default_headers(&self) -> Vec<(String, String)> {
+        lock(&self.headers).clone()
+    }
+
+    /// Name and value of each, as they are sent.
+    pub(super) fn cookies(&self) -> Vec<String> {
+        self.valid_cookies().iter().map(|(name, cookie)| cookie_pair(name, &cookie.value)).collect()
     }
 
     pub fn cookie(&self, name: &str) -> Option<String> {
@@ -109,17 +140,17 @@ impl TestClient {
 
     /// Give the browser a cookie that a script would set. Encrypted and signed ones need the app.
     pub fn set_cookie(&self, name: &str, value: &str) {
-        self.cookies.lock().unwrap().insert(name.into(), Cookie { value: value.into(), expires_at: None });
+        lock(&self.cookies).insert(name.into(), Cookie { value: value.into(), expires_at: None });
     }
 
     pub fn clear_cookies(&self) {
-        self.cookies.lock().unwrap().clear();
+        lock(&self.cookies).clear();
     }
 
     /// Browsers forget cookies when their time has come.
     fn valid_cookies(&self) -> MutexGuard<'_, BTreeMap<String, Cookie>> {
         let now = self.app.clock().now();
-        let mut cookies = self.cookies.lock().unwrap();
+        let mut cookies = lock(&self.cookies);
         cookies.retain(|_, cookie| cookie.expires_at.is_none_or(|time| time > now));
         cookies
     }
@@ -167,12 +198,12 @@ impl TestClient {
 
     /// Add what the client sends with every request.
     fn prepare(&self, mut req: Request) -> Request {
-        for (k, v) in self.headers.lock().unwrap().iter() {
+        for (k, v) in lock(&self.headers).iter() {
             if req.header(k).is_none() {
                 req = req.with_header(k, v.clone());
             }
         }
-        let jar = self.valid_cookies().iter().map(|(name, cookie)| cookie_pair(name, &cookie.value)).collect::<Vec<_>>().join("; ");
+        let jar = self.cookies().join("; ");
         if !jar.is_empty() && req.header("cookie").is_none() {
             req = req.with_header("cookie", jar);
         }
@@ -191,7 +222,7 @@ impl TestClient {
             let expires_at = cookie.options.max_age.map(|age| now + Duration::seconds(age));
             (cookie.name.clone(), Cookie { value: cookie.value.clone(), expires_at })
         });
-        self.cookies.lock().unwrap().extend(new);
+        lock(&self.cookies).extend(new);
         TestResponse { base_url, ..TestResponse::from(res) }
     }
 

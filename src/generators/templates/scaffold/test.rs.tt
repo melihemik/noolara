@@ -11,7 +11,7 @@ use noolara::prelude::*;
 <% endmacro %>
 #[tokio::test]
 async fn index() {
-    client().await.get("<%= url %>").await.assert_ok();
+    client().await.get("<%= url %>").await.assert_ok().assert_select("h1", "<%= humans %>");
 }
 
 #[tokio::test]

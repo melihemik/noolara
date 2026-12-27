@@ -61,8 +61,11 @@ pub(super) const TEMPLATES: &[(&str, &str)] = templates![
     "scaffold/index.html",
     "scaffold/new.html",
     "scaffold/show.html",
+    "scaffold/system_test.rs",
     "scaffold/test.rs",
     "stimulus/controller.js",
+    "system_test/main.rs",
+    "system_test/test.rs",
     "task/task.rs",
 ];
 

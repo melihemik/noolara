@@ -251,6 +251,24 @@ impl Files {
         }
     }
 
+    /// Put a section at the end of a file.
+    pub fn append(&self, path: &str, section: &str) -> Result<()> {
+        let content = self.read(path);
+        match find(&content, section) {
+            Some(own) if self.undoes => {
+                let (before, after) = (content[..own.start].trim_end(), content[own.end..].trim());
+                let new = [before, after].iter().filter(|part| !part.is_empty()).map(|part| format!("{part}\n")).collect::<Vec<_>>();
+                self.change(path, "remove", &content, new.join("\n"))
+            }
+            Some(_) => {
+                say("identical", path);
+                Ok(())
+            }
+            None if self.undoes => Ok(()),
+            None => self.change(path, "insert", &content, format!("{}\n\n{section}", content.trim_end())),
+        }
+    }
+
     /// The lines of a field in a struct, with its attributes.
     pub fn field(&self, path: &str, class: &str, name: &str) -> Option<String> {
         let content = self.read(path);
@@ -619,7 +637,10 @@ fn declare_in(content: &str, line: &str) -> String {
     let others: Vec<(usize, &str)> = others.collect();
     if let Some((last, _)) = others.last() {
         let next = others.iter().find(|(_, other)| kind != "import" && *other > name);
-        lines.insert(next.map_or(last + 1, |(at, _)| *at), line);
+        // The comments and attributes above the next one are about that one.
+        let is_about_next = |line: &&&str| ["// ", "/// ", "#["].iter().any(|start| line.starts_with(start));
+        let at = next.map_or(last + 1, |(at, _)| at - lines[..*at].iter().rev().take_while(is_about_next).count());
+        lines.insert(at, line);
         return lines.join("\n") + "\n";
     }
     // The first of its kind comes after the modules, or after the comments at the top.
@@ -734,6 +755,9 @@ mod tests {
         assert_eq!(files.read("mod.rs"), expected);
         files.declare("new/mod.rs", &["mod a;", "pub use a::A;"]).unwrap();
         assert_eq!(files.read("new/mod.rs"), "mod a;\n\npub use a::A;\n");
+        std::fs::write(dir.path().join("main.rs"), "mod a;\n// For c.\n#[cfg(test)]\nmod c;\n").unwrap();
+        files.declare("main.rs", &["mod b;", "mod d;"]).unwrap();
+        assert_eq!(files.read("main.rs"), "mod a;\nmod b;\n// For c.\n#[cfg(test)]\nmod c;\nmod d;\n");
         std::fs::write(dir.path().join("application.js"), "// Start\nimport \"a\"\nimport \"controllers\"\n\nstart()\n").unwrap();
         files.declare("application.js", &["import \"channels\""]).unwrap();
         assert_eq!(files.read("application.js"), "// Start\nimport \"a\"\nimport \"controllers\"\nimport \"channels\"\n\nstart()\n");
@@ -756,6 +780,26 @@ mod tests {
         files.replace("a.rs", "impl Y for A {}", "").unwrap();
         files.undoing(true).replace("a.rs", "impl X for A {}", "impl X for A {\n    fn x() {}\n}\n").unwrap();
         assert_eq!(std::fs::read_to_string(dir.path().join("a.rs")).unwrap(), "struct A;\n\nimpl X for A {}\n");
+    }
+
+    #[test]
+    fn sections_are_appended_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.toml"), "a = 1\n").unwrap();
+        let files = files(&dir);
+        for section in ["# B\n[b]\nx = 1\n", "[c]\nx = 2\n", "[d]\n", "[c]\nx=2"] {
+            files.append("a.toml", section).unwrap();
+        }
+        assert_eq!(files.read("a.toml"), "a = 1\n\n# B\n[b]\nx = 1\n\n[c]\nx = 2\n\n[d]\n");
+        let undoing = files.undoing(true);
+        for (section, rest) in [
+            ("[c]\nx = 2\n", "a = 1\n\n# B\n[b]\nx = 1\n\n[d]\n"),
+            ("[d]\n", "a = 1\n\n# B\n[b]\nx = 1\n"),
+            ("[e]", "a = 1\n\n# B\n[b]\nx = 1\n"),
+        ] {
+            undoing.append("a.toml", section).unwrap();
+            assert_eq!(undoing.read("a.toml"), rest, "without {section}");
+        }
     }
 
     #[test]

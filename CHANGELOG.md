@@ -139,6 +139,10 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
 
 ### Tests
 
+- **New:** system tests. `client.browser()` opens the application in Chrome for a visitor who clicks,
+  types, chooses, drags, answers dialogs and reads, and waits for whatever takes a while. Failures
+  leave a picture of the page. No driver is needed.
+- `assert_select` finds the elements of a page or mail with CSS selectors.
 - Fixtures, a database for each test that runs at the same time, clocks that can be set
   (`client.travel(3.days())`), several visitors, WebSockets, uploads, incoming mails, events.
 - On a server, the databases for tests are made again when a migration or the schema has changed.
@@ -147,9 +151,9 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
 
 - `noolara new` writes complete applications for SQLite, PostgreSQL or MySQL, with or without pages,
   with tests, a workflow for GitHub and a Dockerfile.
-- New generators: `scaffold_controller`, `rich_text`, `mailbox`, `stimulus`, `task` and
-  `integration_test`. They add actions to controllers that exist, `destroy` takes back what one has
-  written, and templates in `lib/templates` replace those of the framework.
+- New generators: `scaffold_controller`, `rich_text`, `mailbox`, `stimulus`, `task`,
+  `integration_test` and `system_test`. They add actions to controllers that exist, `destroy` takes
+  back what one has written, and templates in `lib/templates` replace those of the framework.
 - References can have names of their own, `author:references{user}`, or lead to one of several models,
   `commentable:references{post.photo}`. All models that are involved get their associations.
 - `noolara` works in all directories of an application and runs its commands, also those that it adds

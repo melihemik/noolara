@@ -5,6 +5,7 @@ use super::controller::{declare, route};
 use super::model::Blueprint;
 use super::name::Name;
 use super::rich_text::ensure_editor;
+use super::system_test;
 use crate::error::Result;
 use crate::support::camelize;
 use minijinja::context;
@@ -85,7 +86,11 @@ fn write_controller(run: &Run, blueprint: &Blueprint) -> Result<()> {
         }
     }
     let test = if is_api { "scaffold/api_test.rs" } else { "scaffold/test.rs" };
-    run.test(&format!("{}_controller", name.prefixed(&many)), test, values)
+    run.test(&format!("{}_controller", name.prefixed(&many)), test, values.clone())?;
+    if run.files.is_undoing() || (run.has("system-test") && !is_api) {
+        system_test::add(run, &name.prefixed(&many), "scaffold/system_test.rs", values)?;
+    }
+    Ok(())
 }
 
 /// `Blog post` in the middle of a sentence.

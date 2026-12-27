@@ -1,0 +1,8 @@
+use crate::support::client;
+
+#[tokio::test]
+async fn <%= name %>() {
+    let page = client().await.browser().await;
+    page.visit("/").await;
+    page.assert_selector("h1").await;
+}

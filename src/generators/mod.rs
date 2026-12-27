@@ -36,6 +36,7 @@ mod name;
 mod rich_text;
 mod scaffold;
 mod stimulus;
+mod system_test;
 mod task;
 mod templates;
 
@@ -45,7 +46,7 @@ use crate::app::databases::PRIMARY;
 use crate::error::{Error, Result};
 use crate::support::similar;
 use files::{Files, OnConflict};
-use minijinja::Value;
+use minijinja::{Value, context};
 use name::Name;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -67,7 +68,7 @@ const GENERATORS: &[Generator] = &[
         name: "scaffold",
         arguments: "NAME [field:type ...]",
         about: "All it takes to manage records: model, controller, views, routes, tests",
-        options: &["api", "migration", "timestamps", "primary-key-type", "database", "routes", "fixture", "test"],
+        options: &["api", "migration", "timestamps", "primary-key-type", "database", "routes", "fixture", "test", "system-test"],
         details: SCAFFOLD_HELP,
         run: scaffold::scaffold,
     },
@@ -75,7 +76,7 @@ const GENERATORS: &[Generator] = &[
         name: "scaffold_controller",
         arguments: "NAME [field:type ...]",
         about: "The same for a model that exists already",
-        options: &["api", "primary-key-type", "database", "routes", "test"],
+        options: &["api", "primary-key-type", "database", "routes", "test", "system-test"],
         details: SCAFFOLD_HELP,
         run: scaffold::scaffold_controller,
     },
@@ -222,6 +223,20 @@ Example:
 ",
         run: integration_test::integration_test,
     },
+    Generator {
+        name: "system_test",
+        arguments: "NAME",
+        about: "A test that uses the application in a browser",
+        options: &[],
+        details: "
+Such a test takes longer than others, but it also finds out whether styles and scripts do what they
+should. `cargo test` leaves them out, and `cargo test --test system` runs them.
+
+Example:
+  generate system_test checkout
+",
+        run: system_test::system_test,
+    },
 ];
 
 const FIELD_HELP: &str = "
@@ -293,6 +308,7 @@ const OPTIONS: &[Opt] = &[
     Opt { name: "routes", usage: "--no-routes", about: "Without routes", default: "true" },
     Opt { name: "fixture", usage: "--no-fixture", about: "Without records for tests", default: "true" },
     Opt { name: "test", usage: "--no-test", about: "Without tests", default: "true" },
+    Opt { name: "system-test", usage: "--system-test", about: "With a test in a browser, too", default: "false" },
     Opt { name: "queue", usage: "--queue=NAME", about: "The queue for the job", default: "default" },
 ];
 
@@ -358,6 +374,12 @@ impl Run {
 
     fn render(&self, template: &str, values: Value) -> Result<String> {
         templates::render(self.files.root(), template, values)
+    }
+
+    /// Whether a file says the same as its template: nobody has added something.
+    fn is_new(&self, path: &str, template: &str) -> Result<bool> {
+        let (file, new) = (self.files.read(path), self.render(template, context! {})?);
+        Ok(file.split_whitespace().eq(new.split_whitespace()))
     }
 
     /// Say something in the end, unless everything is taken back.

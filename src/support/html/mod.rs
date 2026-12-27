@@ -2,6 +2,7 @@
 
 mod references;
 mod sanitizer;
+mod selector;
 mod tokens;
 mod tree;
 
@@ -10,7 +11,8 @@ pub use sanitizer::{Sanitizer, sanitize};
 
 pub(crate) use references::decode;
 pub(crate) use sanitizer::is_harmless_url;
-pub(crate) use tree::{Element, Node, VOID_TAGS, parse, write};
+pub(crate) use selector::Selector;
+pub(crate) use tree::{Element, Node, VOID_TAGS, parse, parse_page, write};
 
 use tokens::{Token, Tokens};
 

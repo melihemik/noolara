@@ -75,7 +75,7 @@ fn everything_can_be_taken_back() {
     let before = app.files();
     for args in [
         "scaffold Post title:string! body:text user:references cover:attachment --no-migration",
-        "scaffold admin/product name:string! price:decimal{10,2}",
+        "scaffold admin/product name:string! price:decimal{10,2} --system-test",
         "resource Category name:string!:uniq",
         "model Tag name:string",
         "scaffold Dog name:string! --database=animals",
@@ -92,16 +92,49 @@ fn everything_can_be_taken_back() {
         "stimulus clipboard",
         "task reports send clean",
         "integration_test checkout",
+        "system_test checkout",
     ] {
         app.generate(args);
         assert_ne!(app.files(), before, "generate {args} does nothing");
-        let args = args.trim_end_matches(" --queue=low");
+        let args = args.trim_end_matches(" --queue=low").trim_end_matches(" --system-test");
         app.destroy(args);
         let after = app.files();
         let different: Vec<_> = after.iter().filter(|(path, text)| before.get(*path) != Some(text)).collect();
         assert!(different.is_empty(), "destroy {args} leaves {different:#?}");
         assert_eq!(after.len(), before.len(), "destroy {args} removes too much");
     }
+}
+
+#[test]
+fn system_tests() {
+    let app = App { dir: tempfile::tempdir().unwrap() };
+    new_app(app.dir.path(), &["blog", "--skip-git"].map(String::from)).unwrap();
+    let before = app.files();
+    app.generate("system_test checkout");
+    app.generate("scaffold Post title:string! published:boolean user:references --system-test");
+    let main = "\n\nmod checkout;\nmod posts;\n// It's for all tests, and has more than these need.\n#[allow(dead_code)]\n";
+    app.contains("tests/system/main.rs", &[main]);
+    app.contains(
+        "tests/system/posts.rs",
+        &[
+            "let post: Post = client.fixture(\"one\").await;",
+            "page.fill_in(\"Title\", \"MyString\").await;",
+            "page.check(\"Published\").await;",
+            "page.fill_in(\"User\", &post.user_id.to_string()).await;",
+        ],
+    );
+    assert_eq!(app.read("Cargo.toml").matches("[[test]]\nname = \"system\"\ntest = false\n").count(), 1);
+    app.contains(".github/workflows/ci.yml", &["\n      - run: cargo test\n      - run: cargo test --test system\n      - name: "]);
+    app.destroy("system_test checkout");
+    app.contains("tests/system/main.rs", &["mod posts;"]);
+    app.destroy("scaffold Post");
+    assert_eq!(app.files(), before);
+
+    // What somebody has changed stays as it is.
+    let workflow = before[".github/workflows/ci.yml"].replace("cargo test", "cargo test --workspace");
+    std::fs::write(app.root().join(".github/workflows/ci.yml"), &workflow).unwrap();
+    app.generate("system_test checkout");
+    assert_eq!(app.read(".github/workflows/ci.yml"), workflow);
 }
 
 #[test]

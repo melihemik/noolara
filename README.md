@@ -80,7 +80,7 @@ tells where to find what.
 | I18n | Translations, plurals, dates and numbers of a language; English and Turkish are built in | `i18n` |
 | Security | Protection against forged requests, content security policy, allowed hosts, signed and encrypted messages, passwords with Argon2 | `security` |
 | Credentials | Encrypted settings, one file for each environment | `config` |
-| Tests | A client that behaves like a browser, fixtures, time travel, a clean database for each test | `testing` |
+| Tests | A client that behaves like a browser, system tests in a real one, fixtures, time travel, a clean database for each test | `testing` |
 | `rails new`, `rails generate` | Generators for applications, scaffolds, authentication and [more](#commands) | `generators` |
 
 If you know Rails, this is different:
@@ -92,7 +92,7 @@ If you know Rails, this is different:
 - Templates are written in the language of [Jinja](https://docs.rs/minijinja).
 - There is no console, since Rust has none. `noolara dbconsole` opens the database, and
   `noolara generate task` writes commands of your own.
-- Not there, or not yet: system tests in a real browser, previews of PDFs and videos, engines.
+- Not there, or not yet: previews of PDFs and videos, engines.
 
 ## A tour
 
@@ -314,10 +314,30 @@ async fn publishing_a_post() {
     client.post_form("/session", &[("email", "ada@example.com")]).await.assert_redirect();
     client.post_form(&format!("/posts/{}/publish", post.to_param()), &[]).await.assert_redirect();
     client.travel(2.days());
-    client.get("/posts").await.assert_contains("Hello, World").assert_contains("Ada, 2 days ago");
+    client.get("/posts").await.assert_select("#posts h2", "Hello, World").assert_select("#posts p", "Ada, 2 days ago");
 
     while client.app().jobs().perform_enqueued().await.unwrap() > 0 {} // jobs can bring more jobs
     assert_eq!(client.app().mailer().deliveries()[0].to, ["grace@example.com"]);
+}
+```
+
+System tests use the application in Chrome, as people do:
+
+```rust
+#[tokio::test]
+async fn commenting_live() {
+    let client = client().await;
+    client.post_form("/session", &[("email", "ada@example.com")]).await.assert_redirect();
+    let page = client.browser().await; // it's signed in, too
+    page.visit("/posts/new").await;
+    page.fill_in("Title", "Hello").await;
+    page.click_on("Create Post").await;
+    page.within("h1").assert_text("Hello").await; // waits until it's there
+    page.assert_selector("turbo-cable-stream-source[connected]").await;
+
+    let post = Post::find_by(client.db(), "title", "Hello").await.unwrap().unwrap();
+    client.post_form(&format!("/posts/{}/comments", post.to_param()), &[("comment[body]", "Nice!")]).await;
+    page.within("#comments").assert_text("Nice!").await; // without loading the page again
 }
 ```
 
@@ -372,7 +392,7 @@ The features of the crate are chosen in `Cargo.toml`:
 | Database | `db:prepare` `db:migrate` `db:migrate:status` `db:migrate:up` `db:migrate:down` `db:migrate:redo` `db:migrate:reset` `db:rollback` `db:forward` `db:schema:dump` `db:schema:load` `db:version` `db:abort_if_pending_migrations` `db:create` `db:drop` `db:setup` `db:reset` `db:seed` `db:seed:replant` `db:truncate_all` `db:fixtures:load` `db:encryption:init` `dbconsole` |
 | Jobs, mails, files | `jobs:work` `jobs:stats` `jobs:failed` `jobs:retry` `jobs:discard` `jobs:clear` `mailbox:receive` `storage:purge_unattached` |
 | Secrets | `credentials:edit` `credentials:show` `credentials:fetch` `secret` |
-| Generators | `scaffold` `scaffold_controller` `resource` `model` `migration` `controller` `authentication` `rich_text` `mailer` `mailbox` `job` `channel` `stimulus` `task` `integration_test` |
+| Generators | `scaffold` `scaffold_controller` `resource` `model` `migration` `controller` `authentication` `rich_text` `mailer` `mailbox` `job` `channel` `stimulus` `task` `integration_test` `system_test` |
 
 ## Production
 
@@ -391,10 +411,10 @@ balancers that all is well.
 ## Working on noolara
 
 ```sh
-cargo test --workspace --all-features               # with SQLite, nothing has to be installed
+cargo test --workspace --all-features               # with SQLite; only Chrome has to be installed
 cargo test --test generated -- --ignored            # makes applications with the generators, and tests them
 cargo clippy --workspace --all-features --all-targets
-cd examples/blog && cargo test
+cd examples/blog && cargo test && cargo test --test system
 ```
 
 `TEST_DATABASE_URL=postgres://user:password@localhost` runs the tests on PostgreSQL, or on MySQL with

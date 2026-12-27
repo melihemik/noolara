@@ -6,7 +6,8 @@ The example application of [noolara](../..): several people write, others read a
 cd examples/blog
 cargo run -- db:prepare     # the database, with two authors and some posts
 cargo run                   # http://localhost:3000
-cargo test
+cargo test                  # requests, jobs, mails
+cargo test --test system    # people with a browser; SHOW_BROWSER=1 shows it
 ```
 
 Sign in as `ada@example.com` or `grace@example.com`, with the password `password`. In two browsers
@@ -33,7 +34,7 @@ It began with `noolara new blog` and the generators, and has this in it:
 | Two languages, chosen by the browser or the visitor | `config/locales`, `src/controllers/application_controller.rs` |
 | Parts of pages that are cached | `app/views/posts/_post.html` |
 | A command: `cargo run -- posts:import ada@example.com notes/*.txt` | `src/tasks/posts.rs` |
-| Tests with fixtures for all of it | `tests` |
+| Tests with fixtures for all of it, and system tests in Chrome | `tests/app`, `tests/system` |
 
 It runs on PostgreSQL and MySQL too: add the feature `postgres` or `mysql` to noolara in
 `Cargo.toml`, and set `DATABASE_URL`.

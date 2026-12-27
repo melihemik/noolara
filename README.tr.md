@@ -80,7 +80,7 @@ bulacağınızı kendi README'si anlatır.
 | I18n | Çeviriler, çoğullar, dile göre tarih ve sayılar; Türkçe ve İngilizce hazır gelir | `i18n` |
 | Güvenlik | Sahte isteklere karşı koruma (CSRF), içerik güvenliği politikası, izinli alan adları, imzalı ve şifreli iletiler, Argon2 ile parolalar | `security` |
 | Credentials | Her ortam için ayrı dosyada şifreli ayarlar | `config` |
-| Testler | Tarayıcı gibi davranan bir istemci, fixture'lar, zamanda yolculuk, her test için temiz bir veritabanı | `testing` |
+| Testler | Tarayıcı gibi davranan bir istemci, gerçek tarayıcıda sistem testleri, fixture'lar, zamanda yolculuk, her test için temiz bir veritabanı | `testing` |
 | `rails new`, `rails generate` | Uygulama, scaffold, kimlik doğrulama ve [daha fazlası](#komutlar) için üreticiler | `generators` |
 
 Rails'i biliyorsanız, şunlar farklıdır:
@@ -92,8 +92,7 @@ Rails'i biliyorsanız, şunlar farklıdır:
 - Şablonlar [Jinja](https://docs.rs/minijinja) diliyle yazılır.
 - Rust'ta bulunmadığı için konsol yoktur. `noolara dbconsole` veritabanını açar,
   `noolara generate task` size özel komutlar yazar.
-- Olmayanlar ya da henüz olmayanlar: gerçek tarayıcıda sistem testleri, PDF ve video önizlemeleri,
-  engine'ler.
+- Olmayanlar ya da henüz olmayanlar: PDF ve video önizlemeleri, engine'ler.
 
 ## Kısa bir tur
 
@@ -314,10 +313,30 @@ async fn publishing_a_post() {
     client.post_form("/session", &[("email", "ada@example.com")]).await.assert_redirect();
     client.post_form(&format!("/posts/{}/publish", post.to_param()), &[]).await.assert_redirect();
     client.travel(2.days());
-    client.get("/posts").await.assert_contains("Hello, World").assert_contains("Ada, 2 days ago");
+    client.get("/posts").await.assert_select("#posts h2", "Hello, World").assert_select("#posts p", "Ada, 2 days ago");
 
     while client.app().jobs().perform_enqueued().await.unwrap() > 0 {} // işler yeni işler doğurabilir
     assert_eq!(client.app().mailer().deliveries()[0].to, ["grace@example.com"]);
+}
+```
+
+Sistem testleri uygulamayı insanların yaptığı gibi Chrome'da kullanır:
+
+```rust
+#[tokio::test]
+async fn commenting_live() {
+    let client = client().await;
+    client.post_form("/session", &[("email", "ada@example.com")]).await.assert_redirect();
+    let page = client.browser().await; // tarayıcının da oturumu açıktır
+    page.visit("/posts/new").await;
+    page.fill_in("Title", "Hello").await;
+    page.click_on("Create Post").await;
+    page.within("h1").assert_text("Hello").await; // görünene kadar bekler
+    page.assert_selector("turbo-cable-stream-source[connected]").await;
+
+    let post = Post::find_by(client.db(), "title", "Hello").await.unwrap().unwrap();
+    client.post_form(&format!("/posts/{}/comments", post.to_param()), &[("comment[body]", "Nice!")]).await;
+    page.within("#comments").assert_text("Nice!").await; // sayfa yeniden yüklenmeden
 }
 ```
 
@@ -372,7 +391,7 @@ Crate'in özellikleri `Cargo.toml` içinde seçilir:
 | Veritabanı | `db:prepare` `db:migrate` `db:migrate:status` `db:migrate:up` `db:migrate:down` `db:migrate:redo` `db:migrate:reset` `db:rollback` `db:forward` `db:schema:dump` `db:schema:load` `db:version` `db:abort_if_pending_migrations` `db:create` `db:drop` `db:setup` `db:reset` `db:seed` `db:seed:replant` `db:truncate_all` `db:fixtures:load` `db:encryption:init` `dbconsole` |
 | İşler, e-postalar, dosyalar | `jobs:work` `jobs:stats` `jobs:failed` `jobs:retry` `jobs:discard` `jobs:clear` `mailbox:receive` `storage:purge_unattached` |
 | Gizli bilgiler | `credentials:edit` `credentials:show` `credentials:fetch` `secret` |
-| Üreticiler | `scaffold` `scaffold_controller` `resource` `model` `migration` `controller` `authentication` `rich_text` `mailer` `mailbox` `job` `channel` `stimulus` `task` `integration_test` |
+| Üreticiler | `scaffold` `scaffold_controller` `resource` `model` `migration` `controller` `authentication` `rich_text` `mailer` `mailbox` `job` `channel` `stimulus` `task` `integration_test` `system_test` |
 
 ## Yayına alma
 
@@ -391,10 +410,10 @@ Dosyaları ortak bir yerde, örneğin S3'te tuttukları sürece bu birden çok s
 ## noolara'yı geliştirmek
 
 ```sh
-cargo test --workspace --all-features               # SQLite ile; hiçbir şey kurmak gerekmez
+cargo test --workspace --all-features               # SQLite ile; yalnızca Chrome'un kurulu olması gerekir
 cargo test --test generated -- --ignored            # üreticilerle uygulamalar oluşturur ve onları test eder
 cargo clippy --workspace --all-features --all-targets
-cd examples/blog && cargo test
+cd examples/blog && cargo test && cargo test --test system
 ```
 
 `TEST_DATABASE_URL=postgres://user:password@localhost` testleri PostgreSQL'de, `mysql://` ile başlayan

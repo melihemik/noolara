@@ -510,6 +510,20 @@ pub password_confirmation: Option<String>,";
         }
     }
 
+    /// How somebody fills it in with a browser.
+    fn steps(&self, record: &str) -> Vec<String> {
+        let step = |(name, code): (String, String)| {
+            let label = humanize(name.strip_suffix("_id").unwrap_or(&name));
+            match self.kind {
+                Kind::Boolean => format!("check({label:?})"),
+                Kind::RichText => format!("fill_in_rich_text({label:?}, {code})"),
+                Kind::References if self.choice().is_some() && name.ends_with("_type") => format!("select({label:?}, {code})"),
+                _ => format!("fill_in({label:?}, {code})"),
+            }
+        };
+        self.form(record).into_iter().map(step).collect()
+    }
+
     /// For templates.
     pub fn to_value(&self, record: &str) -> Value {
         let pairs =
@@ -527,6 +541,7 @@ pub password_confirmation: Option<String>,";
             inputs => pairs(self.inputs()),
             form => pairs(self.form(record)),
             json => pairs(self.json(record)),
+            steps => self.steps(record),
         }
     }
 }

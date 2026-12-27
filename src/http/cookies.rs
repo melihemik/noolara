@@ -165,9 +165,14 @@ pub fn parse_cookie_header(header: &str) -> Vec<(String, String)> {
         .filter_map(|pair| {
             let (k, v) = pair.trim().split_once('=')?;
             let v = v.trim().trim_matches('"');
-            Some((k.trim().to_string(), percent_decode_str(v).decode_utf8_lossy().into_owned()))
+            Some((k.trim().to_string(), decoded(v)))
         })
         .collect()
+}
+
+/// The value of a cookie that was sent like this.
+pub(crate) fn decoded(value: &str) -> String {
+    percent_decode_str(value).decode_utf8_lossy().into_owned()
 }
 
 /// A name and value as they stand in a `Cookie:` header.

@@ -24,7 +24,7 @@ pub(super) fn mailbox(run: &Run) -> Result<()> {
     run.files.declare(MODULE, &[&format!("mod {module};"), &format!("pub use {module}::{class};")])?;
     run.files.insert(MODULE, "// noolara:mailboxes", &format!(".mailbox::<{class}>(\"{name}\")"))?;
     run.test(&module, "mailbox/test.rs", context! { class, name })?;
-    if run.files.is_undoing() && is_empty(run)? {
+    if run.files.is_undoing() && run.is_new(MODULE, "mailbox/mod.rs")? {
         connect(run)?;
     }
     Ok(())
@@ -38,10 +38,4 @@ fn connect(run: &Run) -> Result<()> {
     run.files.declare("src/lib.rs", &["pub mod mailboxes;"])?;
     let mailers = ".include(mailers::register)";
     run.files.replace("src/lib.rs", mailers, &format!("{mailers}\n        .include(mailboxes::register)"))
-}
-
-/// Whether there is no mailbox anymore, and nothing that somebody else has written.
-fn is_empty(run: &Run) -> Result<bool> {
-    let (module, new) = (run.files.read(MODULE), run.render("mailbox/mod.rs", context! {})?);
-    Ok(module.split_whitespace().eq(new.split_whitespace()))
 }

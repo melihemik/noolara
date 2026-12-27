@@ -68,9 +68,9 @@ async fn new_password() {
 #[tokio::test]
 async fn languages() {
     let client = visitor().await;
-    client.get("/session/new").await.assert_contains("<html lang=\"en\">").assert_contains("Sign in");
+    client.get("/session/new").await.assert_select("html[lang=en] h1", "Sign in");
     // Once chosen, it stays.
-    client.get("/?locale=tr").await.assert_contains("Giriş yap");
-    client.get("/session/new").await.assert_contains("<html lang=\"tr\">").assert_contains("E-posta adresi");
-    client.get("/?locale=xx").await.assert_contains("Giriş yap");
+    client.get("/?locale=tr").await.assert_select("header nav a", ["Giriş yap"]);
+    client.get("/session/new").await.assert_select("html[lang=tr] label", "E-posta adresi");
+    client.get("/?locale=xx").await.assert_select("header nav a", ["Giriş yap"]);
 }

@@ -6,9 +6,11 @@
 FROM rust:1-slim AS build
 WORKDIR /app
 
-# First only what the app depends on, so that it isn't built again after every change.
+# First only what the app depends on, so that it isn't built again after every change. Cargo wants to
+# see all files that Cargo.toml speaks of.
 COPY Cargo.toml Cargo.loc[k] ./
-RUN mkdir src && touch src/lib.rs && echo 'fn main() {}' > src/main.rs && cargo build --release && rm -r src
+RUN mkdir -p src tests/system && touch src/lib.rs tests/system/main.rs && echo 'fn main() {}' > src/main.rs \
+    && cargo build --release && rm -r src tests
 
 COPY . .
 RUN touch src/lib.rs src/main.rs && cargo build --release

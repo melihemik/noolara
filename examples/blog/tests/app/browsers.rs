@@ -12,7 +12,7 @@ async fn old_browsers_are_told_to_upgrade() {
 #[tokio::test]
 async fn the_blog_can_be_installed() {
     let visitor = visitor().await;
-    visitor.get("/").await.assert_ok().assert_contains(r#"<link rel="manifest" href="/manifest.json">"#);
+    visitor.get("/").await.assert_ok().assert_select("head link[rel=manifest][href='/manifest.json']", 1);
     let manifest: serde_json::Value = visitor.get("/manifest.json").await.assert_ok().json();
     assert_eq!((&manifest["name"], &manifest["start_url"]), (&json!("Noolara Blog"), &json!("/")));
     visitor.get("/service-worker.js").await.assert_ok();

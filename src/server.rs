@@ -7,7 +7,7 @@ use crate::error::{Error, Result};
 use crate::http::{Body, Request, Response};
 use crate::monitoring::ErrorReport;
 use actix_web::body::{BodyStream, SizedStream};
-use actix_web::dev::ServerHandle;
+use actix_web::dev::{Server, ServerHandle};
 use actix_web::http::StatusCode;
 use actix_web::http::header::{HeaderName, HeaderValue};
 use actix_web::middleware::{Compress, Condition};
@@ -24,32 +24,46 @@ pub async fn serve(app: App) -> Result<()> {
 
 /// Start the server on a specific address.
 pub async fn serve_on(app: App, host: &str, port: u16) -> Result<()> {
-    let config = app.config().clone();
     log::info!(
         "=> Booting noolara {} ({} environment)\n* Listening on http://{host}:{port}\nUse Ctrl-C to stop",
         env!("CARGO_PKG_VERSION"),
-        config.env,
+        app.config().env,
     );
-    let data = web::Data::new(app.clone());
-    let server = actix_web::HttpServer::new(move || {
-        actix_web::App::new()
-            .app_data(data.clone())
-            .wrap(Condition::new(config.server.compress, Compress::default()))
-            .default_service(web::to(dispatch))
-    });
-    let server = server.workers(config.server.workers.max(1)).bind((host, port)).map_err(|e| {
-        let reason = if e.kind() == std::io::ErrorKind::AddrInUse { "another program is using this port".into() } else { e.to_string() };
-        Error::Config(format!("can't listen on {host}:{port}: {reason}"))
-    })?;
+    let (_, server) = bind(&app, host, port, app.config().server.workers, || {})?;
     // These run here instead of between the requests of one of the server's threads.
     app.jobs().start_in_server();
     app.cable().start_in_server();
-    let server = server.disable_signals().shutdown_timeout(config.server.shutdown_timeout).run();
     let stopping = tokio::spawn(stop_when_asked(app.clone(), server.handle()));
     let outcome = server.await;
     stopping.abort();
     app.jobs().stop().await;
     Ok(outcome?)
+}
+
+/// A server that starts to answer when it's awaited, and its port: a free one instead of 0. Each of
+/// its threads does something at its start.
+pub(crate) fn bind(
+    app: &App,
+    host: &str,
+    port: u16,
+    workers: usize,
+    on_start: impl Fn() + Clone + Send + 'static,
+) -> Result<(u16, Server)> {
+    let config = app.config().server.clone();
+    let data = web::Data::new(app.clone());
+    let server = actix_web::HttpServer::new(move || {
+        on_start();
+        actix_web::App::new()
+            .app_data(data.clone())
+            .wrap(Condition::new(config.compress, Compress::default()))
+            .default_service(web::to(dispatch))
+    });
+    let server = server.workers(workers.max(1)).bind((host, port)).map_err(|e| {
+        let reason = if e.kind() == std::io::ErrorKind::AddrInUse { "another program is using this port".into() } else { e.to_string() };
+        Error::Config(format!("can't listen on {host}:{port}: {reason}"))
+    })?;
+    let port = server.addrs().first().map_or(port, |address| address.port());
+    Ok((port, server.disable_signals().shutdown_timeout(app.config().server.shutdown_timeout).run()))
 }
 
 /// Take no more requests as soon as the process is asked to end. Those that are being answered

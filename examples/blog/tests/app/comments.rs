@@ -11,8 +11,8 @@ async fn commenting() {
     // Like Turbo does, which changes the page instead of loading it again.
     client.default_header("accept", "text/vnd.turbo-stream.html, text/html");
     let page = client.post_form(&path, &[("comment[body]", "Impossible!")]).await.assert_ok();
-    let (comment, form) = page.body.split_once("target=\"new_comment\"").unwrap();
-    assert!(comment.contains("Impossible!") && form.contains("</textarea>") && !form.contains("Impossible!"), "{form}");
+    page.assert_select("turbo-stream[action=append][target=comments] .comment p", "Impossible!")
+        .assert_select("turbo-stream[target=new_comment] textarea", [""]);
 
     let comment = post.comments().sole(client.db()).await.unwrap();
     let post = Post::find(client.db(), post.id.unwrap()).await.unwrap();

@@ -1,5 +1,6 @@
 //! What a test can ask of a response.
 
+use super::html::{Expected, HtmlPart};
 use crate::http::Response;
 use serde::de::DeserializeOwned;
 
@@ -28,15 +29,43 @@ impl TestResponse {
         serde_json::from_str(&self.body).unwrap_or_else(|e| panic!("response is not valid JSON ({e}):\n{}", self.body))
     }
 
+    /// The HTML of the response, whose parts can be found with CSS selectors.
+    pub fn page(&self) -> HtmlPart {
+        HtmlPart::new(&self.body)
+    }
+
+    /// The elements that match a CSS selector (`css_select`).
+    #[track_caller]
+    pub fn select(&self, css: &str) -> Vec<HtmlPart> {
+        self.page().select(css)
+    }
+
+    /// Fail unless the elements for a CSS selector are as [expected](Expected) (`assert_select`).
+    ///
+    /// ```no_run
+    /// # async fn example(client: &noolara::testing::TestClient) {
+    /// let page = client.get("/posts").await.assert_ok();
+    /// page.assert_select("title", "Posts")
+    ///     .assert_select("#posts li", 3)
+    ///     .assert_select("#posts h2", ["The newest one", "Another one", "The first one"])
+    ///     .assert_select("form[action='/posts'] input[name='post[title]'][required]", true);
+    /// // What Turbo gets is HTML, too.
+    /// client.default_header("accept", "text/vnd.turbo-stream.html");
+    /// let answer = client.post_form("/posts", &[("post[title]", "Hi")]).await;
+    /// answer.assert_select("turbo-stream[action=prepend][target=posts] h2", "Hi");
+    /// # }
+    /// ```
+    #[track_caller]
+    pub fn assert_select(self, css: &str, expected: impl Into<Expected>) -> Self {
+        self.page().assert_select(css, expected);
+        self
+    }
+
     /// The authenticity token in the page, if any.
     pub fn csrf_token(&self) -> Option<String> {
-        for marker in ["name=\"authenticity_token\" value=\"", "name=\"csrf-token\" content=\""] {
-            if let Some(i) = self.body.find(marker) {
-                let rest = &self.body[i + marker.len()..];
-                return rest.split('"').next().map(|s| s.replace("&#x2F;", "/").replace("&#43;", "+").replace("&amp;", "&"));
-            }
-        }
-        None
+        let page = self.page();
+        let value = |css: &str, attribute: &str| page.select(css).first()?.attribute(attribute);
+        value("input[name=authenticity_token]", "value").or_else(|| value("meta[name=csrf-token]", "content"))
     }
 
     #[track_caller]

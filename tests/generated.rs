@@ -59,6 +59,10 @@ impl App {
         self.cargo("fmt --check");
         self.cargo("clippy --quiet --all-targets -- -D warnings");
         assert!(self.cargo("test").contains("test result: ok"));
+        if self.dir.path().join(self.name).join("tests/system").exists() {
+            self.cargo("clippy --quiet --test system -- -D warnings");
+            assert!(self.cargo("test --test system").contains("test result: ok"));
+        }
         if self.server.is_some() {
             self.cargo("run --quiet -- db:drop");
         }
@@ -82,15 +86,16 @@ fn pages() {
         model Category name:string!:uniq
         scaffold Post title:string{80}!:uniq body:text user:references category:references views:integer price:decimal{10,2} \
             rating:float published:boolean due_on:date starts_at:datetime opens_at:time cover:attachment photos:attachments \
-            type:string data:json
-        scaffold admin/product name:string! price:decimal
+            type:string data:json --system-test
+        scaffold admin/product name:string! price:decimal --system-test
         scaffold Note text:text key:uuid --primary-key-type uuid
         scaffold Mark note:references place:string
-        scaffold News title:string
-        scaffold Article title:string! body:rich_text! summary:rich_text cover:attachment
+        scaffold News title:string --system-test
+        scaffold Article title:string! body:rich_text! summary:rich_text cover:attachment --system-test
         scaffold admin/page body:rich_text --primary-key-type uuid
         model Comment body:text! subject:references{polymorphic}
-        scaffold Reaction emoji:string! target:references{post.note.reaction} author:references{user}
+        scaffold Reaction emoji:string! target:references{post.note.reaction} author:references{user} --system-test
+        scaffold Profile user:references:uniq bio:text --system-test
         resource Tag name:string
         migration AddPlaceToTags place:references{post.category}
         migration RemovePlaceFromTags place:references{post.category}
@@ -107,7 +112,8 @@ fn pages() {
         stimulus clipboard
         task reports send clean
         integration_test checkout
-        scaffold Dog name:string! age:integer photo:attachment --database=animals",
+        system_test checkout
+        scaffold Dog name:string! age:integer photo:attachment --database=animals --system-test",
     );
     let settings = app.dir.path().join(app.name).join("config/settings.toml");
     let content = std::fs::read_to_string(&settings).unwrap();

@@ -6,10 +6,12 @@ use noolara::prelude::*;
 #[tokio::test]
 async fn reading() {
     let client = visitor().await;
-    client.get("/").await.assert_contains("The first compiler").assert_contains("#history").assert_not_contains("Not finished yet");
-    client.get("/posts?tag=software").await.assert_contains("compiler").assert_contains("1 post").assert_not_contains("Engine");
-    client.get("/posts?q=ALGEBRA").await.assert_contains("Engine").assert_not_contains("compiler");
-    client.get("/posts?q=%25").await.assert_contains("There is nothing here yet.");
+    let home = client.get("/").await.assert_select("#posts h2", ["The first compiler", "Notes on the Engine"]);
+    home.assert_select(".tags a", ["#hardware", "#history", "#software"]);
+    let found = client.get("/posts?tag=software").await.assert_select("#posts h2", ["The first compiler"]);
+    found.assert_select("h1", "#software 1 post");
+    client.get("/posts?q=ALGEBRA").await.assert_select("#posts h2", ["Notes on the Engine"]);
+    client.get("/posts?q=%25").await.assert_select("#posts article", 0).assert_select("main p", "There is nothing here yet.");
 
     let post: Post = client.fixture("engine").await;
     let path = format!("/posts/{}-notes-on-the-engine", post.id);
@@ -52,8 +54,8 @@ async fn writing() {
     client.get("/posts?q=i%27m+ada").await.assert_contains("1 post");
 
     // It's a draft, so others don't see it.
-    client.get("/").await.assert_contains("Hello, world").assert_contains("Draft");
-    client.new_session().get("/").await.assert_not_contains("Hello, world");
+    client.get("/").await.assert_select("#posts article:has(.byline strong) h2", ["Hello, world", "Not finished yet"]);
+    client.new_session().get("/").await.assert_select("#posts h2", 2).assert_not_contains("Hello, world");
 }
 
 #[tokio::test]
@@ -91,7 +93,7 @@ async fn times_are_those_of_the_reader() {
 
     let post = Post::last(client.db()).await.unwrap().unwrap();
     let path = format!("/posts/{}", post.to_param());
-    client.get(&format!("{path}/edit")).await.assert_contains("value=\"2026-12-24T05:30\"");
+    client.get(&format!("{path}/edit")).await.assert_select("input[type=datetime-local][value='2026-12-24T05:30']", 1);
     let reader = client.new_session();
     reader.get(&path).await.assert_status(404);
     client.travel(30.minutes());

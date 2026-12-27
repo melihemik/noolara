@@ -2,6 +2,8 @@
 
 /// What is in them isn't HTML, and isn't meant to be read either.
 const RAW_TAGS: [&str; 8] = ["script", "style", "iframe", "noembed", "noframes", "noscript", "template", "xmp"];
+/// What is in these is HTML after all, but browsers only care about it later, or not at all.
+const LATER_TAGS: [&str; 2] = ["noscript", "template"];
 /// What is in them is text, whatever it looks like.
 const TEXT_TAGS: [&str; 2] = ["textarea", "title"];
 
@@ -12,8 +14,14 @@ const MAX_ATTRIBUTES: usize = 100;
 pub(super) enum Token<'a> {
     /// With its character references.
     Text(&'a str),
+    /// What isn't HTML, such as a script.
+    Raw(&'a str),
     /// The name and the attributes, whose values still have their character references.
-    Start(String, Vec<(String, String)>),
+    Start {
+        name: String,
+        attributes: Vec<(String, String)>,
+        is_closed: bool,
+    },
     End(String),
 }
 
@@ -21,11 +29,19 @@ pub(super) struct Tokens<'a> {
     rest: &'a str,
     /// The tag that has to end before there are tags again.
     raw: Option<String>,
+    /// Whether to go through everything that is there.
+    is_page: bool,
 }
 
 impl<'a> Tokens<'a> {
+    /// HTML from other people: what is hidden from readers is left out.
     pub fn new(html: &'a str) -> Self {
-        Tokens { rest: html, raw: None }
+        Tokens { rest: html, raw: None, is_page: false }
+    }
+
+    /// A page of the app itself, with everything that is in it.
+    pub fn of_page(html: &'a str) -> Self {
+        Tokens { rest: html, raw: None, is_page: true }
     }
 
     fn take(&mut self, length: usize) -> &'a str {
@@ -54,10 +70,12 @@ impl<'a> Tokens<'a> {
         let mut attributes = Vec::new();
         let mut text = &text[length..];
         loop {
+            let before = text;
             text = text.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
             if let Some(rest) = text.strip_prefix('>') {
                 self.rest = rest;
-                return Some(if is_end { Token::End(name) } else { Token::Start(name, attributes) });
+                let is_closed = before[..before.len() - text.len()].ends_with('/');
+                return Some(if is_end { Token::End(name) } else { Token::Start { name, attributes, is_closed } });
             }
             // An equals sign at the start is part of the name.
             let ends = |c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>' | '=');
@@ -120,6 +138,8 @@ impl<'a> Iterator for Tokens<'a> {
             let content = self.take(end_of_raw(self.rest, &name).unwrap_or(self.rest.len()));
             if TEXT_TAGS.contains(&name.as_str()) && !content.is_empty() {
                 return Some(Token::Text(content));
+            } else if self.is_page && !content.is_empty() {
+                return Some(Token::Raw(content));
             }
         }
         loop {
@@ -145,10 +165,11 @@ impl<'a> Iterator for Tokens<'a> {
                 self.rest = "";
                 return None;
             };
-            if let Token::Start(name, _) = &tag
-                && (RAW_TAGS.contains(&name.as_str()) || TEXT_TAGS.contains(&name.as_str()))
-            {
-                self.raw = Some(name.clone());
+            if let Token::Start { name, .. } = &tag {
+                let is_one_of = |tags: &[&str]| tags.contains(&name.as_str());
+                if is_one_of(&TEXT_TAGS) || (is_one_of(&RAW_TAGS) && !(self.is_page && is_one_of(&LATER_TAGS))) {
+                    self.raw = Some(name.clone());
+                }
             }
             return Some(tag);
         }

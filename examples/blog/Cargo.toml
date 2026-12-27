@@ -16,3 +16,8 @@ opt-level = 2
 
 # The app is a workspace of its own, also inside of another one.
 [workspace]
+
+# These tests need a browser, so they only run when somebody asks for them.
+[[test]]
+name = "system"
+test = false

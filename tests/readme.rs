@@ -285,6 +285,11 @@ force_ssl = true
 "#,
     ),
     (
+        "app/views/layouts/application.html",
+        "<title>{{ app_name }}</title>\n{{ csrf_meta_tags() }}\n{{ javascript_importmap_tags() }}\n<body>{{ content }}</body>",
+    ),
+    ("app/javascript/application.js", "import \"@hotwired/turbo-rails\""),
+    (
         "app/views/posts/index.html",
         r#"
 {{ provide("title", "Posts") }}
@@ -376,10 +381,26 @@ async fn publishing_a_post() {
     client.post_form("/session", &[("email", "ada@example.com")]).await.assert_redirect();
     client.post_form(&format!("/posts/{}/publish", post.to_param()), &[]).await.assert_redirect();
     client.travel(2.days());
-    client.get("/posts").await.assert_contains("Hello, World").assert_contains("Ada, 2 days ago");
+    client.get("/posts").await.assert_select("#posts h2", "Hello, World").assert_select("#posts p", "Ada, 2 days ago");
 
     while client.app().jobs().perform_enqueued().await.unwrap() > 0 {}
     assert_eq!(client.app().mailer().deliveries()[0].to, ["grace@example.com"]);
+}
+
+#[tokio::test]
+async fn commenting_live() {
+    let client = client().await;
+    client.post_form("/session", &[("email", "ada@example.com")]).await.assert_redirect();
+    let page = client.browser().await;
+    page.visit("/posts/new").await;
+    page.fill_in("Title", "Hello").await;
+    page.click_on("Create Post").await;
+    page.within("h1").assert_text("Hello").await;
+    page.assert_selector("turbo-cable-stream-source[connected]").await;
+
+    let post = Post::find_by(client.db(), "title", "Hello").await.unwrap().unwrap();
+    client.post_form(&format!("/posts/{}/comments", post.to_param()), &[("comment[body]", "Nice!")]).await;
+    page.within("#comments").assert_text("Nice!").await;
 }
 
 #[tokio::test]
@@ -438,6 +459,6 @@ fn what_the_readmes_show() {
             assert!(is_here, "{name} shows something else:\n{block}");
             count += 1;
         }
-        assert_eq!(count, 15, "{name}");
+        assert_eq!(count, 16, "{name}");
     }
 }

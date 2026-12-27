@@ -1,0 +1,37 @@
+use crate::support::client;
+<% if has_parents %>
+use <%= library %>::models::<%= class %>;
+<% endif %>
+<% if is_exclusive %>
+use noolara::prelude::*;
+<% endif %>
+
+#[tokio::test]
+async fn <%= many %>() {
+    let client = client().await;
+<% if has_parents %>
+    let <%= one %>: <%= class %> = client.fixture("one").await;
+<% endif %>
+<% if is_exclusive %>
+    <%= one %>.destroy(<%= test_db %>).await.unwrap();
+<% endif %>
+    let page = client.browser().await;
+    page.visit("<%= url %>").await;
+    page.within("h1").assert_text("<%= humans %>").await;
+
+    page.click_on("New <%= lower %>").await;
+<% for field in fields %>
+<% for step in field.steps %>
+    page.<%= step %>.await;
+<% endfor %>
+<% endfor %>
+    page.click_on("Create <%= human %>").await;
+    page.assert_text("<%= human %> was successfully created.").await;
+
+    page.click_on("Edit this <%= lower %>").await;
+    page.click_on("Update <%= human %>").await;
+    page.assert_text("<%= human %> was successfully updated.").await;
+
+    page.accept_confirm(page.click_on("Destroy this <%= lower %>")).await;
+    page.assert_text("<%= human %> was successfully destroyed.").await;
+}
