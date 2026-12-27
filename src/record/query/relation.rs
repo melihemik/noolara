@@ -490,6 +490,18 @@ impl Relation {
         }
     }
 
+    /// Order by primary key where the order says nothing, so that it's always the same.
+    pub fn complete_order(&mut self) {
+        let key = self.primary_key_column();
+        let Some(last) = self.order.last() else { return self.ensure_order() };
+        let is_key = |order: &Order| matches!(&order.by, OrderBy::Column(name) if *name == key || name == self.primary_key);
+        // Rows that stand for several don't have one.
+        if self.group.is_empty() && !matches!(last.by, OrderBy::Random) && !self.order.iter().any(is_key) {
+            let order = last.in_same_direction(OrderBy::Column(key));
+            self.order.push(order);
+        }
+    }
+
     pub fn reverse_order(&mut self) {
         self.ensure_order();
         let reversed: Option<Vec<Order>> = std::mem::take(&mut self.order).into_iter().map(Order::reversed).collect();

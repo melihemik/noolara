@@ -207,14 +207,15 @@ impl<M: Model> Query<M> {
         self.clone().where_eq(column, value).first(db).await
     }
 
-    /// One page of the records; the first one is 1.
+    /// One page of the records; the first one is 1. Those that are equal in the order given are sorted
+    /// by their keys, so that none is on two pages, or on none.
     pub async fn paginate(&self, db: &Db, page: i64, per_page: i64) -> Result<Page<M>> {
         let (page, per_page) = (page.max(1), per_page.max(1));
         let mut all = self.clone();
         (all.relation.limit, all.relation.offset) = (None, None);
         let total = all.count(db).await?;
         let mut query = all.page(page, per_page);
-        query.relation.ensure_order();
+        query.relation.complete_order();
         let items = query.all(db).await?;
         Ok(Page { items, page, per_page, total, total_pages: ((total + per_page - 1) / per_page).max(1) })
     }

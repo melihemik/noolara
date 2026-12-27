@@ -160,6 +160,11 @@ impl Order {
         Order { by, descending: false, nulls_first: None }
     }
 
+    /// An index can be of use for both then.
+    pub(crate) fn in_same_direction(&self, by: OrderBy) -> Self {
+        Order { descending: self.descending, ..Order::new(by) }
+    }
+
     /// Ascending by a column.
     pub fn asc(column: impl Into<String>) -> Self {
         Self::new(OrderBy::Column(column.into()))

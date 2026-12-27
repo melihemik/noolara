@@ -220,6 +220,13 @@ async fn queries_and_associations() {
     assert_eq!((page.total, page.total_pages, page.items.len()), (12, 3, 5));
     assert_eq!(page.items[0].views, 6);
     assert!(page.has_next() && page.has_prev());
+    // Six have the same status, and still each is on one page only.
+    let mut views = Vec::new();
+    for number in 1..=3 {
+        let page = Post::query().left_joins("user").distinct().reorder("status DESC").paginate(&db, number, 5).await.unwrap();
+        views.extend(page.items.iter().map(|post| post.views));
+    }
+    assert_eq!(views, [12, 10, 8, 6, 4, 2, 11, 9, 7, 5, 3, 1]);
 
     // associations
     let posts = u.posts().all(&db).await.unwrap();

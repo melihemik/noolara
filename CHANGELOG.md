@@ -29,7 +29,8 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
 ### Queries and databases
 
 - Conditions are values instead of texts: `or`, `not`, `merge`, subqueries, common table expressions,
-  `where_missing`, batches, grouped calculations, bulk inserts and upserts, locks.
+  `where_missing`, batches, grouped calculations, bulk inserts and upserts, locks. Pages of records
+  that are equal in their order never repeat or skip one.
 - The databases' own drivers are used, so that sums, decimals and times are exact everywhere.
 - Transactions within transactions, `after_commit`, `after_rollback`, and `Db::rehearse` for work that
   is never kept. All handles belong to a transaction that is open, not only the one it gives.
