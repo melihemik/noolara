@@ -28,7 +28,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::fs::File;
+use tokio::io::AsyncWriteExt;
 
 /// What a service has to know about a file.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -140,6 +143,12 @@ pub trait Service: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Where the file is, if it's one of this computer. Programs that [look into
+    /// files](crate::storage#pdfs-and-videos) don't need a copy of it then.
+    fn path(&self, _key: &str) -> Option<PathBuf> {
+        None
+    }
+
     /// Whether there are copies of the files elsewhere.
     #[doc(hidden)]
     fn has_mirrors(&self) -> bool {
@@ -172,6 +181,9 @@ impl<S: Service> Service for Arc<S> {
     fn destination(&self, file: &FileInfo, expires_in: Duration) -> Result<Option<Destination>> {
         S::destination(self, file, expires_in)
     }
+    fn path(&self, key: &str) -> Option<PathBuf> {
+        S::path(self, key)
+    }
     fn has_mirrors(&self) -> bool {
         S::has_mirrors(self)
     }
@@ -188,6 +200,7 @@ pub(crate) trait AnyService: Send + Sync {
     fn exists<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<bool>>;
     fn url(&self, file: &FileInfo, access: &Access<'_>) -> Result<Option<String>>;
     fn destination(&self, file: &FileInfo, expires_in: Duration) -> Result<Option<Destination>>;
+    fn path(&self, key: &str) -> Option<PathBuf>;
     fn has_mirrors(&self) -> bool;
     fn mirror<'a>(&'a self, file: &'a FileInfo) -> BoxFuture<'a, Result<()>>;
 }
@@ -213,6 +226,9 @@ impl<S: Service> AnyService for S {
     fn destination(&self, file: &FileInfo, expires_in: Duration) -> Result<Option<Destination>> {
         Service::destination(self, file, expires_in)
     }
+    fn path(&self, key: &str) -> Option<PathBuf> {
+        Service::path(self, key)
+    }
     fn has_mirrors(&self) -> bool {
         Service::has_mirrors(self)
     }
@@ -221,8 +237,30 @@ impl<S: Service> AnyService for S {
     }
 }
 
-fn missing(key: &str) -> Error {
+pub(super) fn missing(key: &str) -> Error {
     Error::RecordNotFound(format!("the file {key}"))
+}
+
+/// Write what arrives into a file of this computer. It's an error if that isn't what was announced.
+pub(super) async fn write(mut target: File, content: Body, file: &FileInfo) -> Result<()> {
+    let mut check = Check::new(file);
+    match content.into_parts() {
+        Ok(bytes) => {
+            for chunk in bytes.chunks(256 * 1024) {
+                check.update(chunk)?;
+                target.write_all(chunk).await?;
+            }
+        }
+        Err((_, mut chunks)) => {
+            while let Some(chunk) = chunks.next().await {
+                let chunk = chunk?;
+                check.update(&chunk)?;
+                target.write_all(&chunk).await?;
+            }
+        }
+    }
+    target.flush().await?;
+    check.finish()
 }
 
 /// Compares what arrives with what was announced.

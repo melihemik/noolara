@@ -332,7 +332,21 @@ impl Application {
     /// # }
     /// ```
     pub fn storage_service(mut self, name: &str, service: impl crate::storage::Service) -> Self {
-        self.storage.insert(name.into(), crate::storage::shared(service));
+        self.storage.service(name, service);
+        self
+    }
+
+    /// Make images that stand for other kinds of files, see [`Previewer`](crate::storage::Previewer).
+    /// It's asked before those of noolara.
+    pub fn previewer(mut self, previewer: impl crate::storage::Previewer) -> Self {
+        self.storage.previewer(previewer);
+        self
+    }
+
+    /// Find out more about new files, see [`Analyzer`](crate::storage::Analyzer). It's asked before
+    /// those of noolara, and only one of them looks at a file.
+    pub fn analyzer(mut self, analyzer: impl crate::storage::Analyzer) -> Self {
+        self.storage.analyzer(analyzer);
         self
     }
 

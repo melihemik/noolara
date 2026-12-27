@@ -1,5 +1,6 @@
 //! What those who watch the app hear about a job.
 
+use super::{AfterFailure, Retry};
 use crate::app::App;
 use crate::error::{Error, Result};
 use crate::monitoring::{self, milliseconds};
@@ -46,10 +47,18 @@ impl<'a> Performance<'a> {
         });
     }
 
-    /// Do a job that isn't in a queue.
-    pub async fn of(self, app: &App, work: impl Future<Output = Result<()>>) -> Result<()> {
-        let done = work.await;
-        self.end(app, if done.is_ok() { "done" } else { "failed" }, done.as_ref().err());
-        done
+    /// Do a job that isn't in a queue. It's no failure if it's to be forgotten after its error.
+    pub async fn of(self, app: &App, after_failure: AfterFailure, work: impl Future<Output = Result<()>>) -> Result<()> {
+        match work.await {
+            Err(error) if after_failure(&error, 1) == Retry::Discard => {
+                log::warn!("{} is given up: {error}", self.job);
+                self.end(app, "discarded", Some(&error));
+                Ok(())
+            }
+            done => {
+                self.end(app, if done.is_ok() { "done" } else { "failed" }, done.as_ref().err());
+                done
+            }
+        }
     }
 }

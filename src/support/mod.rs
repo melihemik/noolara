@@ -14,11 +14,19 @@ pub use inflector::*;
 pub use number::*;
 pub use time::*;
 
+use std::env;
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
 /// Whoever panicked with the lock in their hands has left nothing half done.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Where a program is that a shell would find by its name.
+pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
+    let file = format!("{name}{}", env::consts::EXE_SUFFIX);
+    env::split_paths(&env::var_os("PATH")?).map(|directory| directory.join(&file)).find(|path| !name.is_empty() && path.is_file())
 }
 
 /// Ruby's `blank?` / `present?`.

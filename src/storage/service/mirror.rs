@@ -5,6 +5,7 @@ use crate::error::Result;
 use crate::http::Body;
 use chrono::Duration;
 use std::ops::Range;
+use std::path::PathBuf;
 
 /// Uses one service, and keeps copies in others, for example to move from one to the other
 /// (`ActiveStorage::Service::MirrorService`). The copies are made by a job.
@@ -39,6 +40,10 @@ impl Service for Mirror {
 
     fn destination(&self, file: &FileInfo, expires_in: Duration) -> Result<Option<Destination>> {
         self.primary.destination(file, expires_in)
+    }
+
+    fn path(&self, key: &str) -> Option<PathBuf> {
+        self.primary.path(key)
     }
 
     fn has_mirrors(&self) -> bool {

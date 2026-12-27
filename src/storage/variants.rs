@@ -5,14 +5,15 @@ use super::attachable::Attachable;
 use super::attached::Attachment;
 use super::blob::{Blob, Metadata};
 use super::jobs::MirrorJob;
+use super::previews;
 use super::records::home;
 use super::service::FileInfo;
-use super::variation::Variation;
+use super::variation::{ImageFormat, Variation};
 use crate::app::App;
 use crate::config::StorageConfig;
 use crate::error::{Error, Result};
 use crate::monitoring;
-use crate::record::{Db, Id, Model, Record};
+use crate::record::{BoxFuture, Db, Id, Model, Record};
 use crate::security::sha256_hex;
 use crate::support::lock;
 use bytes::Bytes;
@@ -22,7 +23,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 /// The images that there can be variants of.
 const VARIABLE: [&str; 7] = ["image/jpeg", "image/png", "image/webp", "image/gif", "image/bmp", "image/tiff", "image/x-icon"];
@@ -39,7 +40,8 @@ const VARIABLE: [&str; 7] = ["image/jpeg", "image/png", "image/webp", "image/gif
 /// # Ok(()) }
 /// ```
 ///
-/// It's made when a browser asks for it for the first time, and kept for as long as the image.
+/// It's made when a browser asks for it for the first time, and kept for as long as the image. Those of
+/// PDFs and videos are made of [an image that stands for them](Blob::preview).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Variant {
     pub(super) blob: Blob,
@@ -73,10 +75,11 @@ impl Blob {
     }
 
     /// Another version of an image. That's an error if there can be none, see
-    /// [`is_variable`](Self::is_variable).
+    /// [`is_variable`](Self::is_variable). For other files there is [`representation`](Self::representation).
     pub fn variant(&self, variation: Variation) -> Result<Variant> {
         if !self.is_variable() {
-            return Err(Error::msg(format!("there are no variants of {}, because it's {}", self.filename, self.content_type)));
+            let hint = if self.is_previewable() { ". It can have a `preview`" } else { "" };
+            return Err(Error::msg(format!("there are no variants of {}, because it's {}{hint}", self.filename, self.content_type)));
         }
         Ok(Variant { blob: self.clone(), variation })
     }
@@ -106,21 +109,34 @@ impl Attachment {
         self.blob().variant(named(self.variants(), name)?.variation)
     }
 
+    /// The same for an image that stands for the file, see [`Blob::preview`].
+    pub fn preview(&self, name: &str) -> Result<Variant> {
+        self.blob().preview(named(self.variants(), name)?.variation)
+    }
+
+    /// The same for images and other files, see [`Blob::representation`].
+    pub fn representation(&self, name: &str) -> Result<Variant> {
+        self.blob().representation(named(self.variants(), name)?.variation)
+    }
+
     pub(super) fn variants(&self) -> &'static [NamedVariant] {
         self.options.map_or(&[], |options| options.variants)
     }
 }
 
 impl Variant {
-    /// The image that it's made of.
+    /// The image or other file that it's made of.
     pub fn blob(&self) -> &Blob {
         &self.blob
     }
 
-    /// The name of the image, with the extension of the new format.
+    fn format(&self) -> ImageFormat {
+        self.variation.format_of(&self.blob.content_type)
+    }
+
+    /// The name of the file, with the extension of the new format.
     pub fn filename(&self) -> String {
-        let name = &self.blob.filename;
-        let format = self.variation.format_of(&self.blob.content_type);
+        let (name, format) = (&self.blob.filename, self.format());
         if crate::http::mime_for_path(name) == format.content_type() {
             return name.clone();
         }
@@ -129,10 +145,11 @@ impl Variant {
     }
 
     pub fn content_type(&self) -> &'static str {
-        self.variation.format_of(&self.blob.content_type).content_type()
+        self.format().content_type()
     }
 
-    /// Its width in pixels, if that of the image is known.
+    /// Its width in pixels, if that of the image is known. That of a PDF or video is, as soon as
+    /// somebody has seen a preview of it.
     pub fn width(&self) -> Option<u32> {
         self.size().map(|(width, _)| width)
     }
@@ -142,7 +159,9 @@ impl Variant {
     }
 
     fn size(&self) -> Option<(u32, u32)> {
-        Some(self.variation.plan(self.blob.width()?, self.blob.height()?).canvas)
+        let blob = &self.blob;
+        let (width, height) = if blob.is_variable() { blob.width().zip(blob.height())? } else { previews::size_of(blob)? };
+        Some(self.variation.plan(width, height).canvas)
     }
 
     /// See [`Storage::variant_url`]. It belongs to [`App::current`].
@@ -161,13 +180,22 @@ impl Variant {
     }
 }
 
+/// An image that is made of a file, and not stored yet.
+pub(super) struct Made {
+    pub content: Vec<u8>,
+    pub filename: String,
+    pub content_type: String,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// A variant that is in a service.
 #[derive(Model, Debug, Clone, Default)]
 #[model(table = "active_storage_variant_records")]
 pub(super) struct VariantRecord {
     pub id: Id,
     pub blob_id: i64,
-    /// Which one it is of those of the image.
+    /// Which one it is of those of the file.
     pub variation_digest: String,
     pub key: String,
     pub content_type: String,
@@ -199,6 +227,11 @@ pub(super) struct Workshop {
 }
 
 impl Workshop {
+    /// Wait until there is room for another one.
+    pub async fn seat(&self) -> Result<SemaphorePermit<'_>> {
+        self.seats.acquire().await.map_err(|_| Error::msg("the app has ended"))
+    }
+
     pub fn new(config: &StorageConfig) -> Self {
         let threads = match config.image_threads {
             0 => std::thread::available_parallelism().map_or(1, |cpus| cpus.get().div_ceil(2)),
@@ -229,32 +262,19 @@ impl Storage {
     /// What is known about a variant. It's made now if nobody has needed it before.
     pub(super) async fn made(&self, db: &Db, variant: &Variant) -> Result<VariantRecord> {
         supported()?;
-        let db = &*home(db);
-        let blob_id = variant.blob.id.ok_or_else(|| Error::msg(format!("{} has no variants before it's saved", variant.blob.filename)))?;
         let digest = sha256_hex(serde_json::to_string(&variant.variation)?);
-        let known = VariantRecord::where_eq("blob_id", blob_id).where_eq("variation_digest", &digest);
-        if let Some(made) = known.first(db).await? {
-            return Ok(made);
-        }
-        let turn = self.workshop.turn(blob_id, &digest);
-        let _turn = turn.lock().await;
-        if let Some(made) = known.first(db).await? {
-            return Ok(made);
-        }
-        match self.make(db, variant, blob_id, digest).await {
-            // Another process was faster.
-            Err(Error::RecordNotUnique(_)) => known.first_or_err(db).await,
-            made => made,
-        }
+        self.once(&home(db), &variant.blob, digest, Box::pin(self.make(db, variant))).await
     }
 
-    async fn make(&self, db: &Db, variant: &Variant, blob_id: i64, digest: String) -> Result<VariantRecord> {
+    async fn make(&self, db: &Db, variant: &Variant) -> Result<Made> {
         let blob = &variant.blob;
+        let stand_in = if blob.is_variable() { None } else { Some(self.image_of(db, blob).await?) };
+        let (key, content_type) = stand_in.as_ref().map_or((&blob.key, &blob.content_type), |image| (&image.key, &image.content_type));
         // It needs memory for all of the image, so the next one has to wait before that.
-        let seat = self.workshop.seats.acquire().await.map_err(|_| Error::msg("the app has ended"))?;
-        let image = self.download(blob).await?;
+        let _seat = self.workshop.seat().await?;
+        let image = self.service(&blob.service_name)?.download(key, None).await?.into_bytes().await?;
         let (started, max_pixels) = (Instant::now(), u64::from(self.config.max_megapixels) * 1_000_000);
-        let made = transform(image, &blob.content_type, variant.variation, max_pixels).await;
+        let made = transform(image, content_type, variant.variation.format(variant.format()), max_pixels).await;
         monitoring::publish(
             "transform.storage",
             started,
@@ -262,25 +282,52 @@ impl Storage {
             || json!({ "key": blob.key, "variation": variant.variation }),
         );
         let made = made?;
-        drop(seat);
+        Ok(Made {
+            content: made.content,
+            filename: variant.filename(),
+            content_type: made.format.content_type().into(),
+            width: made.width,
+            height: made.height,
+        })
+    }
 
-        let mut file = Attachable::new(&variant.filename(), made.content);
+    /// What was made of a file, by its name among everything that is. If it isn't there yet, it's
+    /// made now, and only once.
+    pub(super) async fn once(&self, db: &Db, blob: &Blob, name: String, make: BoxFuture<'_, Result<Made>>) -> Result<VariantRecord> {
+        let blob_id = blob.id.ok_or_else(|| Error::msg(format!("{} has no variants before it's saved", blob.filename)))?;
+        let known = VariantRecord::where_eq("blob_id", blob_id).where_eq("variation_digest", &name);
+        if let Some(made) = known.first(db).await? {
+            return Ok(made);
+        }
+        let turn = self.workshop.turn(blob_id, &name);
+        let _turn = turn.lock().await;
+        if let Some(made) = known.first(db).await? {
+            return Ok(made);
+        }
+        match self.store_made(db, blob, name, make.await?).await {
+            // Another process was faster.
+            Err(Error::RecordNotUnique(_)) => known.first_or_err(db).await,
+            made => made,
+        }
+    }
+
+    async fn store_made(&self, db: &Db, blob: &Blob, name: String, made: Made) -> Result<VariantRecord> {
+        let mut file = Attachable::new(&made.filename, made.content);
         let service = self.service(&blob.service_name)?;
         file.upload(service).await?;
         let uploaded = file.uploaded();
         let mut record = VariantRecord {
-            blob_id,
-            variation_digest: digest,
+            blob_id: blob.id.unwrap_or_default(),
+            variation_digest: name,
             key: file.blob.key,
-            content_type: made.format.content_type().into(),
+            content_type: made.content_type,
             byte_size: file.blob.byte_size,
             checksum: file.blob.checksum,
             ..Default::default()
         };
         record.metadata.insert("width".into(), made.width.into());
         record.metadata.insert("height".into(), made.height.into());
-        let mirror =
-            service.has_mirrors().then(|| MirrorJob { service_name: blob.service_name.clone(), file: record.info(variant.filename()) });
+        let mirror = service.has_mirrors().then(|| MirrorJob { service_name: blob.service_name.clone(), file: record.info(made.filename) });
         let jobs = self.app()?;
         let saved = db.transaction(async move |tx| {
             record.save(&tx).await?;

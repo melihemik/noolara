@@ -40,7 +40,7 @@ actix-web = "4"
 # Not used directly: earlier versions may drop connections while the server stops.
 actix-server = "2.11"
 actix-ws = "0.3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "signal", "process"] }
 futures-util = "0.3"
 bytes = "1"
 multer = "3"

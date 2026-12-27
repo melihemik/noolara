@@ -345,6 +345,12 @@ async fn work_in_the_background() {
         json!({ "job": "CountWords", "job_id": null, "queue": "words", "attempt": 1, "words": 3 })
     );
     assert_eq!(one(&events, "sql.record").context["words"], 3);
+    jobs.set_adapter(noolara::jobs::Adapter::Inline);
+    let work = jobs.queue("urgent").perform_later(CountWords { text: "a b".into() });
+    let (_, events) = site.capture_events("*", work).await;
+    let done = one(&events, "perform.jobs");
+    assert_eq!((&done.payload["outcome"], &done.payload["queue"]), (&json!("done"), &json!("urgent")));
+    assert_eq!((&done.payload["queries"], &one(&events, "sql.record").context["job"]), (&json!(1), &json!("CountWords")));
 
     // Whatever a job fails with is only the end when it isn't tried again.
     jobs.set_adapter(noolara::jobs::Adapter::Database);

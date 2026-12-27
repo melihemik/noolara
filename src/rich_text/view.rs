@@ -5,7 +5,7 @@ use super::content::RichText;
 use super::embeds::{Key, Settings};
 use crate::app::App;
 use crate::record::GlobalId;
-use crate::storage::{Blob, preview};
+use crate::storage::{Blob, image_for};
 use crate::support::html::{Element, escape_html, is_harmless_url, write};
 use crate::view::{RenderState, fail, to_value};
 use crate::{Result, context};
@@ -114,7 +114,7 @@ impl<'a> Renderer<'a> {
                 let (width, height) = if in_gallery { (800, 600) } else { (1024, 768) };
                 let extension = blob.filename.rsplit_once('.').map(|(_, extension)| extension.to_lowercase());
                 let extension = extension.filter(|extension| extension.chars().all(|c| c.is_ascii_alphanumeric()));
-                let image = preview(blob, width, height);
+                let image = image_for(blob, width, height);
                 self.partial(FILE, context! { file => blob, image, extension, caption, in_gallery })
             }
             What::Record(record) => self.partial(&record.partial, [(record.variable.as_str(), record.value.clone())].into_iter().collect()),
@@ -162,9 +162,9 @@ impl<'a> Renderer<'a> {
         }
         match self.text.what(attachment) {
             What::File(blob) => {
-                let preview = preview(blob, 1024, 768);
-                details.insert("previewable".into(), preview.is_some().into());
-                let url = preview.map(|image| image.to_string());
+                let image = image_for(blob, 1024, 768);
+                details.insert("previewable".into(), image.is_some().into());
+                let url = image.map(|image| image.to_string());
                 details.insert("url".into(), url.map_or_else(|| blob.url().map_err(failed), Ok)?.into());
             }
             What::Record(_) | What::Content(_) => {

@@ -1,15 +1,14 @@
 //! Files in a directory.
 
-use super::{Check, FileInfo, Service, missing};
+use super::{FileInfo, Service, missing, write};
 use crate::error::{Error, Result};
 use crate::http::Body;
 use crate::support::secure_random_hex;
-use futures_util::StreamExt;
 use std::io::{ErrorKind, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use tokio::fs::{self, File};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::AsyncSeekExt;
 
 /// A directory (`ActiveStorage::Service::DiskService`). All processes of the app have to see the
 /// same one.
@@ -38,30 +37,6 @@ impl Disk {
 /// A file that is being written. It's gone afterwards, whatever happens, unless it gets its name.
 struct Part(PathBuf);
 
-impl Part {
-    async fn write(&self, content: Body, file: &FileInfo) -> Result<()> {
-        let mut part = File::create(&self.0).await?;
-        let mut check = Check::new(file);
-        match content.into_parts() {
-            Ok(bytes) => {
-                for chunk in bytes.chunks(256 * 1024) {
-                    check.update(chunk)?;
-                    part.write_all(chunk).await?;
-                }
-            }
-            Err((_, mut chunks)) => {
-                while let Some(chunk) = chunks.next().await {
-                    let chunk = chunk?;
-                    check.update(&chunk)?;
-                    part.write_all(&chunk).await?;
-                }
-            }
-        }
-        part.flush().await?;
-        check.finish()
-    }
-}
-
 impl Drop for Part {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
@@ -74,7 +49,7 @@ impl Service for Disk {
         let directory = path.parent().unwrap_or(Path::new("."));
         fs::create_dir_all(directory).await?;
         let part = Part(directory.join(format!(".{}.part", secure_random_hex(8))));
-        part.write(content, file).await?;
+        write(File::create(&part.0).await?, content, file).await?;
         Ok(fs::rename(&part.0, &path).await?)
     }
 
@@ -100,5 +75,9 @@ impl Service for Disk {
 
     async fn exists(&self, key: &str) -> Result<bool> {
         Ok(fs::try_exists(self.path_for(key)).await?)
+    }
+
+    fn path(&self, key: &str) -> Option<PathBuf> {
+        Some(self.path_for(key))
     }
 }

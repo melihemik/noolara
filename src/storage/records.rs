@@ -3,7 +3,7 @@
 use super::attachable::{Source, Uploaded};
 use super::attached::{AttachedField, Attachment, Others, State};
 use super::blob::Blob;
-use super::jobs::{PurgeJob, TransformJob};
+use super::jobs::{AnalyzeJob, PurgeJob, TransformJob};
 use super::migrations::{ATTACHMENTS, BLOBS};
 use super::variants::NamedVariant;
 use crate::app::App;
@@ -265,9 +265,13 @@ async fn write(db: &Db, state: &mut State, options: &'static AttachmentOptions, 
             Some(link) => *link.id,
             None => {
                 let app = App::of(db)?;
-                app.storage().keep(&home, &mut item.file).await?;
-                let blob_id = item.blob().id.unwrap_or_default();
-                if cfg!(feature = "images") && item.blob().is_variable() {
+                let storage = app.storage();
+                storage.keep(&home, &mut item.file).await?;
+                let (blob, blob_id) = (item.blob(), item.blob().id.unwrap_or_default());
+                if storage.needs_analysis(blob) {
+                    app.jobs().perform_later(AnalyzeJob { blob_id }).await?;
+                }
+                if cfg!(feature = "images") && (blob.is_variable() || storage.is_previewable(blob)) {
                     let early = options.variants.iter().filter(|variant| variant.is_preprocessed);
                     app.jobs().perform_all_later(early.map(|variant| TransformJob { blob_id, variation: variant.variation })).await?;
                 }

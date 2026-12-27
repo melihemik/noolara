@@ -5,7 +5,7 @@ mod support;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use md5::{Digest, Md5};
-use noolara::config::{Config, Environment};
+use noolara::config::{Config, Environment, StoragePaths};
 use noolara::prelude::*;
 use noolara::record::{GlobalId, Query};
 use noolara::storage::{Memory, PurgeUnattachedJob};
@@ -149,6 +149,7 @@ impl Site {
         config.root = dir.path().to_path_buf();
         config.database.url = String::new();
         config.storage.service = "files".into();
+        config.storage.paths = StoragePaths::none();
         config.mailer.default_url_host = "https://example.com".into();
         config.mailer.default_from = "blog@example.com".into();
         config.views.reload = true;
@@ -391,6 +392,12 @@ async fn files_in_texts() -> Result<()> {
         "Ada &amp; me.png,report.pdf,"
     );
 
+    let mut described = Post::default();
+    described.body.set(report.attachment_html()?.replace("></", " caption=\"It's new\"></"));
+    described.load(db, "body").await?;
+    let page = site.page("{{ post.body.html }}", &described).await;
+    assert!(page.contains(&format!("<figcaption class=\"attachment__caption\">\n    <a href=\"{url}\">It&#39;s new</a>\n")), "{page}");
+
     // The cleanup leaves them alone as long as a text has them.
     let left = async |blob: &Blob| Blob::exists(db, blob.id.required()?).await;
     let clean_up = async || {
@@ -425,6 +432,49 @@ async fn files_in_texts() -> Result<()> {
     lost.save(db).await?;
     assert_eq!(site.page("{{ post.body }}", &lost).await, "<div class=\"trix-content\"><p>See ☒</p></div>");
     assert_eq!(lost.body.get()?.to_plain_text(), "See ☒");
+    Ok(())
+}
+
+#[cfg(feature = "images")]
+#[tokio::test]
+async fn previews_in_texts() -> Result<()> {
+    use noolara::storage::{Previewer, Variation};
+
+    /// Shows the same for all PDFs.
+    struct Covers;
+    impl Previewer for Covers {
+        fn accepts(&self, blob: &Blob) -> bool {
+            blob.content_type == "application/pdf"
+        }
+        async fn preview(&self, _: &Blob, _: &std::path::Path) -> Result<Vec<u8>> {
+            Ok(png(40, 30))
+        }
+    }
+    let site = Site::with("previews", |app| app.previewer(Covers)).await;
+    let (db, storage) = (site.db(), site.app.storage());
+    let report = site.upload("report.pdf", b"%PDF-1.7 abc".to_vec()).await;
+    let plain = report.attachment_html()?;
+    let post = post(&site, format!("{plain}{}", plain.replace("></", " caption=\"It's new\"></"))).await;
+    let (url, image) = (storage.url(&report)?, storage.variant_url(&report.preview(Variation::new().resize_to_limit(1024, 768))?)?);
+    let page = site.page("{{ post.body.html }}", &post).await;
+    let figure = |alt: &str, caption: &str| {
+        format!(
+            "<figure class=\"attachment attachment--preview attachment--pdf\">\n  <a href=\"{url}\"><img src=\"{image}\" alt=\"{alt}\"></a>\n  \
+             <figcaption class=\"attachment__caption\">\n    {caption}\n  </figcaption>\n</figure>"
+        )
+    };
+    let name = format!("<a href=\"{url}\" class=\"attachment__name\">report.pdf</a> <span class=\"attachment__size\">12 Bytes</span>");
+    assert_eq!(page, figure("report.pdf", &name) + &figure("It&#39;s new", "It&#39;s new"));
+    // The editor shows the image as well.
+    let form = site.client.get(&format!("/posts/{}/edit", post.id)).await.assert_ok().body;
+    assert!(form.contains(&format!("&amp;quot;url&amp;quot;:&amp;quot;{image}&amp;quot;")), "{form}");
+    assert!(form.contains("&amp;quot;previewable&amp;quot;:true"), "{form}");
+    // Later, its size is known.
+    storage.preview(&report, Variation::new())?;
+    let _ = report.preview(Variation::new())?.process(db).await;
+    let post = Post::query().includes("body").first_or_err(db).await?;
+    let page = site.page("{{ post.body.html }}", &post).await;
+    assert!(page.contains(&format!("<img src=\"{image}\" alt=\"report.pdf\" height=\"30\" width=\"40\"></a>")), "{page}");
     Ok(())
 }
 

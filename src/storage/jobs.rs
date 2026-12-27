@@ -14,6 +14,7 @@ pub(crate) fn register(registry: &mut JobRegistry) -> Result<()> {
     registry.register::<PurgeJob>()?;
     registry.register::<MirrorJob>()?;
     registry.register::<TransformJob>()?;
+    registry.register::<AnalyzeJob>()?;
     registry.register::<PurgeUnattachedJob>()
 }
 
@@ -59,7 +60,39 @@ impl Job for MirrorJob {
     }
 }
 
-/// Makes a variant of an image before anybody asks for it, if a model says `preprocessed`.
+/// Whether to try something again with a file.
+fn after_failure<J: Job>(error: &Error, attempt: u32) -> Retry {
+    match error {
+        // The file is broken, or gone. Another attempt can't change that.
+        Error::Status(422, _) | Error::RecordNotFound(_) | Error::InvalidForeignKey(_) => Retry::Discard,
+        _ if attempt < J::max_attempts() => Retry::later(attempt),
+        _ => Retry::Never,
+    }
+}
+
+/// Finds out more about a file that was attached to a record, see [`Blob::analyze`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnalyzeJob {
+    pub blob_id: i64,
+}
+
+impl Job for AnalyzeJob {
+    fn job_name() -> String {
+        "ActiveStorage::AnalyzeJob".into()
+    }
+
+    fn after_failure(error: &Error, attempt: u32) -> Retry {
+        after_failure::<Self>(error, attempt)
+    }
+
+    async fn perform(self, app: App) -> Result<()> {
+        let db = app.db()?;
+        Blob::find(db, self.blob_id).await?.analyze(db).await
+    }
+}
+
+/// Makes a variant of an image, or a preview of another file, before anybody asks for it, if a model
+/// says `preprocessed`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TransformJob {
     pub blob_id: i64,
@@ -72,17 +105,12 @@ impl Job for TransformJob {
     }
 
     fn after_failure(error: &Error, attempt: u32) -> Retry {
-        match error {
-            // The image is broken, or gone. Another attempt can't change that.
-            Error::Status(422, _) | Error::RecordNotFound(_) | Error::InvalidForeignKey(_) => Retry::Discard,
-            _ if attempt < Self::max_attempts() => Retry::later(attempt),
-            _ => Retry::Never,
-        }
+        after_failure::<Self>(error, attempt)
     }
 
     async fn perform(self, app: App) -> Result<()> {
         let db = app.db()?;
-        Blob::find(db, self.blob_id).await?.variant(self.variation)?.process(db).await
+        Blob::find(db, self.blob_id).await?.representation(self.variation)?.process(db).await
     }
 }
 

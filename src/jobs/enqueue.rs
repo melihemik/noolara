@@ -1,5 +1,6 @@
 //! Putting jobs into a queue.
 
+use super::performance::Performance;
 use super::queue::NewJob;
 use super::{Adapter, Job, JobSystem};
 use crate::error::Result;
@@ -122,9 +123,14 @@ impl Enqueue<'_> {
     /// Within a transaction, wait for its end like the other adapters.
     async fn perform_inline<J: Job>(&self, job: J) -> Result<()> {
         let (app, region) = (self.jobs.app()?, current::region());
+        let (name, queue) = (J::job_name(), self.queue.clone().unwrap_or_else(|| J::queue().into()));
         let work = {
             let app = app.clone();
-            boxed(async move { app.scope_for(current::id(), Some(region), job.perform(app.clone())).await })
+            boxed(async move {
+                let performance = || Performance::begin(&name, None, &queue, 1).is_context();
+                let work = async { performance().of(&app, J::after_failure, job.perform(app.clone())).await };
+                app.scope_for(current::id(), Some(region), work).await
+            })
         };
         match app.database() {
             Some(db) => db.after_commit(|_| work).await,

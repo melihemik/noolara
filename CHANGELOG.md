@@ -92,7 +92,8 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
 - Jobs that are enqueued in a transaction belong to it. They run in the language and time zone of
   the request.
 - Panics and unreadable jobs no longer stop the worker, long jobs aren't done twice, and
-  `jobs:failed`, `jobs:retry`, `jobs:discard` and `jobs:clear` look after what has failed.
+  `jobs:failed`, `jobs:retry`, `jobs:discard` and `jobs:clear` look after what has failed. A job whose
+  error says `Retry::Discard` isn't a failure for tests and `inline` jobs either.
 
 ### Mails
 
@@ -119,6 +120,10 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
   and destroyed with the record. Services: disk, memory, mirrors, your own, and Amazon S3 and all
   that works the same way (feature `s3`).
 - Direct uploads, addresses that expire, ranges, and versions of images (feature `images`).
+- **New:** pages show PDFs and videos as images (`document.representation(..)`), if Poppler or MuPDF
+  and FFmpeg are installed, and know how long videos and sounds are. `Application::previewer` and
+  `Application::analyzer` do the same for other files, and `storage().local_file(&blob)` hands files
+  to other programs.
 - What a file is comes from its content, and nothing that could run scripts is shown by the site.
 - **New:** `body: HasRichText` (Action Text) is a text with formatting, pictures, files and records in
   it, with the editor Trix, and is harmless whatever is in the database.

@@ -539,6 +539,13 @@ async fn tests_look_at_jobs_or_do_them() {
     assert_eq!(diary.read(), ["one", "two", "attempt 1"]);
     assert_eq!(jobs.perform_enqueued().await.unwrap(), 1, "the others are still there");
     assert_eq!(diary.read(), ["three"]);
+    // One that is to be forgotten when it fails is no failure.
+    jobs.perform_later(Broken("gone".into())).await.unwrap();
+    jobs.perform_later(Broken("other".into())).await.unwrap();
+    assert_eq!(jobs.perform_enqueued().await.unwrap_err().to_string(), "other");
+    assert!(jobs.enqueued().is_empty());
+    jobs.perform_now(Broken("gone".into())).await.unwrap();
+    assert_eq!(jobs.perform_now(Broken("other".into())).await.unwrap_err().to_string(), "other");
     jobs.perform_later(note("four")).await.unwrap();
     jobs.clear_enqueued();
     assert!(jobs.enqueued().is_empty());
@@ -546,6 +553,7 @@ async fn tests_look_at_jobs_or_do_them() {
     jobs.set_adapter(Adapter::Inline);
     jobs.perform_later(note("at once")).await.unwrap();
     assert_eq!(diary.read(), ["at once"]);
+    jobs.perform_later(Broken("gone".into())).await.unwrap();
     assert_eq!(jobs.perform_later(Flaky { until: 2 }).await.unwrap_err().to_string(), "mistake 1");
 }
 

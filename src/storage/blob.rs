@@ -27,7 +27,8 @@ pub struct Blob {
     pub filename: String,
     /// What it is, judging by its content.
     pub content_type: String,
-    /// The `width` and `height` of an image, and whatever you add.
+    /// The `width` and `height` of an image, what an [`Analyzer`](super::Analyzer) has found out, and
+    /// whatever you add.
     pub metadata: Metadata,
     /// The service that has the file, see [`StorageConfig::services`](crate::config::StorageConfig).
     pub service_name: String,
@@ -53,6 +54,11 @@ impl Deref for Metadata {
 impl DerefMut for Metadata {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
+    }
+}
+impl<K: Into<String>, V: Into<serde_json::Value>> FromIterator<(K, V)> for Metadata {
+    fn from_iter<I: IntoIterator<Item = (K, V)>>(all: I) -> Self {
+        Metadata(all.into_iter().map(|(name, value)| (name.into(), value.into())).collect())
     }
 }
 impl ToValue for Metadata {
@@ -91,7 +97,7 @@ impl Blob {
         self.content_type.starts_with("text/")
     }
 
-    /// The width of an image in pixels, if it's known.
+    /// The width of an image or video in pixels, if it's known.
     pub fn width(&self) -> Option<u32> {
         self.pixels("width")
     }

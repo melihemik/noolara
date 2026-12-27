@@ -73,7 +73,7 @@ tells where to find what.
 | Action Mailer | Templates in HTML and text, attachments, previews, interceptors, SMTP | `mailer` |
 | Action Mailbox | Rules for incoming mails, from Postmark, SendGrid, Mailgun, Mandrill or your own mail server | `mailbox` |
 | Action Cable, Solid Cable | Channels, and pages that change by themselves, also across several servers | `cable` |
-| Active Storage | Files of records on disk or in S3, mirrors, smaller versions of images, direct uploads | `storage` |
+| Active Storage | Files of records on disk or in S3, mirrors, smaller versions of images, previews of PDFs and videos, direct uploads | `storage` |
 | Action Text | Texts with formatting, pictures, files and mentions, written in the editor Trix | `rich_text` |
 | `Rails.cache`, Solid Cache | In memory, in files or in the database, with `fetch` and expiry | `cache` |
 | Active Support | Inflections, durations, time zones, current attributes, events (`ActiveSupport::Notifications`), an error reporter | `support`, `monitoring` |
@@ -92,7 +92,7 @@ If you know Rails, this is different:
 - Templates are written in the language of [Jinja](https://docs.rs/minijinja).
 - There is no console, since Rust has none. `noolara dbconsole` opens the database, and
   `noolara generate task` writes commands of your own.
-- Not there, or not yet: previews of PDFs and videos, engines.
+- Not there, or not yet: engines.
 
 ## A tour
 

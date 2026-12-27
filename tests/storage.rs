@@ -6,16 +6,19 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Duration;
 use md5::{Digest, Md5};
-use noolara::config::{Config, Environment, Serve, ServiceConfig};
+use noolara::config::{Config, Environment, Serve, ServiceConfig, StoragePaths};
 use noolara::http::Body;
 use noolara::prelude::*;
 use noolara::record::Query;
-use noolara::storage::{Access, AttachedField, Destination, FileInfo, Memory, PurgeJob, PurgeUnattachedJob, Service};
+use noolara::storage::{
+    Access, AnalyzeJob, Analyzer, AttachedField, Destination, FileInfo, Memory, Metadata, PurgeJob, PurgeUnattachedJob, Service,
+};
 use noolara::support::time::now;
 use noolara::testing::TestClient;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -83,6 +86,7 @@ fn config(dir: &TempDir) -> Config {
     config.root = dir.path().to_path_buf();
     config.database.url = String::new();
     config.storage.service = "files".into();
+    config.storage.paths = StoragePaths::none();
     config.views.reload = true;
     config
 }
@@ -541,6 +545,22 @@ async fn forms_with_files() {
     assert_eq!(filenames(&listed), [""; 0]);
     assert_eq!(site.count("active_storage_attachments").await, 0);
 
+    // Whoever sends the same file twice wants it once.
+    let (db, storage) = (site.db(), site.app.storage());
+    let (one, two) = (storage.upload(db, text("5.txt")).await.unwrap(), storage.upload(db, text("6.txt")).await.unwrap());
+    let sent = [&one, &two, &one, &two, &one].map(|blob| storage.signed_id(blob).unwrap());
+    let changed = site.change(&user, &sent.each_ref().map(|id| ("user[documents][]", id.as_str())), &[]).await;
+    assert_eq!(filenames(&changed), ["5.txt", "6.txt"]);
+    let mut again = User::query().includes("documents").find(db, user.id.unwrap()).await.unwrap();
+    again.documents.attach(two.clone());
+    again.documents.attach(text("7.txt"));
+    again.save(db).await.unwrap();
+    let names = |user: &User| user.documents.get().unwrap().iter().map(|file| file.filename.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&again), ["5.txt", "6.txt", "7.txt"]);
+    again.documents.set([two, one.clone(), one]);
+    again.save(db).await.unwrap();
+    assert_eq!((names(&again).len(), site.count("active_storage_attachments").await), (2, 2));
+
     // Nobody gets at files by guessing.
     let path = format!("/users/{}", user.id);
     std::fs::create_dir_all(site.dir.path().join("app/views")).unwrap();
@@ -593,6 +613,99 @@ async fn pages_with_files() {
     let hidden = format!("<input type=\"hidden\" name=\"user[documents][]\" value=\"{signed_id}\" autocomplete=\"off\">");
     assert!(edit.contains(&format!("{hidden}<input type=\"file\"")) && edit.contains("multiple> sent.txt</form>"), "{edit}");
     assert!(edit.contains(&avatar) && edit.contains(&document) && !edit.contains("lost.txt") && !edit.contains("other.png"), "{edit}");
+}
+
+/// Knows how long texts are.
+struct Lines;
+
+impl Analyzer for Lines {
+    fn accepts(&self, blob: &Blob) -> bool {
+        blob.is_text()
+    }
+    async fn analyze(&self, blob: &Blob, file: &Path) -> noolara::Result<Metadata> {
+        let text = std::fs::read_to_string(file)?;
+        assert_eq!(text.len() as i64, blob.byte_size);
+        match text.as_str() {
+            "broken" => Err(Error::Status(422, "it's broken".into())),
+            "busy" => Err(Error::msg("not now")),
+            _ => Ok(Metadata::from_iter([("lines", text.lines().count())])),
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_is_in_files() {
+    let site = Site::with("analysis", |app| app.analyzer(Lines)).await;
+    let (db, jobs) = (site.db(), site.app.jobs());
+    let mut user = User { name: "Ada".into(), avatar: photo("ada.png").into(), ..Default::default() };
+    user.documents.attach(Attachable::new("a.txt", "1\n2\n3").with_metadata("by", "Ada"));
+    user.save(db).await.unwrap();
+    let id = user.documents.get().unwrap()[0].blob().id.unwrap();
+    // Nobody has something to say about photos.
+    assert_eq!(jobs.enqueued_of::<AnalyzeJob>(), [AnalyzeJob { blob_id: id }]);
+    let (_, events) = site.client.capture_events("analyze.storage", async { jobs.perform_enqueued().await.unwrap() }).await;
+    assert_eq!((events.len(), &events[0].payload["key"]), (1, &json!(user.documents.get().unwrap()[0].key)));
+    let blob = Blob::find(db, id).await.unwrap();
+    assert_eq!(json!(blob.metadata), json!({ "by": "Ada", "lines": 3, "analyzed": true }));
+    assert!(blob.is_analyzed() && !user.avatar.required().unwrap().is_analyzed());
+
+    // Once is enough, whoever has it.
+    let mut other = ada(&site).await;
+    other.documents.extend([Attachable::from(blob), Attachable::new("b.txt", "broken")]);
+    other.save(db).await.unwrap();
+    let broken = other.documents.get().unwrap()[1].blob().clone();
+    assert_eq!(jobs.enqueued_of::<AnalyzeJob>(), [AnalyzeJob { blob_id: broken.id.unwrap() }]);
+    // It doesn't get better, so nobody tries it again.
+    assert_eq!(jobs.perform_enqueued().await.unwrap(), 1);
+    assert!(!Blob::find(db, broken.id.unwrap()).await.unwrap().is_analyzed());
+    let mut busy = site.app.storage().upload(db, Attachable::new("c.txt", "busy")).await.unwrap();
+    assert_eq!(jobs.perform_now(AnalyzeJob { blob_id: busy.id.unwrap() }).await.unwrap_err().to_string(), "not now");
+    assert_eq!(busy.analyze(db).await.unwrap_err().to_string(), "not now");
+    assert_eq!(jobs.perform_now(AnalyzeJob { blob_id: 0 }).await.ok(), Some(()), "it's gone in the meantime");
+
+    // Without the job.
+    let mut photo = site.app.storage().upload(db, photo("a.png")).await.unwrap();
+    photo.analyze(db).await.unwrap();
+    assert_eq!(json!(photo.metadata), json!({ "width": 20, "height": 10, "analyzed": true }));
+}
+
+#[tokio::test]
+async fn files_for_other_programs() {
+    let site = Site::with("local", |app| app.analyzer(Lines)).await;
+    let (db, storage) = (site.db(), site.app.storage());
+    // The files of this service are in memory, so there is a copy for as long as somebody needs it.
+    let blob = storage.upload(db, text("a.txt")).await.unwrap();
+    let copy = storage.local_file(&blob).await.unwrap();
+    assert_eq!(std::fs::read(&copy).unwrap(), b"This is a.txt");
+    let path: PathBuf = copy.to_path_buf();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    drop(copy);
+    assert!(!path.exists());
+
+    let local = storage.upload(db, text("b.txt").with_service("local")).await.unwrap();
+    let file = storage.local_file(&local).await.unwrap();
+    assert!(file.starts_with(site.dir.path()), "{}", file.display());
+    assert_eq!(std::fs::read(&file).unwrap(), b"This is b.txt");
+    let path = file.to_path_buf();
+    drop(file);
+    assert!(path.exists(), "it belongs to the service");
+
+    std::fs::remove_file(path).unwrap();
+    assert!(matches!(storage.local_file(&local).await, Err(Error::RecordNotFound(_))));
+    site.files.delete(&blob.key).await.unwrap();
+    assert!(matches!(storage.local_file(&blob).await, Err(Error::RecordNotFound(_))));
+    // If only a part of it arrives, that says nothing about the file.
+    let info = FileInfo { key: blob.key.clone(), byte_size: 4, ..Default::default() };
+    site.files.upload(&info, "This".into()).await.unwrap();
+    let problem = storage.local_file(&blob).await.unwrap_err();
+    assert_eq!(
+        (problem.status(), problem.to_string()),
+        (500, "the service files sends something else: a.txt hasn't arrived completely".into())
+    );
 }
 
 #[tokio::test]
@@ -818,8 +931,11 @@ async fn tables_of_earlier_versions() {
 #[cfg(feature = "images")]
 mod variants {
     use super::*;
-    use noolara::storage::{ImageFormat, TransformJob, Variation};
+    use noolara::storage::{ImageFormat, Previewer, TransformJob, Variation};
     use std::io::Cursor;
+    use std::path::Path;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering::Relaxed;
 
     /// 60 x 40 pixels: the left half is green, the right one white.
     fn drawing() -> Vec<u8> {
@@ -981,6 +1097,114 @@ mod variants {
         let album = album(&site, Attachable::new("a.png", drawing())).await;
         let problem = album.cover.required().unwrap().variant("wide").unwrap().process(site.db()).await.unwrap_err();
         assert_eq!(problem.to_string(), "the image can't be used: 60 x 40 pixels are too many");
+    }
+
+    /// Knows what is on plans, and counts how often it's asked.
+    #[derive(Clone, Default)]
+    struct Plans(Arc<AtomicUsize>);
+
+    impl Previewer for Plans {
+        fn accepts(&self, blob: &Blob) -> bool {
+            blob.filename.ends_with(".plan")
+        }
+        async fn preview(&self, blob: &Blob, file: &Path) -> noolara::Result<Vec<u8>> {
+            self.0.fetch_add(1, Relaxed);
+            let content = std::fs::read(file)?;
+            assert_eq!(content.len() as i64, blob.byte_size);
+            match content.as_slice() {
+                b"broken" => Err(Error::Status(422, "this plan makes no sense".into())),
+                b"busy" => Err(Error::msg("not now")),
+                b"empty" => Ok(b"This is no image".to_vec()),
+                _ => Ok(drawing()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn images_of_other_files() {
+        let asked = Plans::default();
+        let site = Site::with("previews", |app| app.previewer(asked.clone())).await;
+        let (db, client) = (site.db(), &site.client);
+        let count = async || (asked.0.load(Relaxed), site.files.keys().len(), site.count("active_storage_variant_records").await);
+        let first = album(&site, Attachable::new("a b.plan", "house")).await;
+        let cover = first.cover.required().unwrap();
+        assert_eq!((cover.is_variable(), cover.is_previewable(), cover.is_representable()), (false, true, true));
+        let problem = cover.variant("thumb").unwrap_err().to_string();
+        assert_eq!(problem, "there are no variants of a b.plan, because it's application/octet-stream. It can have a `preview`");
+
+        // The variants are made of the image that stands for the file, which is made only once.
+        let thumb = cover.representation("thumb").unwrap();
+        assert_eq!((thumb.width(), thumb.filename().as_str(), thumb.content_type()), (None, "a b.png", "image/png"));
+        assert_eq!(site.app.jobs().enqueued_of::<TransformJob>().len(), 1);
+        let (_, events) = client.capture_events("storage", async { site.app.jobs().perform_enqueued().await.unwrap() }).await;
+        let names: Vec<&str> = events.iter().map(|event| event.name.as_str()).collect();
+        let expected = ["download", "preview", "upload", "download", "transform", "upload"].map(|what| format!("{what}.storage"));
+        assert_eq!(names, expected);
+        assert_eq!(events[1].payload, json!({ "key": cover.blob().key }));
+        assert_eq!(count().await, (1, 3, 2));
+        assert_eq!(size_of(&thumb.download(db).await.unwrap()), (20, 20));
+
+        let page = r#"{{ image_tag(album.cover.representation("wide")) }}
+{% set wide = album.cover.preview("wide") %}{{ wide.filename }} {{ wide.content_type }} {{ wide.width }}x{{ wide.height }} {{ wide.url }}
+{{ album.cover.preview(resize_to_limit=[none, 10], format="webp") }}
+{{ image_tag(album.cover.variant("wide")) }} {{ album.cover.is_previewable }} {{ album.cover.is_representable }}"#;
+        let html = site.page(&first, page).await.assert_ok().body;
+        let lines: Vec<&str> = html.lines().collect();
+        let wide = lines[1].strip_prefix("a b.jpg image/jpeg 30x20 ").unwrap();
+        assert_eq!(lines[0], format!("<img src=\"{wide}\">"));
+        let sent = client.get(wide).await.assert_ok().assert_header("content-type", "image/jpeg");
+        assert_eq!(size_of(&sent.response.body.into_bytes().await.unwrap()), (30, 20));
+        let sent = client.get(lines[2]).await.assert_ok().assert_header("content-type", "image/webp");
+        assert_eq!(size_of(&sent.response.body.into_bytes().await.unwrap()), (15, 10));
+        // There are only variants of images, so this is the file itself.
+        assert_eq!(lines[3], format!("<img src=\"{}\"> true true", site.app.storage().url(cover).unwrap()));
+        assert_eq!(count().await, (1, 5, 4));
+
+        // They go when the file does.
+        cover.blob().purge(db).await.unwrap();
+        assert_eq!(count().await, (1, 5, 4));
+        first.destroy(db).await.unwrap();
+        while site.app.jobs().perform_enqueued().await.unwrap() > 0 {}
+        assert_eq!(count().await, (1, 0, 0));
+        client.get(wide).await.assert_status(404);
+    }
+
+    #[tokio::test]
+    async fn files_that_cannot_be_shown() {
+        let asked = Plans::default();
+        let site = Site::with("no_previews", |app| app.previewer(asked.clone())).await;
+        let (db, storage) = (site.db(), site.app.storage());
+        let page = "{{ image_tag(album.cover.representation('wide')) }} \
+                    {{ video_tag('a.mp4', poster=album.cover.preview('wide')) }} {{ album.cover.is_representable }}";
+        for (content, problem) in [("broken", "this plan makes no sense"), ("empty", "the file can't be used: its preview isn't an image")]
+        {
+            asked.0.store(0, Relaxed);
+            let album = album(&site, Attachable::new("a.plan", content)).await;
+            let blob = album.cover.required().unwrap().blob().clone();
+            let url = storage.variant_url(&blob.preview(Variation::new().resize_to_limit(30, u32::MAX)).unwrap()).unwrap();
+            assert!(site.page(&album, page).await.assert_ok().body.ends_with(" true"));
+            assert_eq!(blob.representation(Variation::new()).unwrap().process(db).await.unwrap_err().to_string(), problem);
+            // Nobody tries that again, and pages know it.
+            assert!(!Blob::find(db, blob.id.unwrap()).await.unwrap().is_previewable());
+            site.client.get(&url).await.assert_status(422);
+            assert_eq!(asked.0.load(Relaxed), 1);
+            let expected = format!("<img src=\"{}\"> <video src=\"/assets/a.mp4\"></video> false", storage.url(&blob).unwrap());
+            assert_eq!(site.page(&album, page).await.assert_ok().body, expected);
+        }
+
+        // It may work later.
+        let album = album(&site, Attachable::new("a.plan", "busy")).await;
+        let blob = album.cover.required().unwrap().blob();
+        assert_eq!(blob.preview(Variation::new()).unwrap().process(db).await.unwrap_err().to_string(), "not now");
+        assert!(Blob::find(db, blob.id.unwrap()).await.unwrap().is_previewable());
+        assert_eq!(site.count("active_storage_variant_records").await, 0);
+
+        let text = storage.upload(db, text("a.txt")).await.unwrap();
+        let problem = text.representation(Variation::new()).unwrap_err().to_string();
+        assert_eq!(problem, "there is no preview of a.txt, because it's text/plain");
+        // Nobody can draw a PDF here, because nothing is installed.
+        let pdf = storage.upload(db, Attachable::new("a.pdf", "%PDF-1.4")).await.unwrap();
+        assert!(!pdf.is_previewable());
     }
 
     #[tokio::test]

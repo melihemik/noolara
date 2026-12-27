@@ -48,6 +48,7 @@
 //! | `upload.storage`, `delete.storage` | `service`, `key` |
 //! | `download.storage` | `service`, `key`. It's over when the content begins to arrive |
 //! | `transform.storage` | `key`, `variation` |
+//! | `preview.storage`, `analyze.storage` | `key` |
 //!
 //! The `context` is the same for all events of a request or job: `request_id`, `method`, `path`,
 //! `controller` and `action`, or `job`, `job_id`, `queue` and `attempt`, and what

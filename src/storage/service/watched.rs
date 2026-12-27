@@ -7,6 +7,7 @@ use crate::monitoring;
 use chrono::Duration;
 use serde_json::json;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::time::Instant;
 
 /// Tells what a service does with files, see [events](crate::monitoring#events).
@@ -53,6 +54,10 @@ impl Service for Watched {
 
     fn destination(&self, file: &FileInfo, expires_in: Duration) -> Result<Option<Destination>> {
         self.service.destination(file, expires_in)
+    }
+
+    fn path(&self, key: &str) -> Option<PathBuf> {
+        self.service.path(key)
     }
 
     fn has_mirrors(&self) -> bool {

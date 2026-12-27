@@ -11,6 +11,7 @@ use crate::record::validations::Length;
 use crate::support::Blank;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
+use std::collections::HashSet;
 use std::fmt::{Debug, Formatter};
 use std::ops::Deref;
 
@@ -149,11 +150,17 @@ impl State {
         self.is_unloaded = false;
     }
 
-    /// Find out whether the new items are a list of all files, if the stored ones are loaded.
+    /// Find out whether the new items are a list of all files, if the stored ones are loaded. None of
+    /// them can be there twice.
     pub(super) fn settle(&mut self) {
-        if self.others != Others::GoIfListed || self.is_unloaded {
-            return;
+        if self.others == Others::GoIfListed && !self.is_unloaded {
+            self.find_listed();
         }
+        let mut known = HashSet::new();
+        self.items.retain(|item| item.blob().id.is_none_or(|id| known.insert(id)));
+    }
+
+    fn find_listed(&mut self) {
         let (stored, mut new): (Vec<_>, Vec<_>) = std::mem::take(&mut self.items).into_iter().partition(|item| item.id.is_some());
         let mut is_listed = false;
         for item in &mut new {

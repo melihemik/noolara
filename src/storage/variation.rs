@@ -42,10 +42,12 @@ impl ImageFormat {
     }
 
     /// That of the original if there can be variants in it, and otherwise one that loses nothing.
+    /// What stands for a video is a photo.
     pub(super) fn of_original(content_type: &str) -> ImageFormat {
         match content_type {
             "image/jpeg" => ImageFormat::Jpeg,
             "image/webp" => ImageFormat::Webp,
+            video if video.starts_with("video/") => ImageFormat::Jpeg,
             _ => ImageFormat::Png,
         }
     }
@@ -153,8 +155,8 @@ impl Variation {
         self
     }
 
-    /// The format of the file. Without it, it's that of the original, or PNG if that is none of
-    /// these.
+    /// The format of the file. Without it, it's that of the original, JPEG for a video, or PNG if that
+    /// is none of these.
     pub const fn format(mut self, format: ImageFormat) -> Self {
         self.format = Some(format);
         self

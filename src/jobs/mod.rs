@@ -195,13 +195,14 @@ impl Retry {
 }
 
 type Performer = fn(App, &str) -> Result<BoxFuture<Result<()>>>;
+type AfterFailure = fn(&Error, u32) -> Retry;
 
 #[derive(Clone, Copy)]
 struct JobType {
     id: TypeId,
     /// Fails if the job can't be read.
     perform: Performer,
-    after_failure: fn(&Error, u32) -> Retry,
+    after_failure: AfterFailure,
     max_attempts: u32,
 }
 
@@ -312,10 +313,12 @@ impl JobSystem {
         Ok(Store::Database(Database { db, keep_finished: Duration::hours(self.settings.keep_finished_hours.into()) }))
     }
 
-    /// Do a job now, and wait for it.
+    /// Do a job now, and wait for it. If it fails, this does as well, unless
+    /// [`Job::after_failure`] says that it's to be [forgotten](Retry::Discard).
     pub async fn perform_now<J: Job>(&self, job: J) -> Result<()> {
         let (app, name) = (&self.app()?, J::job_name());
-        app.ensure_scope(async { Performance::begin(&name, None, J::queue(), 1).of(app, job.perform(app.clone())).await }).await
+        let work = async { Performance::begin(&name, None, J::queue(), 1).of(app, J::after_failure, job.perform(app.clone())).await };
+        app.ensure_scope(work).await
     }
 
     async fn push(&self, jobs: Vec<NewJob>) -> Result<()> {
@@ -495,14 +498,15 @@ impl JobSystem {
     }
 
     /// `perform_enqueued_jobs`: do every job that waits in the `test` adapter, also those that are
-    /// meant for later. Stops at the first that fails.
+    /// meant for later. Stops at the first that fails and isn't to be [forgotten](Retry::Discard) then.
     pub async fn perform_enqueued(&self) -> Result<usize> {
         let app = &self.app()?;
         let count = self.memory.waiting().len();
         for _ in 0..count {
             let Some(job) = self.memory.take_first() else { break };
-            let work = (self.job_type(&job.name)?.perform)(app.clone(), &job.arguments)?;
-            let work = async { Performance::begin(&job.name, None, &job.queue, 1).is_context().of(app, work).await };
+            let known = self.job_type(&job.name)?;
+            let work = (known.perform)(app.clone(), &job.arguments)?;
+            let work = async { Performance::begin(&job.name, None, &job.queue, 1).is_context().of(app, known.after_failure, work).await };
             app.scope_for(None, job.region.clone(), work).await?;
         }
         Ok(count)

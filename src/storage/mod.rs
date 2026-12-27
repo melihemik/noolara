@@ -73,8 +73,9 @@
 //!
 //! [`Variation`] has everything that can be done. A variant is made when a browser asks for it for
 //! the first time, or by a job right after the image was attached if it's `preprocessed`, and it's
-//! kept as long as the image. Drawings (SVG) and files that aren't images have no variants. There
-//! templates show the file itself, and `user.avatar.is_variable` tells which case it is.
+//! kept as long as the image. Drawings (SVG) and [files that aren't images](#pdfs-and-videos) have
+//! no variants. There templates show the file itself, and `user.avatar.is_variable` tells which case
+//! it is.
 //!
 //! This needs the feature `images` of noolara. Code for images is slow unless it's optimized, so
 //! this belongs in `Cargo.toml` as well:
@@ -83,6 +84,35 @@
 //! [profile.dev.package."*"]
 //! opt-level = 2
 //! ```
+//!
+//! # PDFs and videos
+//!
+//! Other files can have an image that stands for them: the first page of a PDF, or a moment of a
+//! video. A page shows it in every size that there can be of an image, and `representation` is
+//! right for all files:
+//!
+//! ```text
+//! {% for document in user.documents %}
+//!   {{ link_to(image_tag(document.representation(resize_to_limit=[200, 200])), document) }}
+//! {% endfor %}
+//! {{ video_tag(film.recording, poster=film.recording.preview("wide"), controls=true) }}
+//! ```
+//!
+//! If there can be no image, `representation` is the file itself and `preview` nothing at all.
+//! `document.is_representable` tells which case it is.
+//!
+//! Programs that are installed next to the app draw these images: `pdftoppm` of Poppler or `mutool`
+//! of MuPDF for PDFs, `ffmpeg` for videos. For Debian and Ubuntu, that's
+//! `apt-get install poppler-utils ffmpeg`. Without them there are no such images, and nothing else
+//! is missing. [`StoragePaths`](crate::config::StoragePaths) are for programs in unusual places.
+//! With a [`Previewer`], an app has images for more kinds of files.
+//!
+//! If `ffprobe` is there, which belongs to FFmpeg, a job looks at new videos and sounds, and adds what
+//! it finds to their [`metadata`](Blob::metadata): how large a video is, and how [long](Blob::duration)
+//! it takes. An [`Analyzer`] of the app can do the same for other files.
+//!
+//! Files that these programs can't read, or not within 30 seconds, have no image. That's remembered,
+//! so nobody has to wait for it twice.
 //!
 //! # Files before the form
 //!
@@ -186,12 +216,16 @@
 //! # Ok(()) }
 //! ```
 
+mod analysis;
 mod attachable;
 mod attached;
 mod blob;
 mod identify;
 mod jobs;
+mod local;
 mod migrations;
+mod previews;
+mod programs;
 mod records;
 mod service;
 mod serving;
@@ -201,12 +235,15 @@ mod variants;
 mod variation;
 mod view;
 
+pub use analysis::Analyzer;
 pub use attachable::Attachable;
 pub use attached::{Attachment, HasManyAttached, HasOneAttached};
 pub(crate) use blob::tidy_filename;
 pub use blob::{Blob, Metadata};
-pub use jobs::{MirrorJob, PurgeJob, PurgeUnattachedJob, TransformJob};
+pub use jobs::{AnalyzeJob, MirrorJob, PurgeJob, PurgeUnattachedJob, TransformJob};
+pub use local::LocalFile;
 pub use migrations::migrations;
+pub use previews::Previewer;
 #[cfg(feature = "s3")]
 pub use service::S3;
 pub use service::{Access, Destination, Disk, FileInfo, Memory, Service};
@@ -223,7 +260,7 @@ pub use variants::NamedVariant;
 
 pub(crate) use jobs::register as register_jobs;
 pub(crate) use records::{Uploads, destroy, has_changes, home, preload, prepare, reset, save, upload};
-pub(crate) use view::{FileValue, preview};
+pub(crate) use view::{FileValue, image_for};
 
 use crate::app::{App, AppInner};
 use crate::config::{Config, ServiceConfig, StorageConfig};
@@ -232,10 +269,12 @@ use crate::http::Body;
 use crate::record::{BoxFuture, Db, Query, Record, boxed};
 use crate::security::MessageVerifier;
 use crate::support::time::now;
+use analysis::AnyAnalyzer;
 use attachable::Source;
 use bytes::Bytes;
 use chrono::Duration;
 use identify::HEAD;
+use previews::AnyPreviewer;
 use service::{Mirror, SharedService, Watched};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -248,15 +287,37 @@ pub struct Storage {
     /// Those that can't work say why, once they are used.
     services: BTreeMap<String, Result<SharedService, String>>,
     workshop: Workshop,
+    /// The first one that accepts a file is responsible for it.
+    previewers: Vec<Box<dyn AnyPreviewer>>,
+    analyzers: Vec<Box<dyn AnyAnalyzer>>,
     app: Weak<AppInner>,
 }
 
-/// Any [`Service`], for [`Application::storage_service`](crate::app::Application::storage_service).
-pub(crate) fn shared(service: impl Service) -> SharedService {
+fn shared(service: impl Service) -> SharedService {
     Arc::new(service)
 }
 
-pub(crate) type Registered = BTreeMap<String, SharedService>;
+/// What an application adds to what noolara has.
+#[derive(Default)]
+pub(crate) struct Registered {
+    services: BTreeMap<String, SharedService>,
+    previewers: Vec<Box<dyn AnyPreviewer>>,
+    analyzers: Vec<Box<dyn AnyAnalyzer>>,
+}
+
+impl Registered {
+    pub fn service(&mut self, name: &str, service: impl Service) {
+        self.services.insert(name.into(), shared(service));
+    }
+
+    pub fn previewer(&mut self, previewer: impl Previewer) {
+        self.previewers.push(Box::new(previewer));
+    }
+
+    pub fn analyzer(&mut self, analyzer: impl Analyzer) {
+        self.analyzers.push(Box::new(analyzer));
+    }
+}
 
 struct Setup<'a> {
     config: &'a Config,
@@ -314,14 +375,17 @@ fn unknown(name: &str) -> String {
 
 impl Storage {
     pub(crate) fn new(config: &Config, registered: Registered) -> Result<Storage> {
-        let done = registered.into_iter().map(|(name, service)| (name.clone(), Ok(watched(&name, service)))).collect();
+        let Registered { services, mut previewers, mut analyzers } = registered;
+        let done = services.into_iter().map(|(name, service)| (name.clone(), Ok(watched(&name, service)))).collect();
         let mut setup = Setup { config, done, open: Vec::new() };
         for name in config.storage.services.keys().map(String::as_str).chain(["local"]) {
             let _ = setup.service(name);
         }
         setup.service(&config.storage.service).map_err(Error::Config)?;
-        let workshop = Workshop::new(&config.storage);
-        Ok(Storage { config: config.storage.clone(), services: setup.done, workshop, app: Weak::new() })
+        let (services, workshop) = (setup.done, Workshop::new(&config.storage));
+        previewers.extend(previews::own(config));
+        analyzers.extend(analysis::own(config));
+        Ok(Storage { config: config.storage.clone(), services, workshop, previewers, analyzers, app: Weak::new() })
     }
 
     pub(crate) fn of_app(self, app: Weak<AppInner>) -> Self {

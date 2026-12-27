@@ -16,7 +16,7 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 /// A file in a template: `user.avatar.filename`, `user.avatar.url(disposition="attachment")`. Or a
-/// variant of one: `user.avatar.variant("thumb")`.
+/// variant or preview of one: `user.avatar.variant("thumb")`.
 #[derive(Debug)]
 pub(crate) struct FileValue {
     /// The one of the attachment, or else of the blob.
@@ -37,11 +37,14 @@ const FIELDS: &[&str] = &[
     "created_at",
     "width",
     "height",
+    "duration",
     "is_image",
     "is_video",
     "is_audio",
     "is_text",
     "is_variable",
+    "is_previewable",
+    "is_representable",
     "signed_id",
     "url",
 ];
@@ -174,11 +177,14 @@ impl Object for FileValue {
             "created_at" => to_value(&blob.created_at),
             "width" => blob.width().into(),
             "height" => blob.height().into(),
+            "duration" => blob.metadata.get("duration").and_then(|seconds| seconds.as_f64()).into(),
             "is_image" => blob.is_image().into(),
             "is_video" => blob.is_video().into(),
             "is_audio" => blob.is_audio().into(),
             "is_text" => blob.is_text().into(),
             "is_variable" => blob.is_variable().into(),
+            "is_previewable" => blob.is_previewable().into(),
+            "is_representable" => blob.is_representable().into(),
             "signed_id" => blob.signed_id().map_or_else(|e| failed(e).into(), Value::from),
             "url" => blob.url().map_or_else(|e| failed(e).into(), Value::from),
             _ => return None,
@@ -195,10 +201,15 @@ impl Object for FileValue {
     }
 
     fn call_method(self: &Arc<Self>, _: &minijinja::State<'_, '_>, method: &str, args: &[Value]) -> Result<Value, Error> {
-        if method == "variant" && self.variation.is_none() {
-            // Visitors choose the files, so a page has to work with those that have no variants.
+        if self.variation.is_none() && ["variant", "preview", "representation"].contains(&method) {
             let variation = read_variation(self.variants, args)?;
-            let variation = self.blob.is_variable().then_some(variation);
+            let is_there = match method {
+                "variant" => self.blob.is_variable(),
+                "preview" if !self.blob.is_previewable() => return Ok(().into()),
+                _ => self.blob.is_representable(),
+            };
+            // Visitors choose the files, so a page has to work with those that have no variants.
+            let variation = is_there.then_some(variation);
             return Ok(Value::from_object(FileValue { id: self.id, blob: self.blob.clone(), variants: self.variants, variation }));
         }
         if method != "url" {
@@ -219,12 +230,12 @@ impl Object for FileValue {
     }
 }
 
-/// What a page can show of a file, not larger than this. Nothing if browsers don't show such files
-/// as images.
-pub(crate) fn preview(blob: &Blob, width: u32, height: u32) -> Option<Value> {
+/// What a page can show of a file, not larger than this. Nothing if there is no image that browsers
+/// know what to do with.
+pub(crate) fn image_for(blob: &Blob, width: u32, height: u32) -> Option<Value> {
     const FOR_BROWSERS: [&str; 5] = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"];
     // Animations stay as they are: a variant would only be the first picture.
-    let is_variable = cfg!(feature = "images") && blob.is_variable() && blob.content_type != "image/gif";
+    let is_variable = cfg!(feature = "images") && blob.is_representable() && blob.content_type != "image/gif";
     if !is_variable && !FOR_BROWSERS.contains(&blob.content_type.as_str()) {
         return None;
     }

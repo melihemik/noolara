@@ -2,7 +2,7 @@
 //! (the DevTools protocol of Chrome).
 
 use super::socket::{self, Reader, Writer};
-use crate::support::{lock, secure_random_hex};
+use crate::support::{find_program, lock, secure_random_hex};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::env;
@@ -314,14 +314,14 @@ impl Drop for Process {
 }
 
 fn find() -> Option<PathBuf> {
-    let from_env = |name| env::var_os(name).filter(|path| !path.is_empty()).map(PathBuf::from);
-    from_env("CHROME_PATH").or_else(|| from_env("CHROME_BIN")).or_else(|| {
-        let path = env::var_os("PATH").unwrap_or_default();
-        let on_path = NAMES.iter().flat_map(|name| env::split_paths(&path).map(move |directory| directory.join(name)));
-        let elsewhere = PLACES.iter().filter_map(|(base, program)| {
+    let from_env = |name: &str| env::var_os(name).filter(|path| !path.is_empty()).map(PathBuf::from);
+    let elsewhere = || {
+        let mut places = PLACES.iter().filter_map(|(base, program)| {
             let base = if *base == "/" { Some(PathBuf::from("/")) } else { from_env(base) };
             Some(base?.join(program))
         });
-        on_path.chain(elsewhere).find(|program| program.is_file())
-    })
+        places.find(|program| program.is_file())
+    };
+    let known = || NAMES.iter().find_map(|name| find_program(name)).or_else(elsewhere);
+    from_env("CHROME_PATH").or_else(|| from_env("CHROME_BIN")).or_else(known)
 }

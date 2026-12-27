@@ -72,10 +72,13 @@ jobs:
     env:
       TEST_DATABASE_URL: ${{ matrix.url }}
       TEST_S3_URL: ${{ matrix.s3 && 'http://noolara:noolara-secret@127.0.0.1:9000/files' }}
+      TEST_PREVIEWS: "1"
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - uses: Swatinem/rust-cache@v2
+      - name: Programs that know what is in PDFs and videos
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends ffmpeg mupdf-tools poppler-utils
       - name: Create a bucket
         if: matrix.s3
         run: >

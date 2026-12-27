@@ -525,8 +525,9 @@ pub struct StorageConfig {
     /// Of images with more pixels than this, in millions, no variants are made: each one takes 3
     /// or 4 bytes of memory.
     pub max_megapixels: u32,
-    /// How many variants are made at the same time, 0: half as many as there are CPUs.
+    /// How many variants and previews are made at the same time, 0: half as many as there are CPUs.
     pub image_threads: usize,
+    pub paths: StoragePaths,
     /// `[storage.services.<name>]`
     pub services: BTreeMap<String, ServiceConfig>,
 }
@@ -542,8 +543,39 @@ impl Default for StorageConfig {
             host: String::new(),
             max_megapixels: 64,
             image_threads: 0,
+            paths: StoragePaths::default(),
             services: BTreeMap::new(),
         }
+    }
+}
+
+/// `[storage.paths]`: the programs that [look into files](crate::storage#pdfs-and-videos), by their
+/// names, or by their places if a shell wouldn't find them. One without a path isn't used.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoragePaths {
+    /// Shows PDFs. It belongs to Poppler.
+    pub pdftoppm: String,
+    /// Shows PDFs if there is no `pdftoppm`. It belongs to MuPDF.
+    pub mutool: String,
+    /// Shows videos.
+    pub ffmpeg: String,
+    /// Tells how large and how long videos and sounds are. It belongs to FFmpeg.
+    pub ffprobe: String,
+}
+
+impl StoragePaths {
+    /// None of them is used, whatever is installed.
+    pub fn none() -> Self {
+        let [pdftoppm, mutool, ffmpeg, ffprobe] = [const { String::new() }; 4];
+        StoragePaths { pdftoppm, mutool, ffmpeg, ffprobe }
+    }
+}
+
+impl Default for StoragePaths {
+    fn default() -> Self {
+        let [pdftoppm, mutool, ffmpeg, ffprobe] = ["pdftoppm", "mutool", "ffmpeg", "ffprobe"].map(String::from);
+        StoragePaths { pdftoppm, mutool, ffmpeg, ffprobe }
     }
 }
 

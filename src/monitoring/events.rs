@@ -44,6 +44,8 @@ const OWN: &[&str] = &[
     "download.storage",
     "delete.storage",
     "transform.storage",
+    "preview.storage",
+    "analyze.storage",
 ];
 
 /// Whether anybody in this process has ever subscribed. If not, there is no need to look for them.

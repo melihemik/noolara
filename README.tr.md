@@ -73,7 +73,7 @@ bulacağınızı kendi README'si anlatır.
 | Action Mailer | HTML ve metin şablonları, ekler, önizlemeler, araya giren kodlar, SMTP | `mailer` |
 | Action Mailbox | Gelen e-postalar için kurallar; Postmark, SendGrid, Mailgun, Mandrill ya da kendi e-posta sunucunuzdan | `mailbox` |
 | Action Cable, Solid Cable | Kanallar ve kendiliğinden değişen sayfalar; birden çok sunucu arasında da | `cable` |
-| Active Storage | Kayıtların diskteki ya da S3'teki dosyaları, yansılar, resimlerin küçük halleri, doğrudan yükleme | `storage` |
+| Active Storage | Kayıtların diskteki ya da S3'teki dosyaları, yansılar, resimlerin küçük halleri, PDF ve video önizlemeleri, doğrudan yükleme | `storage` |
 | Action Text | Trix düzenleyicisiyle yazılan biçimli metinler; içlerinde resimler, dosyalar ve kayıtlar | `rich_text` |
 | `Rails.cache`, Solid Cache | Bellekte, dosyalarda ya da veritabanında; `fetch` ve son kullanma süresiyle | `cache` |
 | Active Support | Çekimler, süreler, saat dilimleri, isteğe özel değerler, olaylar (`ActiveSupport::Notifications`), hata bildirimi | `support`, `monitoring` |
@@ -92,7 +92,7 @@ Rails'i biliyorsanız, şunlar farklıdır:
 - Şablonlar [Jinja](https://docs.rs/minijinja) diliyle yazılır.
 - Rust'ta bulunmadığı için konsol yoktur. `noolara dbconsole` veritabanını açar,
   `noolara generate task` size özel komutlar yazar.
-- Olmayanlar ya da henüz olmayanlar: PDF ve video önizlemeleri, engine'ler.
+- Olmayan ya da henüz olmayan: engine'ler.
 
 ## Kısa bir tur
 
