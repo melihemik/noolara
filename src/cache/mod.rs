@@ -50,6 +50,7 @@ use crate::error::{Error, Result};
 use crate::monitoring::{self, ErrorReport};
 use crate::record::{BoxFuture, Db};
 use crate::security::sha256_hex;
+use crate::support::lock;
 use crate::support::time::now;
 use chrono::Duration;
 use serde::Serialize;
@@ -157,7 +158,7 @@ impl Cleaning {
     }
 
     fn is_due(&self, written: u64) -> bool {
-        let mut last = self.last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut last = lock(&self.last);
         let is_due = last.as_mut().is_none_or(|(time, bytes)| {
             *bytes = bytes.saturating_add(written);
             time.elapsed() >= self.every || *bytes >= self.after_bytes

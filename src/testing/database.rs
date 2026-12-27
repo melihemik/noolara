@@ -9,9 +9,10 @@ use crate::error::{Error, Result};
 use crate::record::Migrator;
 use crate::record::db::{Db, Dialect, PoolOptions, name_of, numbered};
 use crate::security::password;
+use crate::support::lock;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub(super) async fn prepare(mut application: Application) -> Result<(App, Fixtures, Vec<Place>)> {
@@ -63,8 +64,7 @@ static PLACES: Mutex<Option<Places>> = Mutex::new(None);
 
 /// Give access to all places, for as long as nobody waits for anything.
 fn places<T>(f: impl FnOnce(&mut Places) -> T) -> T {
-    let mut places: MutexGuard<Option<Places>> = PLACES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    f(places.get_or_insert_default())
+    f(lock(&PLACES).get_or_insert_default())
 }
 
 /// A database that belongs to one test for as long as this is around.
@@ -117,13 +117,13 @@ async fn occupy(
     let patience = if is_known { Duration::from_secs(5) } else { Duration::ZERO };
     if let Some(tables) = tables {
         let db = connect().await?;
-        return Ok(lock(&db, patience).await?.then_some((db, tables)));
+        return Ok(lock_database(&db, patience).await?.then_some((db, tables)));
     }
     let mut may_replace = true;
     loop {
         Db::create_database(url).await.map_err(&refused)?;
         let db = connect().await?;
-        if !lock(&db, patience).await? {
+        if !lock_database(&db, patience).await? {
             return Ok(None);
         }
         let setup = Db::connect_with(url, PoolOptions { max_connections: 2, ..settings.pool_options() }).await?;
@@ -208,7 +208,7 @@ async fn remove(url: &str, db: Db) {
 }
 
 /// Other processes run tests as well. The lock is gone with the connection.
-async fn lock(db: &Db, patience: Duration) -> Result<bool> {
+async fn lock_database(db: &Db, patience: Duration) -> Result<bool> {
     let sql = match db.dialect() {
         Dialect::MySql => "SELECT GET_LOCK(CONCAT('noolara_test_', MD5(DATABASE())), 0)",
         _ => "SELECT pg_try_advisory_xact_lock(7957690919485794)",

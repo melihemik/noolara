@@ -21,6 +21,7 @@
 use crate::app::{App, AppInner};
 use crate::error::Error;
 use crate::i18n::I18n;
+use crate::support::lock;
 use chrono_tz::Tz;
 use serde_json::{Map, Value};
 use std::any::{Any, TypeId};
@@ -28,7 +29,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
 use std::pin::pin;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
 /// The language and the clocks of the people that the work is for.
@@ -100,9 +101,6 @@ tokio::task_local! {
 }
 
 fn with<T>(f: impl FnOnce(&mut Current) -> T) -> Option<T> {
-    fn lock(current: &Mutex<Current>) -> MutexGuard<'_, Current> {
-        current.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
     CURRENT.try_with(|current| f(&mut lock(current))).ok()
 }
 

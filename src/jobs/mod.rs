@@ -61,8 +61,8 @@ use crate::config::{Config, JobsConfig};
 use crate::error::{Error, Result};
 use crate::monitoring;
 use crate::routing::BoxFuture;
-use crate::support::current;
 use crate::support::time::now;
+use crate::support::{current, lock};
 use chrono::{DateTime, Duration, Utc};
 use database::Database;
 use memory::Memory;
@@ -74,7 +74,7 @@ use serde_json::json;
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -246,10 +246,6 @@ pub enum Adapter {
     Database,
     Inline,
     Test,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The jobs of an app: `app.jobs()`.

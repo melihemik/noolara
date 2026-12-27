@@ -16,8 +16,8 @@ use crate::rich_text::{self, TextValue, as_json};
 use crate::routing::RouteTable;
 use crate::security::{MessageVerifier, sha256_hex};
 use crate::support::current::{self, Region};
-use crate::support::escape_html;
 use crate::support::time::Tz;
+use crate::support::{escape_html, lock};
 use minijinja::value::{Object, Value, ValueKind};
 use minijinja::{AutoEscape, Environment, Output, State, UndefinedBehavior, escape_formatter};
 use regex::Regex;
@@ -67,10 +67,6 @@ impl std::fmt::Debug for RenderState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("<noolara>")
     }
-}
-
-fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
-    value.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 thread_local! {

@@ -3,6 +3,7 @@
 //! (`has_secure_password`), secure token comparison and CSRF tokens.
 
 use crate::error::{Error, Result};
+use crate::support::lock;
 use crate::support::time::now;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -35,12 +36,12 @@ impl KeyGenerator {
 
     /// Derive a 32-byte key for the given salt (e.g. `"encrypted cookie"`).
     pub fn generate_key(&self, salt: &str) -> [u8; 32] {
-        if let Some(k) = self.cache.lock().unwrap().get(salt) {
+        if let Some(k) = lock(&self.cache).get(salt) {
             return *k;
         }
         let mut key = [0u8; 32];
         pbkdf2::pbkdf2_hmac::<Sha256>(&self.secret, salt.as_bytes(), self.iterations, &mut key);
-        self.cache.lock().unwrap().insert(salt.to_string(), key);
+        lock(&self.cache).insert(salt.to_string(), key);
         key
     }
 }

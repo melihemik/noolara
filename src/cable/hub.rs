@@ -1,13 +1,14 @@
 //! Who listens to which streams in this process, and how messages get to them.
 
 use super::connection::End;
+use crate::support::lock;
 use futures_util::FutureExt;
 use serde_json::Value;
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, watch};
 
 /// How many bytes may wait for a client before it's too slow to keep up. Many messages at once are
@@ -21,10 +22,6 @@ fn size_of(frame: &str) -> usize {
 
 /// Changes a message for one subscription, or holds it back.
 pub(super) type Filter = Arc<dyn Fn(Value) -> Option<Value> + Send + Sync>;
-
-pub(super) fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
-    value.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 /// Whether a connection has to end, and why.
 #[derive(Clone)]

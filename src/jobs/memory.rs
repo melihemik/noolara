@@ -1,6 +1,7 @@
 //! Jobs in the memory of the process: for development, small apps and tests.
 
 use super::queue::{Claimed, FailedJob, JobStats, NewJob, Outcome, Queues};
+use crate::support::lock;
 use crate::support::time::now;
 use chrono::{DateTime, Utc};
 use std::sync::{Mutex, MutexGuard};
@@ -49,7 +50,7 @@ impl Jobs {
 
 impl Memory {
     fn lock(&self) -> MutexGuard<'_, Jobs> {
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock(&self.0)
     }
 
     pub fn push(&self, jobs: Vec<NewJob>) {

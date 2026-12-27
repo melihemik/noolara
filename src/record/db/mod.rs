@@ -104,7 +104,7 @@ use super::{BoxFuture, boxed};
 use crate::app::{App, AppInner};
 use crate::error::{Error, Result};
 use crate::monitoring;
-use crate::support::current;
+use crate::support::{current, lock};
 use driver::{Command, Pool, Reply};
 use replicas::{Replicas, Role, is_question};
 use std::borrow::Cow;
@@ -276,7 +276,7 @@ impl Db {
     }
 
     fn owner(&self) -> MutexGuard<'_, Owner> {
-        self.owner.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.owner)
     }
 
     /// The keys for [encrypted attributes](super::encryption). An application sets them.

@@ -14,6 +14,7 @@ use crate::error::{Error, Result};
 use crate::monitoring;
 use crate::record::{Db, Id, Model, Record};
 use crate::security::sha256_hex;
+use crate::support::lock;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use noolara_macros::Model;
@@ -207,7 +208,7 @@ impl Workshop {
     }
 
     fn turn(&self, blob_id: i64, digest: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let mut open = lock(&self.open);
         open.retain(|_, turn| turn.strong_count() > 0);
         let turn = open.entry((blob_id, digest.into())).or_default();
         turn.upgrade().unwrap_or_else(|| {

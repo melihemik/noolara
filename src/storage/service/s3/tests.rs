@@ -8,14 +8,11 @@ use crate::controller::Context;
 use crate::http::Response;
 use crate::routing::Router;
 use crate::storage::service::tests::try_out;
+use crate::support::lock;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
 
 type Shared<T> = Arc<Mutex<T>>;
-
-fn lock<T>(shared: &Shared<T>) -> MutexGuard<'_, T> {
-    shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 /// A server on a free port that ends with the test.
 struct Server {

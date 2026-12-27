@@ -1,6 +1,6 @@
 //! What time it is, also for tests that don't want to wait.
 
-use crate::support::current;
+use crate::support::{current, lock};
 use chrono::{DateTime, Duration, Utc};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -38,7 +38,7 @@ pub(crate) struct Clock(Mutex<Option<(DateTime<Utc>, Instant)>>);
 
 impl Clock {
     fn lock(&self) -> MutexGuard<'_, Option<(DateTime<Utc>, Instant)>> {
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock(&self.0)
     }
 
     pub fn now(&self) -> DateTime<Utc> {

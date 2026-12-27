@@ -1,10 +1,11 @@
 //! Messages between processes, through the table `noolara_cable_messages` (`Solid Cable`).
 
-use super::hub::{Hub, lock};
+use super::hub::Hub;
 use crate::app::App;
 use crate::error::Result;
 use crate::monitoring::fault;
 use crate::record::{Db, Migration, Query, Schema, ToValue, Value};
+use crate::support::lock;
 use crate::support::time::now;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};

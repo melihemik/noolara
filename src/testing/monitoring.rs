@@ -3,6 +3,7 @@
 use super::TestClient;
 use crate::app::{App, AppInner};
 use crate::monitoring::{Event, OnError};
+use crate::support::lock;
 use serde_json::{Value, json};
 use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
@@ -17,11 +18,11 @@ impl<T: Send + 'static> Heard<T> {
 
     fn listener(&self) -> impl Fn(T) + Send + Sync + 'static {
         let heard = self.0.clone();
-        move |item| heard.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(item)
+        move |item| lock(&heard).push(item)
     }
 
     fn take(&self) -> Vec<T> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+        std::mem::take(&mut *lock(&self.0))
     }
 }
 

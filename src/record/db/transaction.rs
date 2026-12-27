@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 use crate::monitoring::fault;
 use crate::record::key::LookupKey;
 use crate::record::{BoxFuture, ModelSchema, Value, boxed};
+use crate::support::lock;
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::future::Future;
@@ -180,7 +181,7 @@ impl Transaction {
     }
 
     fn hooks(&self) -> MutexGuard<'_, Vec<Hook>> {
-        self.hooks.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock(&self.hooks)
     }
 
     /// Commit, or undo everything.

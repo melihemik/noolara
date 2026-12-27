@@ -8,6 +8,7 @@ use crate::monitoring::{self, fault};
 use crate::record::{Db, Model};
 use crate::routing::{PathArgs, Route};
 use crate::support::current::{self, Region};
+use crate::support::lock;
 use crate::support::time::{self, Tz};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -123,7 +124,7 @@ impl Context {
     }
 
     pub(crate) fn state(&self) -> MutexGuard<'_, RequestState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.state)
     }
 
     /// Undo what an action has done to the response before it failed. The session must be loaded

@@ -6,7 +6,7 @@
 use crate::record::Errors;
 use crate::record::associations::is_ids_param;
 use crate::record::key::Refused;
-use crate::support::{pluralize, underscore};
+use crate::support::{lock, pluralize, underscore};
 use minijinja::value::{DynObject, Enumerator, Object, Value, from_args, merge_maps};
 use minijinja::{Error, ErrorKind, State};
 use serde::ser::{self, Serialize, Serializer};
@@ -121,7 +121,7 @@ impl Unloaded {
         }
         match asked {
             Some(message) if is_strict => return Err(Error::new(ErrorKind::InvalidOperation, message)),
-            Some(message) if KNOWN.lock().unwrap_or_else(|e| e.into_inner()).insert(message.clone()) => log::warn!("{message}"),
+            Some(message) if lock(&KNOWN).insert(message.clone()) => log::warn!("{message}"),
             _ => {}
         }
         result

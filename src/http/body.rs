@@ -1,6 +1,7 @@
 //! What a response sends: bytes that are ready, or a stream.
 
 use crate::error::Result;
+use crate::support::lock;
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt};
 use std::pin::Pin;
@@ -84,7 +85,7 @@ impl Body {
         match self.0 {
             Content::Bytes(bytes) => Ok(bytes),
             Content::Stream { size, stream } => {
-                let stream = stream.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let stream = lock(&stream).take();
                 stream.map_or(Ok(Bytes::new()), |stream| Err((size, stream)))
             }
         }

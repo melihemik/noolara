@@ -3,6 +3,7 @@
 use super::client::{Problem, client, element, explain};
 use crate::config::S3Config;
 use crate::error::{Error, Result};
+use crate::support::lock;
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -115,7 +116,7 @@ impl KeyRing {
 
 impl Renewed {
     fn current(&self) -> MutexGuard<'_, Option<Keys>> {
-        self.current.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock(&self.current)
     }
 
     fn ready(self: &Arc<Self>) -> Option<Keys> {

@@ -4,8 +4,8 @@ use super::driver::{Command, Pool, PoolOptions, Reply};
 use super::{Dialect, redact_url};
 use crate::error::{Error, Result};
 use crate::record::value::Value;
-use crate::support::current;
 use crate::support::time::instant;
+use crate::support::{current, lock};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -43,7 +43,7 @@ struct State {
 
 impl Replica {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock(&self.state)
     }
 
     /// Whether to ask it. After a pause a single question finds out whether it is there again.

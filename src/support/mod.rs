@@ -14,6 +14,13 @@ pub use inflector::*;
 pub use number::*;
 pub use time::*;
 
+use std::sync::{Mutex, MutexGuard};
+
+/// Whoever panicked with the lock in their hands has left nothing half done.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Ruby's `blank?` / `present?`.
 ///
 /// ```

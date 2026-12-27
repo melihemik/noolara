@@ -3,6 +3,7 @@
 use super::{FileInfo, Service, collect, missing};
 use crate::error::Result;
 use crate::http::Body;
+use crate::support::lock;
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -14,7 +15,7 @@ pub struct Memory(Mutex<HashMap<String, Bytes>>);
 
 impl Memory {
     fn files(&self) -> MutexGuard<'_, HashMap<String, Bytes>> {
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock(&self.0)
     }
 
     pub fn contains(&self, key: &str) -> bool {

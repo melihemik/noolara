@@ -89,7 +89,7 @@ use crate::monitoring;
 use crate::record::boxed;
 use crate::routing::BoxFuture;
 use crate::support::time::now;
-use crate::support::{current, humanize};
+use crate::support::{current, humanize, lock};
 use crate::view::to_value;
 use address::Address;
 use message::{Message, new_message_id};
@@ -99,7 +99,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use smtp::Smtp;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 use tokio::io::AsyncWriteExt;
 
@@ -137,10 +137,6 @@ pub struct Mailer {
     hooks: Hooks,
     smtp: OnceLock<Smtp>,
     deliveries: Mutex<Vec<Mail>>,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Mailer {

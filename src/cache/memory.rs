@@ -2,6 +2,7 @@
 
 use super::{CacheStore, Count};
 use crate::error::Result;
+use crate::support::lock;
 use crate::support::time::instant;
 use chrono::Duration;
 use std::collections::HashMap;
@@ -127,7 +128,7 @@ impl MemoryStore {
     }
 
     fn lock(&self) -> MutexGuard<'_, Entries> {
-        self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock(&self.entries)
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<Arc<str>> {

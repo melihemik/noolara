@@ -1,14 +1,14 @@
 //! Channels, and what each subscription to one can do.
 
 use super::connection::{Command, Connected, Connection};
-use super::hub::{Filter, Hub, Line, Listener, lock};
+use super::hub::{Filter, Hub, Line, Listener};
 use super::stream::Streamable;
 use crate::app::App;
 use crate::controller::Context;
 use crate::error::{Error, Result};
 use crate::http::Params;
 use crate::record::{BoxFuture, Db};
-use crate::support::underscore;
+use crate::support::{lock, underscore};
 use chrono::Duration;
 use serde::Serialize;
 use serde_json::Value;

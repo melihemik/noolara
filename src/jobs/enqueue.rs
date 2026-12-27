@@ -1,11 +1,11 @@
 //! Putting jobs into a queue.
 
 use super::queue::NewJob;
-use super::{Adapter, Job, JobSystem, lock};
+use super::{Adapter, Job, JobSystem};
 use crate::error::Result;
 use crate::record::boxed;
-use crate::support::current;
 use crate::support::time::now;
+use crate::support::{current, lock};
 use chrono::{DateTime, Duration, Utc};
 
 /// Options for jobs that are about to be enqueued (`WelcomeJob.set(wait: 5.minutes, queue: :low)`).

@@ -2,6 +2,7 @@
 
 use crate::config::Config;
 use crate::security::sha256_hex;
+use crate::support::lock;
 use percent_encoding::percent_decode_str;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -77,7 +78,7 @@ impl Assets {
 
     /// The version of an asset, which changes with its content. None if there is no such file.
     pub fn digest(&self, name: &str) -> Option<String> {
-        let known = self.digests.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned();
+        let known = lock(&self.digests).get(name).cloned();
         if let (Some((_, digest)), false) = (&known, self.reload) {
             return Some(digest.clone());
         }
@@ -96,7 +97,7 @@ impl Assets {
             Content::BuiltIn(content) => sha256_hex(content),
         };
         let digest = digest[..8].to_string();
-        self.digests.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), (modified, digest.clone()));
+        lock(&self.digests).insert(name.to_string(), (modified, digest.clone()));
         Some(digest)
     }
 }

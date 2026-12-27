@@ -2,12 +2,12 @@
 
 use super::queue::Store;
 use crate::error::{Error, Result};
-use crate::support::current;
+use crate::support::{current, lock};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -76,10 +76,6 @@ struct Steps {
     step: Option<String>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     cursor: Value,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Progress {

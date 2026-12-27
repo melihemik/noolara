@@ -10,7 +10,7 @@ use crate::http::{Body, Params, Request, Response, status_text};
 use crate::monitoring::{self, fault, milliseconds};
 use crate::routing::{Handler, handler};
 use crate::security::sha256_hex;
-use crate::support::current;
+use crate::support::{current, lock};
 use crate::view::PageRequest;
 use log::Level;
 use serde_json::{Value, json};
@@ -425,7 +425,7 @@ fn overridden_method(request: &Request, body: &Params) -> Option<String> {
 fn failing(error: Error) -> Handler {
     let error = Mutex::new(Some(error));
     handler(move |_| {
-        let error = error.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let error = lock(&error).take();
         async move { Err(error.unwrap_or_else(|| Error::msg("a middleware has called the action twice"))) }
     })
 }

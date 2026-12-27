@@ -1,5 +1,6 @@
 //! Development, test, production, or an environment of your own.
 
+use crate::support::lock;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
@@ -68,7 +69,7 @@ impl Environment {
 /// Every name is kept once, for as long as the program runs.
 fn interned(name: String) -> &'static str {
     static NAMES: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
-    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut names = lock(&NAMES);
     if let Some(known) = names.get(name.as_str()) {
         return known;
     }
