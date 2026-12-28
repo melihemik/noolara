@@ -207,6 +207,9 @@ impl Tab {
 
     /// The value of a cookie, as the server has sent it.
     pub async fn cookie(&self, name: &str) -> Result<Option<String>, String> {
+        // One that a script has just set may still be on its way. The page gets an answer after it has
+        // arrived, or none if it has no address.
+        let _ = self.execute("document.cookie").await;
         let cookies = self.call("Network.getCookies", json!({})).await?;
         let cookie = cookies["cookies"].as_array().into_iter().flatten().find(|cookie| cookie["name"] == name);
         Ok(cookie.map(|cookie| text(cookie, "value")))
