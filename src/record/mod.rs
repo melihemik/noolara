@@ -51,6 +51,8 @@
 //! ```
 
 pub mod associations;
+#[doc(hidden)]
+pub mod columns;
 pub mod db;
 pub(crate) mod dirty;
 pub mod encryption;
@@ -71,7 +73,7 @@ pub use db::{Db, Dialect, ExecResult, FromRow, Row};
 pub use encryption::Encryption;
 pub use errors::{ErrorEntry, Errors};
 pub use global_id::GlobalId;
-pub use key::{Change, Id, KeyField, PrimaryKey};
+pub use key::{Change, Id, IntoKey, KeyField, PrimaryKey};
 pub use migration::{ColumnDef, ColumnType, IndexDef, Migration, MigrationStatus, Migrator, OnDelete, Schema, TableBuilder};
 pub use model::{HasSecurePassword, Model, ModelSchema};
 pub use persistence::Record;

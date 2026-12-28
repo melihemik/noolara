@@ -3,6 +3,7 @@
 use super::{Clause, Condition, Owner, Query, Relation, Sql};
 use crate::error::{Error, Result};
 use crate::record::associations::{link, relink, unlink};
+use crate::record::columns::{pairs, split};
 use crate::record::db::Db;
 use crate::record::dirty::overwrite;
 use crate::record::insert::insert_rows;
@@ -61,8 +62,19 @@ impl Relation {
     }
 }
 
-fn nulls(columns: &[String]) -> Vec<(&str, Value)> {
-    columns.iter().map(|column| (column.as_str(), Value::Null)).collect()
+/// What disconnects a record from its owner. It can't go without a column of its own key. And if it
+/// refers to the owner by several columns, one of them may be what it has in any case, such as the
+/// shop of both.
+fn nulls<M: ModelSchema>(columns: &[String]) -> Result<Vec<(&str, Value)>> {
+    let key = split(M::primary_key());
+    let own: Vec<&str> = columns.iter().map(String::as_str).filter(|column| !key.contains(column)).collect();
+    if own.is_empty() {
+        let (name, columns) = (M::model_name(), columns.join(", "));
+        return Err(Error::msg(format!("a {name} can't be without its owner, because `{columns}` belongs to its key; delete it instead")));
+    }
+    let optional: Vec<&str> = own.iter().copied().filter(|column| M::cast(column, Value::Null, false).is_ok()).collect();
+    let empty = if optional.is_empty() { own } else { optional };
+    Ok(empty.into_iter().map(|column| (column, Value::Null)).collect())
 }
 
 impl<M> Query<M> {
@@ -73,11 +85,12 @@ impl<M> Query<M> {
             return Ok(0);
         }
         let r = &self.relation;
-        let convert = |(column, value): &(&str, Value)| match r.convert(column, value.clone()) {
+        let each = changes.iter().map(|(column, value)| pairs(column, value.clone())).collect::<Result<Vec<_>>>()?;
+        let convert = |(column, value): (&str, Value)| match r.convert(column, value.clone())? {
             Some(converted) => Ok((r.target(column).to_string(), converted)),
             None => Err(Error::msg(format!("`{column}` can't be {:?}", value.to_string()))),
         };
-        let changes = changes.iter().map(convert).collect::<Result<Vec<_>>>()?;
+        let changes = each.into_iter().flatten().map(convert).collect::<Result<Vec<_>>>()?;
         let write = |sql: &mut Sql| {
             sql.list(&changes, ", ", |sql, (column, value)| {
                 sql.name(column).push(" = ").bind(value);
@@ -219,8 +232,9 @@ impl<M: Model> Query<M> {
         match self.owner()? {
             Owner::Link(owner) => unlink(db, owner, &record.id_value()).await,
             Owner::Columns(columns) => {
-                self.clone().where_eq(M::primary_key(), record.id_value()).update_all(db, &nulls(columns)).await?;
-                columns.iter().try_for_each(|column| overwrite(record, column, Value::Null))
+                let nulls = nulls::<M>(columns)?;
+                self.clone().where_eq(M::primary_key(), record.id_value()).update_all(db, &nulls).await?;
+                nulls.into_iter().try_for_each(|(column, null)| overwrite(record, column, null))
             }
         }
     }
@@ -235,13 +249,13 @@ impl<M: Model> Query<M> {
         match self.owner()? {
             Owner::Link(owner) => db.join_transaction(|tx| async move { relink(&tx, owner, ids).await }).await,
             Owner::Columns(columns) => {
-                let key = M::primary_key();
+                let (key, nulls) = (M::primary_key(), nulls::<M>(columns)?);
                 let others = self.clone().where_not_in(key, ids);
                 let given = Query::<M>::of_model().where_in(key, ids);
                 let connect: Vec<(&str, Value)> =
                     self.relation.implied_values().into_iter().map(|(column, value)| (column, value.clone())).collect();
                 db.join_transaction(|tx| async move {
-                    others.update_all(&tx, &nulls(columns)).await?;
+                    others.update_all(&tx, &nulls).await?;
                     given.update_all(&tx, &connect).await.map(|_| ())
                 })
                 .await

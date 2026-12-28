@@ -1,6 +1,6 @@
 //! What the struct says about the model.
 
-use crate::associations::Association;
+use crate::associations::{self, Association};
 use crate::attachments::Attachment;
 use crate::attributes as attr;
 use crate::rich_texts::is_rich_text;
@@ -20,6 +20,7 @@ pub struct Model {
     pub param_key: Option<String>,
     /// The type column and this model's name in it.
     pub inheritance: Option<(String, String)>,
+    /// Its column can be a list. Then there is also a field for each of them.
     pub key: Field,
     /// All other fields, in the order of the struct.
     pub fields: Vec<Field>,
@@ -89,7 +90,12 @@ impl Field {
             if path.is_ident("model") {
                 attribute.parse_nested_meta(|meta| {
                     match attr::name(&meta).as_str() {
-                        "primary_key" => primary_key = true,
+                        "primary_key" => {
+                            primary_key = true;
+                            if meta.input.peek(syn::Token![=]) {
+                                parsed.column = attr::columns(&meta)?;
+                            }
+                        }
                         "column" => parsed.column = attr::string(&meta)?,
                         "skip" => parsed.kind = Kind::Skip,
                         "attribute" | "virtual_attribute" => parsed.kind = Kind::Virtual,
@@ -281,6 +287,14 @@ impl Model {
         self.columns().find(|f| f.column == column)
     }
 
+    /// The fields for the columns of a key that has several; nothing if it has only one.
+    pub fn key_parts(&self) -> Vec<&Field> {
+        match attr::each_column(&self.key.column).count() {
+            1 => Vec::new(),
+            _ => attr::each_column(&self.key.column).filter_map(|column| self.column(column)).collect(),
+        }
+    }
+
     /// Virtual fields such as `password`, with their column `password_digest`.
     pub fn passwords(&self) -> impl Iterator<Item = (&Field, &Field)> {
         self.fields.iter().filter(|f| f.is_virtual()).filter_map(|f| Some((f, self.column(&format!("{}_digest", f.name))?)))
@@ -300,9 +314,10 @@ impl Model {
     }
 
     fn check(&self) -> Result<()> {
-        if self.key.encrypted.is_some() {
-            return attr::error(self.key.ident.span(), "records are found by their key, so it can't be encrypted");
+        if let Some(encrypted) = self.key_parts().into_iter().chain([&self.key]).find(|field| field.encrypted.is_some()) {
+            return attr::error(encrypted.ident.span(), "records are found by their key, so it can't be encrypted");
         }
+        self.check_key_parts()?;
         for field in &self.fields {
             field.check_encryption()?;
             let text_only = [("normalizes", field.is_normalized()), ("secure_token", field.secure_token.is_some())];
@@ -311,14 +326,14 @@ impl Model {
             }
         }
         for (field, association) in self.associations() {
-            if let Some(foreign_key) = association.parent_key(field)
-                && self.column(&foreign_key).is_none()
-            {
-                let message = format!(
-                    "`{}` needs the foreign key as well: a field `{foreign_key}: i64` (or `Option<i64>` if there may be none)",
-                    field.name
-                );
-                return attr::error(field.ident.span(), message);
+            association.check_keys(self, field)?;
+            let parent_key = association.parent_key(field);
+            if let Some(foreign_key) = parent_key.iter().flat_map(|key| attr::each_column(key)).find(|key| self.column(key).is_none()) {
+                let field_of = match parent_key.as_ref().is_some_and(|key| attr::each_column(key).count() > 1) {
+                    true => format!("`{foreign_key}` for this part of it (an `Option` if there may be none)"),
+                    false => format!("`{foreign_key}: i64` (or `Option<i64>` if there may be none)"),
+                };
+                return attr::error(field.ident.span(), format!("`{}` needs the foreign key as well: a field {field_of}", field.name));
             }
             if let Some(type_column) = association.parent_type(field)
                 && self.column(&type_column).is_none()
@@ -329,6 +344,25 @@ impl Model {
                 );
                 return attr::error(field.ident.span(), message);
             }
+        }
+        Ok(())
+    }
+
+    fn check_key_parts(&self) -> Result<()> {
+        let columns: Vec<&str> = attr::each_column(&self.key.column).collect();
+        if columns.len() == 1 {
+            return Ok(());
+        }
+        let span = self.key.ident.span();
+        if let Some(missing) = columns.iter().find(|column| self.column(column).is_none()) {
+            return attr::error(span, format!("each column of the key needs a field as well, but there is none for `{missing}`"));
+        }
+        if let Some(twice) = columns.iter().enumerate().find_map(|(i, column)| columns[..i].contains(column).then_some(column)) {
+            return attr::error(span, format!("`{twice}` is in this key twice"));
+        }
+        if associations::is_option(&self.key.ty) {
+            let message = "a key of several columns has a type such as `Id<(i64, String)>`; an `Option` doesn't know what it was before one of them was changed";
+            return attr::error(self.key.ty.span(), message);
         }
         Ok(())
     }

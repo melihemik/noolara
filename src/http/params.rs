@@ -4,6 +4,7 @@
 use super::upload::UploadedFile;
 use crate::error::{Error, Result};
 use crate::monitoring;
+use crate::record::FromValue;
 use crate::support::Blank;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -266,9 +267,16 @@ impl Params {
         format!("{sign}{number}").parse().map_err(|_| self.no_id(key))
     }
 
-    /// The `:id` parameter as another type: `params.id_as::<Uuid>()`.
-    pub fn id_as<T: std::str::FromStr>(&self) -> Result<T> {
-        self.parse("id").ok_or_else(|| self.no_id("id"))
+    /// The `:id` parameter as another type: `params.id_as::<Uuid>()`, or
+    /// `params.id_as::<(i64, String)>()` for a [key of several columns](crate::record::key#keys-of-several-columns).
+    pub fn id_as<T: FromValue>(&self) -> Result<T> {
+        self.id_of_as("id")
+    }
+
+    /// The same for another parameter: `params.id_of_as::<Uuid>("post_id")`.
+    pub fn id_of_as<T: FromValue>(&self, key: &str) -> Result<T> {
+        let id = self.get_str(key).filter(|id| !id.is_empty()).ok_or_else(|| self.no_id(key))?;
+        T::from_value(id.into()).map_err(|_| self.no_id(key))
     }
 
     fn no_id(&self, key: &str) -> Error {
@@ -655,7 +663,13 @@ mod tests {
         let id = |id: &str| Params::parse_query(&format!("id={id}")).id().ok();
         assert_eq!((id("7"), id("-7"), id("x"), id(""), id("--5"), id("5x")), (Some(7), Some(-7), None, None, None, None));
         assert_eq!(Params::parse_query("id=ab").id_as::<String>().unwrap(), "ab");
-        assert_eq!(Params::new().id_as::<i64>().unwrap_err().status(), 404);
+        assert_eq!(Params::parse_query("post_id=3_a~_b").id_of_as::<(i64, String)>("post_id").unwrap(), (3, "a_b".to_string()));
+        for wrong in ["", "id=", "id=x"] {
+            assert_eq!(Params::parse_query(wrong).id_as::<i64>().unwrap_err().status(), 404);
+        }
+        for wrong in ["id=3", "id=_a", "id=x_a", "id=3_a_b"] {
+            assert_eq!(Params::parse_query(wrong).id_as::<(i64, String)>().unwrap_err().status(), 404, "{wrong}");
+        }
     }
 
     #[test]

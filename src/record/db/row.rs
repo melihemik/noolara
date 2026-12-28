@@ -84,29 +84,17 @@ impl Row {
     }
 }
 
-/// Build a value from a whole row: implemented for every [`FromValue`] type (first column) and
-/// for tuples of them (columns by position), e.g. `(i64, String)`.
+/// Build a value from a whole row: implemented for every [`FromValue`] type, which takes the first
+/// column, or the first columns if it is a tuple such as `(i64, String)`.
 pub trait FromRow: Sized {
     fn from_row(row: Row) -> Result<Self>;
 }
 
 impl<T: FromValue> FromRow for T {
     fn from_row(row: Row) -> Result<Self> {
-        T::from_value(row.into_values().into_iter().next().unwrap_or(Value::Null))
+        T::from_values(row.into_values())
     }
 }
-
-macro_rules! tuple_from_row {
-    ($(($($t:ident),+)),+ $(,)?) => {$(
-        impl<$($t: FromValue),+> FromRow for ($($t,)+) {
-            fn from_row(row: Row) -> Result<Self> {
-                let mut values = row.into_values().into_iter();
-                Ok(($($t::from_value(values.next().unwrap_or(Value::Null))?,)+))
-            }
-        }
-    )+};
-}
-tuple_from_row!((A, B), (A, B, C), (A, B, C, D), (A, B, C, D, E), (A, B, C, D, E, F));
 
 /// Outcome of a write statement.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

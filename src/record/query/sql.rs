@@ -2,6 +2,7 @@
 
 use super::relation::Relation;
 use crate::record::associations::Target;
+use crate::record::columns::{is_list, split};
 use crate::record::db::{Db, Dialect};
 use crate::record::value::Value;
 
@@ -35,6 +36,21 @@ impl Sql {
         self
     }
 
+    /// A column, or several in parentheses.
+    pub fn columns(&mut self, columns: &str) -> &mut Self {
+        if !is_list(columns) {
+            return self.name(columns);
+        }
+        self.push("(").names(columns).push(")")
+    }
+
+    /// The columns of a list.
+    pub fn names(&mut self, columns: &str) -> &mut Self {
+        self.list(split(columns), ", ", |sql, column| {
+            sql.name(column);
+        })
+    }
+
     /// What is in a column, as a text. MySQL compares texts and numbers as floating point numbers, so
     /// the text is on this side; and unlike a `CAST`, this has no collation of its own.
     fn text_of(&mut self, name: &str) -> &mut Self {
@@ -53,6 +69,15 @@ impl Sql {
         self
     }
 
+    /// The same for the columns that the value is for.
+    fn values(&mut self, value: &Value) -> &mut Self {
+        let Value::Tuple(parts) = value else { return self.bind(value) };
+        self.push("(").list(parts, ", ", |sql, part| {
+            sql.bind(part);
+        });
+        self.push(")")
+    }
+
     /// SQL written by the application, with its own placeholders.
     pub fn raw(&mut self, sql: &str, params: &[Value]) -> &mut Self {
         self.text.push_str(sql);
@@ -64,6 +89,15 @@ impl Sql {
     fn forms(&self, value: &Value) -> Vec<Value> {
         match value {
             Value::Secret(secret) => secret.in_all_ways(self.ways).collect(),
+            Value::Tuple(parts) => {
+                let mut forms = vec![Vec::new()];
+                for part in parts {
+                    let ways = self.forms(part);
+                    let longer = |form: Vec<Value>| ways.iter().map(move |way| [&form[..], std::slice::from_ref(way)].concat());
+                    forms = forms.into_iter().flat_map(longer).collect();
+                }
+                forms.into_iter().map(Value::Tuple).collect()
+            }
             other => vec![other.clone()],
         }
     }
@@ -165,6 +199,16 @@ impl Order {
         Order { descending: self.descending, ..Order::new(by) }
     }
 
+    /// One term for each column of a list.
+    pub(crate) fn of_each_column(self) -> Vec<Order> {
+        match &self.by {
+            OrderBy::Column(columns) if is_list(columns) => {
+                split(columns).into_iter().map(|column| Order { by: OrderBy::Column(column.into()), ..self.clone() }).collect()
+            }
+            _ => vec![self],
+        }
+    }
+
     /// Ascending by a column.
     pub fn asc(column: impl Into<String>) -> Self {
         Self::new(OrderBy::Column(column.into()))
@@ -255,10 +299,18 @@ impl Order {
                 term.push("CASE WHEN 1=0 THEN 0 END");
             }
             OrderBy::Values(column, values) => {
-                term.push("CASE ").name(column);
+                let is_list = is_list(column);
+                term.push("CASE");
+                if !is_list {
+                    term.push(" ").name(column);
+                }
                 for (i, value) in values.iter().enumerate() {
                     for form in term.forms(value) {
-                        term.push(" WHEN ").bind(&form).push(&format!(" THEN {i}"));
+                        term.push(" WHEN ");
+                        if is_list {
+                            term.columns(column).push(" = ");
+                        }
+                        term.values(&form).push(&format!(" THEN {i}"));
                     }
                 }
                 term.push(&format!(" ELSE {} END", values.len()));
@@ -346,8 +398,58 @@ impl Condition {
         sql.push(")");
     }
 
+    /// Equal to a value, or each column of a list to its part of the value. Those are conditions of
+    /// their own, so that new records can take over the values.
+    pub fn equal(column: String, value: Value) -> Vec<Condition> {
+        match value {
+            Value::Tuple(_) if is_list(&column) => Self::each(&column, "=", &value),
+            value => vec![Condition::Compare { column, op: "=", value }],
+        }
+    }
+
+    /// The columns of a list, compared one by one.
+    fn each(columns: &str, op: &'static str, value: &Value) -> Vec<Condition> {
+        let columns = split(columns);
+        let parts = if let Value::Tuple(parts) = value { parts.clone() } else { vec![value.clone(); columns.len()] };
+        columns.into_iter().zip(parts).map(|(column, value)| Condition::Compare { column: column.into(), op, value }).collect()
+    }
+
+    /// A comparison of several columns with as many values.
+    fn write_list(columns: &str, op: &'static str, value: &Value, sql: &mut Sql) {
+        match (op, value) {
+            // If there is nothing in one of them, the others are as good as nothing.
+            ("=", Value::Null) => {
+                sql.push("(").list(Self::each(columns, op, value), " OR ", |sql, c| c.write(sql));
+                sql.push(")");
+            }
+            ("!=", Value::Null) => Self::write_all(&Self::each(columns, op, value), sql),
+            ("=", _) => Self::write_group(&Self::each(columns, op, value), sql),
+            ("!=", _) => Condition::Not(Self::each(columns, "=", value)).write(sql),
+            (_, Value::Null) => {
+                sql.push("1=0");
+            }
+            // It would take this apart as well, but not see that an index helps.
+            (_, Value::Tuple(parts)) if sql.dialect == Dialect::MySql => {
+                let strict = op.trim_end_matches('=');
+                let names = split(columns);
+                for (name, part) in names.iter().zip(parts).take(names.len() - 1) {
+                    sql.push("(").name(name).push(&format!(" {strict} ")).bind(part);
+                    sql.push(" OR (").name(name).push(" = ").bind(part).push(" AND ");
+                }
+                if let (Some(name), Some(part)) = (names.last(), parts.last()) {
+                    sql.name(name).push(&format!(" {op} ")).bind(part);
+                }
+                sql.push(&"))".repeat(names.len() - 1));
+            }
+            _ => {
+                sql.columns(columns).push(&format!(" {op} ")).values(value);
+            }
+        }
+    }
+
     fn write(&self, sql: &mut Sql) {
         match self {
+            Condition::Compare { column, op, value } if is_list(column) => Self::write_list(column, op, value, sql),
             Condition::Compare { column, op, value: Value::Null } => {
                 match *op {
                     "=" => sql.name(column).push(" IS NULL"),
@@ -374,29 +476,30 @@ impl Condition {
             }
             Condition::In { column, values, negated } => {
                 // `x IN (1, NULL)` never matches NULL, and `x NOT IN (1, NULL)` matches nothing.
-                let (nulls, values): (Vec<&Value>, Vec<&Value>) = values.iter().partition(|v| v.is_null());
-                let not = if *negated { "NOT " } else { "" };
-                match (values.is_empty(), nulls.is_empty()) {
-                    (true, true) => {
-                        sql.push(if *negated { "1=1" } else { "1=0" });
-                    }
-                    (true, false) => {
-                        sql.name(column).push(&format!(" IS {not}NULL"));
-                    }
-                    (false, no_nulls) => {
-                        if !no_nulls {
-                            sql.push("(").name(column).push(&format!(" IS {not}NULL")).push(if *negated { " AND " } else { " OR " });
-                        }
-                        let forms: Vec<Value> = values.into_iter().flat_map(|value| sql.forms(value)).collect();
-                        sql.name(column).push(&format!(" {not}IN (")).list(&forms, ", ", |sql, form| {
-                            sql.bind(form);
-                        });
-                        sql.push(if no_nulls { ")" } else { "))" });
-                    }
+                let (mut nulls, values): (Vec<&Value>, Vec<&Value>) = values.iter().partition(|v| v.is_incomplete());
+                nulls.dedup();
+                let (op, and, not) = if *negated { ("!=", " AND ", "NOT ") } else { ("=", " OR ", "") };
+                let is_group = nulls.len() + usize::from(!values.is_empty()) > 1;
+                if nulls.is_empty() && values.is_empty() {
+                    sql.push(if *negated { "1=1" } else { "1=0" });
                 }
+                sql.push(if is_group { "(" } else { "" }).list(&nulls, and, |sql, value| {
+                    Condition::Compare { column: column.clone(), op, value: (*value).clone() }.write(sql);
+                });
+                if !values.is_empty() {
+                    let forms: Vec<Value> = values.into_iter().flat_map(|value| sql.forms(value)).collect();
+                    // SQLite looks for rows only among other rows, not in a list of them.
+                    let rows = if is_list(column) && sql.dialect == Dialect::Sqlite { "VALUES " } else { "" };
+                    sql.push(if nulls.is_empty() { "" } else { and });
+                    sql.columns(column).push(&format!(" {not}IN ({rows}")).list(&forms, ", ", |sql, form| {
+                        sql.values(form);
+                    });
+                    sql.push(")");
+                }
+                sql.push(if is_group { ")" } else { "" });
             }
             Condition::InQuery { column, query, negated } => {
-                sql.name(column).push(if *negated { " NOT IN (" } else { " IN (" });
+                sql.columns(column).push(if *negated { " NOT IN (" } else { " IN (" });
                 // MySQL refuses LIMIT directly inside IN (...), but not one level deeper.
                 let nested = query.limit.is_some() || query.offset.is_some();
                 if nested {
@@ -451,6 +554,15 @@ pub(crate) enum JoinValue {
 pub(crate) struct KeyColumn {
     name: String,
     is_text: bool,
+}
+
+/// Each column of a key with the one that has to be equal.
+pub(crate) fn paired<'a>(one: &'a str, other: &'a str) -> Result<Vec<(&'a str, &'a str)>, String> {
+    let (ones, others) = (split(one), split(other));
+    if ones.len() != others.len() {
+        return Err(format!("a query can't compare `{one}` with `{other}`, because these aren't as many columns"));
+    }
+    Ok(ones.into_iter().zip(others).collect())
 }
 
 impl KeyColumn {
@@ -514,6 +626,39 @@ mod tests {
         {
             assert!(Order::parse(injection).is_err(), "{injection}");
         }
+    }
+
+    #[test]
+    fn conditions_on_several_columns() {
+        let write = |condition: &Condition, dialect| {
+            let mut sql = Sql::new(dialect);
+            condition.write(&mut sql);
+            sql.finish()
+        };
+        let row = |a: i64, b: Option<&str>| Value::Tuple(crate::values![a, b]);
+        let compare = |op, value| Condition::Compare { column: "p.a, p.b".into(), op, value };
+        let sqlite = |condition: &Condition| write(condition, Dialect::Sqlite).0.replace('`', "");
+        assert_eq!(sqlite(&compare("=", row(1, Some("x")))), "(p.a = ? AND p.b = ?)");
+        assert_eq!(sqlite(&compare("!=", row(1, None))), "NOT (p.a = ? AND p.b IS NULL)");
+        assert_eq!(sqlite(&compare("=", Value::Null)), "(p.a IS NULL OR p.b IS NULL)");
+        assert_eq!(sqlite(&compare("!=", Value::Null)), "p.a IS NOT NULL AND p.b IS NOT NULL");
+        assert_eq!(sqlite(&compare(">", Value::Null)), "1=0");
+        assert_eq!(sqlite(&compare(">", row(1, Some("x")))), "(p.a, p.b) > (?, ?)");
+        let three = Condition::Compare { column: "a, b, c".into(), op: "<=", value: Value::Tuple(crate::values![1, 2, 3]) };
+        let (sql, params) = write(&three, Dialect::MySql);
+        assert_eq!(sql.replace('`', ""), "(a < ? OR (a = ? AND (b < ? OR (b = ? AND c <= ?))))");
+        assert_eq!(params, crate::values![1, 1, 2, 2, 3]);
+
+        let among = |values, negated| Condition::In { column: "a, b".into(), values, negated };
+        let two = || vec![row(1, Some("x")), row(2, Some("y"))];
+        assert_eq!(sqlite(&among(two(), false)), "(a, b) IN (VALUES (?, ?), (?, ?))");
+        assert_eq!(write(&among(two(), true), Dialect::Postgres).0, r#"("a", "b") NOT IN ((?, ?), (?, ?))"#);
+        assert_eq!(sqlite(&among(vec![], true)), "1=1");
+        let some = || [two(), vec![row(3, None), Value::Null]].concat();
+        let sql = "((a = ? AND b IS NULL) OR (a IS NULL OR b IS NULL) OR (a, b) IN (VALUES (?, ?), (?, ?)))";
+        assert_eq!(sqlite(&among(some(), false)), sql);
+        let sql = "(NOT (a = ? AND b IS NULL) AND a IS NOT NULL AND b IS NOT NULL AND (a, b) NOT IN (VALUES (?, ?), (?, ?)))";
+        assert_eq!(sqlite(&among(some(), true)), sql);
     }
 
     #[test]

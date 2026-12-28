@@ -5,6 +5,7 @@ use super::index::IndexDef;
 use super::table::{AddedColumn, CheckDef, ForeignKeyDef, TableBuilder, comment_on_table};
 use crate::error::{Error, Result};
 use crate::record::BoxFuture;
+use crate::record::columns::qualified;
 use crate::record::db::lexer::mentions;
 use crate::record::db::{Db, Dialect};
 use crate::record::value::{ToValue, Value};
@@ -228,8 +229,8 @@ impl std::fmt::Display for Op {
             Op::AddIndex(i) => write!(f, "add index {}", i.name),
             Op::RemoveIndex(i) => write!(f, "remove index {}", i.name),
             Op::RenameIndex(_, from, to) => write!(f, "rename index {from} to {to}"),
-            Op::AddForeignKey(k) => write!(f, "add foreign key {}.{} to {}", k.table, k.column, k.references.table),
-            Op::RemoveForeignKey(k) => write!(f, "remove foreign key {}.{} to {}", k.table, k.column, k.references.table),
+            Op::AddForeignKey(k) => write!(f, "add foreign key {} to {}", qualified(&k.table, &k.column), k.references.table),
+            Op::RemoveForeignKey(k) => write!(f, "remove foreign key {} to {}", qualified(&k.table, &k.column), k.references.table),
             Op::AddCheck(c) => write!(f, "add check {}", c.name),
             Op::RemoveCheck(c) => write!(f, "remove check {}", c.name),
             Op::Execute(sql, _) => f.write_str(&sql.squish().as_str().truncate(80)),

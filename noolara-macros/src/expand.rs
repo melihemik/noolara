@@ -3,8 +3,9 @@
 use crate::model::{Field, Kind, Model};
 use crate::{associations, attachments, rich_texts};
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, quote_spanned};
 use syn::Result;
+use syn::spanned::Spanned;
 
 /// Columns the framework writes; not to be assigned from request parameters.
 const PROTECTED: [&str; 5] = ["created_at", "updated_at", "created_on", "updated_on", "password_digest"];
@@ -22,6 +23,7 @@ pub fn expand(model: &Model) -> Result<TokenStream> {
     let automatic = automatic(model);
     let passwords = passwords(model);
     let secure_password = secure_password(model);
+    let check_key = check_key(model);
     let methods = methods(model, [associations.methods, attachments.methods, rich_texts.methods].into_iter().collect());
     let (associations, attachments, rich_texts) = (associations.schema, attachments.schema, rich_texts.schema);
     let ident = &model.ident;
@@ -50,6 +52,7 @@ pub fn expand(model: &Model) -> Result<TokenStream> {
                 ::noolara::record::changed_at(self)
             }
         }
+        #check_key
         #secure_password
         #methods
     })
@@ -59,7 +62,21 @@ fn identity(model: &Model) -> TokenStream {
     let (name, stored_name) = (&model.name, model.stored_name());
     let (key, key_type, key_column) = (&model.key.ident, &model.key.ty, &model.key.column);
     let field = quote!(<#key_type as ::noolara::record::KeyField>);
-    let columns = model.columns().map(|f| &f.column);
+    let key_parts = model.key_parts();
+    // Several columns are those of other fields.
+    let columns = std::iter::once(key_column).filter(|_| key_parts.is_empty()).chain(model.columns().map(|f| &f.column));
+    let reset_key = (!key_parts.is_empty()).then(|| {
+        let defaults = key_parts.iter().map(|f| {
+            let ident = &f.ident;
+            quote_spanned!(f.ty.span()=> self.#ident = ::core::default::Default::default();)
+        });
+        quote! {
+            fn reset_key(&mut self) {
+                self.#key = ::core::default::Default::default();
+                #(#defaults)*
+            }
+        }
+    });
     let once = |value: TokenStream| {
         quote!({
             static ONCE: ::std::sync::OnceLock<::std::string::String> = ::std::sync::OnceLock::new();
@@ -116,7 +133,7 @@ fn identity(model: &Model) -> TokenStream {
         fn model_name() -> &'static str { #stored_name }
         fn table_name() -> &'static str { #table }
         fn primary_key() -> &'static str { #key_column }
-        fn column_names() -> &'static [&'static str] { &[#key_column, #(#columns),*] }
+        fn column_names() -> &'static [&'static str] { &[#(#columns),*] }
         #namespace
         #param_key
         #inheritance
@@ -129,6 +146,22 @@ fn identity(model: &Model) -> TokenStream {
         fn history_mut(&mut self) -> ::core::option::Option<&mut ::noolara::record::key::History> {
             #field::history_mut(&mut self.#key)
         }
+        #reset_key
+    }
+}
+
+/// Whether the key has a value for each of its columns, checked by the compiler.
+fn check_key(model: &Model) -> TokenStream {
+    let (key_type, columns) = (&model.key.ty, model.key_parts().len().max(1));
+    let message = match columns {
+        1 => "a key of several columns needs their names: #[model(primary_key = \"store_id, sku\")]".to_string(),
+        _ => format!("the type of the key doesn't have as many values as `{}` has columns", model.key.column),
+    };
+    quote_spanned! {key_type.span()=>
+        const _: () = ::core::assert!(
+            <<#key_type as ::noolara::record::KeyField>::Key as ::noolara::record::FromValue>::PARTS == #columns,
+            #message
+        );
     }
 }
 
@@ -138,6 +171,11 @@ fn attributes(model: &Model) -> TokenStream {
     let idents: Vec<_> = fields.iter().map(|f| &f.ident).collect();
     let columns: Vec<_> = fields.iter().map(|f| &f.column).collect();
     let types: Vec<_> = fields.iter().map(|f| &f.ty).collect();
+    let set_key_parts = (!model.key_parts().is_empty()).then(|| {
+        quote! {
+            ::noolara::record::columns::set_attribute(self, column, ::core::clone::Clone::clone(&value))?;
+        }
+    });
     // The key keeps a copy of the row, so it goes before the values are moved out.
     let others = model.fields.iter().map(|f| {
         let (ident, column) = (&f.ident, &f.column);
@@ -162,15 +200,18 @@ fn attributes(model: &Model) -> TokenStream {
             ::core::option::Option::Some(match column {
                 #key_column => ::noolara::record::ModelSchema::id_value(self),
                 #(#columns => ::noolara::record::ToValue::to_value(&self.#idents),)*
-                _ => return ::core::option::Option::None,
+                _ => return ::noolara::record::columns::attribute(self, column),
             })
         }
 
         fn set_attribute(&mut self, column: &str, value: ::noolara::record::Value) -> ::noolara::Result<bool> {
             match column {
-                #key_column => ::noolara::record::ModelSchema::set_id(self, ::noolara::record::FromValue::from_value(value)?),
+                #key_column => {
+                    #set_key_parts
+                    ::noolara::record::ModelSchema::set_id(self, ::noolara::record::FromValue::from_value(value)?)
+                }
                 #(#columns => self.#idents = ::noolara::record::FromValue::from_value(value)?,)*
-                _ => return ::core::result::Result::Ok(false),
+                _ => return ::noolara::record::columns::set_attribute(self, column, value),
             }
             ::core::result::Result::Ok(true)
         }
@@ -185,7 +226,7 @@ fn attributes(model: &Model) -> TokenStream {
             match column {
                 #key_column => cast::<::core::option::Option<Self::Key>>(value, is_param),
                 #(#columns => cast::<#types>(value, is_param),)*
-                _ => ::core::result::Result::Ok(value),
+                _ => ::noolara::record::columns::cast::<Self>(column, value, is_param),
             }
         }
 

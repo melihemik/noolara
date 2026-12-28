@@ -19,6 +19,10 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
   and have its fields in the same form, which makes it what Rails calls a delegated type.
 - Keys are numbers, UUIDs or texts. Columns are exact decimals, times, dates, JSON, UUIDs, lists,
   time zones or enums of their own.
+- **New:** keys of several columns: `#[model(primary_key = "store_id, sku")] id: Id<(i64, String)>`.
+  `Product::find(db, (3, "T-1"))` finds the record, `/products/3_T-1` is its address, and
+  associations, forms, files and fixtures know such keys, too. Each table of an application for many
+  customers can have the customer in its key, next to a number of the database.
 - Dirty tracking, optimistic locking (`lock_version`) and pessimistic (`with_lock`), single table
   inheritance, `#[normalizes(..)]`, `#[secure_token]`, virtual attributes, conditional validations.
 - Callbacks are asynchronous and get the database. Those after the commit run once for each record.
@@ -28,6 +32,7 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
 
 ### Queries and databases
 
+- Several columns can be compared together: `where_in("title, year", [("Dune", 1984), ("Dune", 2021)])`.
 - Conditions are values instead of texts: `or`, `not`, `merge`, subqueries, common table expressions,
   `where_missing`, batches, grouped calculations, bulk inserts and upserts, locks. Pages of records
   that are equal in their order never repeat or skip one.
@@ -50,7 +55,7 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
 - **New:** `src/db/schema.rs` (`db/schema.rb`) shows how the tables look after all migrations.
   `db:migrate` writes it, and new databases are made from it, those of tests too. Old migrations can
   be deleted. It describes all that migrations can make, and views, functions, triggers and more.
-- Comments, collations, computed columns that aren't stored, keys of several columns.
+- Comments, collations, computed columns that aren't stored, keys and foreign keys of several columns.
 - New commands: `db:migrate:up`, `:down`, `:redo` and `:reset`, `db:forward`, `db:schema:dump` and
   `:load`, `db:version`, `db:abort_if_pending_migrations`. Migrations tell what they do and how long it
   takes.

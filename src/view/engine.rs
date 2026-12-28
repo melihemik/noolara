@@ -1,6 +1,7 @@
 //! Finding and rendering templates.
 
 use super::globals::{Globals, NAMES};
+use super::json::as_json;
 use super::tags::error;
 use super::value::{Unloaded, merge};
 use super::{helpers, to_value};
@@ -12,7 +13,7 @@ use crate::error::{Error, Result};
 use crate::http::Format;
 use crate::i18n::{I18n, Translations};
 use crate::monitoring;
-use crate::rich_text::{self, TextValue, as_json};
+use crate::rich_text::{self, TextValue};
 use crate::routing::{Mount, RouteTable};
 use crate::security::{MessageVerifier, sha256_hex};
 use crate::support::current::{self, Region};

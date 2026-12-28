@@ -6,7 +6,8 @@ use super::polymorphic::{AnyModel, Variant, names, touch_record};
 use super::{Dependent, Link};
 use crate::error::{Error, Result};
 use crate::record::BoxFuture;
-use crate::record::db::Db;
+use crate::record::columns::{pairs, split};
+use crate::record::db::{Db, Row};
 use crate::record::dirty;
 use crate::record::errors::{ErrorEntry, Errors};
 use crate::record::key::LookupKey;
@@ -19,6 +20,7 @@ use crate::support::time::now;
 /// What a `belongs_to` does to its parent.
 #[derive(Debug, Clone, Copy)]
 pub struct ParentLink {
+    /// The column with the key of the parent, or a list of them.
     pub foreign_key: &'static str,
     /// The column with the name of the parent's model, if it can be of several.
     pub type_column: Option<&'static str>,
@@ -42,7 +44,7 @@ impl ParentLink {
 
     /// The columns that say who the parent is.
     pub(crate) fn columns(&self) -> impl Iterator<Item = &'static str> + use<> {
-        self.type_column.into_iter().chain([self.foreign_key])
+        self.type_column.into_iter().chain(split(self.foreign_key))
     }
 
     pub(crate) fn reference(&self, read: impl Fn(&str) -> Option<Value>) -> Reference {
@@ -153,8 +155,8 @@ pub fn validate_parent<'a, O: ModelSchema, P: AnyModel>(
     Box::pin(async move {
         let association = association::<O>(name);
         let (reference, type_column) = (Reference::of(owner, association), &association.type_column);
-        let columns: Vec<&String> = type_column.iter().chain([&association.foreign_key]).collect();
-        let is_refused = dirty::refused_params(owner).iter().any(|(attribute, _)| columns.contains(&attribute));
+        let columns: Vec<&str> = type_column.as_deref().into_iter().chain(split(&association.foreign_key)).collect();
+        let is_refused = dirty::refused_params(owner).iter().any(|(attribute, _)| columns.contains(&attribute.as_str()));
         let is_stored = dirty::stored(owner).is_some() && !columns.iter().any(|column| dirty::unsaved_change(owner, column).is_some());
         let slot = field(owner);
         let is_changed = slot.pending == Pending::Update;
@@ -440,7 +442,15 @@ pub(crate) async fn link(db: &Db, link: &Link, key: &Value) -> Result<()> {
     if link_rows(link).where_eq(&link.target_column, key).exists(db).await? {
         return Ok(());
     }
-    let mut row: Vec<(&str, Value)> = vec![(&link.owner_column, link.owner_key.clone()), (&link.target_column, key.clone())];
+    let mut row = pairs(&link.owner_column, link.owner_key.clone())?;
+    for (column, value) in pairs(&link.target_column, key.clone())? {
+        // Both keys may begin with the same column.
+        match row.iter().find(|(known, _)| *known == column) {
+            Some((_, known)) if LookupKey::of(known) == LookupKey::of(&value) => {}
+            Some((_, known)) => return Err(Error::msg(format!("`{column}` of `{}` can't be both {known} and {value}", link.table))),
+            None => row.push((column, value)),
+        }
+    }
     row.extend(link.values.iter().map(|(c, v)| (c.as_str(), v.clone())));
     if let Some(target) = &link.target {
         for (column, value) in &mut row {
@@ -461,7 +471,12 @@ pub(crate) async fn unlink(db: &Db, link: &Link, key: &Value) -> Result<()> {
 
 /// Make exactly these keys connected to the owner.
 pub(crate) async fn relink(db: &Db, owner: &Link, keys: &[Value]) -> Result<()> {
-    let current: Vec<Value> = link_rows(owner).pluck(db, &owner.target_column).await?;
+    let connected = link_rows(owner).reselect(&owner.target_column).rows(db).await?;
+    let key = |row: Row| match <[Value; 1]>::try_from(row.into_values()) {
+        Ok([key]) => key,
+        Err(parts) => Value::Tuple(parts),
+    };
+    let current: Vec<Value> = connected.into_iter().map(key).collect();
     let wanted: Vec<_> = keys.iter().map(LookupKey::of).collect();
     for key in current.iter().filter(|k| !wanted.contains(&LookupKey::of(k))) {
         unlink(db, owner, key).await?;

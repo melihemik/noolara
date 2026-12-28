@@ -1,8 +1,9 @@
 //! The untyped half of a [`Query`](super::Query): its clauses and their rendering as SQL.
 
-use super::sql::{Condition, Expr, Join, JoinValue, KeyColumn, Order, OrderBy, Sql};
+use super::sql::{Condition, Expr, Join, JoinValue, KeyColumn, Order, OrderBy, Sql, paired};
 use crate::error::{Error, Result};
 use crate::record::associations::{Association, AssociationKind, Link, Target, Through};
+use crate::record::columns::{is_list, pairs, qualified, split};
 use crate::record::db::{Db, Dialect, Row};
 use crate::record::encryption::{conceal, is_deterministic};
 use crate::record::value::Value;
@@ -23,6 +24,7 @@ pub(crate) enum Owner {
     Link(Box<Link>),
 }
 
+/// Wherever there is a column in here, there can also be a [list](crate::record::columns) of them.
 #[derive(Clone)]
 pub(crate) struct Relation {
     pub table: String,
@@ -142,11 +144,20 @@ impl Relation {
 
     /// `title` becomes `posts.title` when it is a known column, so joins don't make it ambiguous.
     pub fn resolve(&self, column: &str) -> String {
-        if self.columns().contains(&column) { format!("{}.{column}", self.table) } else { column.to_string() }
+        let resolve = |column: &str| match self.columns().contains(&column) {
+            true => format!("{}.{column}", self.table),
+            false => column.to_string(),
+        };
+        if is_list(column) { crate::record::columns::map(column, resolve) } else { resolve(column) }
     }
 
     pub fn primary_key_column(&self) -> String {
-        format!("{}.{}", self.table, self.primary_key)
+        qualified(&self.table, self.primary_key)
+    }
+
+    /// The primary key, for a list of what is selected.
+    fn primary_key_expressions(&self) -> Vec<Expr> {
+        split(&self.primary_key_column()).into_iter().map(|column| Expr::Column(column.to_string())).collect()
     }
 
     /// The name of one of this table's own columns, given either way (`title`, `posts.title`).
@@ -188,40 +199,65 @@ impl Relation {
     }
 
     fn check_encryption(&mut self, column: &str, needs_only_equality: bool) {
-        if let Some(problem) = self.encryption_problem(column, needs_only_equality) {
-            self.fail(problem);
+        for column in split(column) {
+            if let Some(problem) = self.encryption_problem(column, needs_only_equality) {
+                self.fail(problem);
+            }
         }
     }
 
-    /// A value in the type of the column; `None` for text that isn't one (`id = 'abc'`).
-    pub fn convert(&self, column: &str, value: Value) -> Option<Value> {
+    /// A value in the type of the column; `None` for text that isn't one (`id = 'abc'`), and an
+    /// error if the number of values isn't the one of the columns.
+    pub fn convert(&self, column: &str, value: Value) -> Result<Option<Value>> {
         if matches!(value, Value::Null | Value::Secret(_)) {
-            return Some(value);
+            return Ok(Some(value));
         }
-        let Some((model, name)) = self.field(column) else { return Some(value) };
+        let is_text = matches!(value, Value::Text(_));
+        if is_list(column) {
+            let parts = match pairs(column, value) {
+                Ok(parts) => parts.into_iter().map(|(column, value)| self.convert(column, value)),
+                Err(_) if is_text => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            return Ok(parts.collect::<Result<Option<Vec<_>>>>()?.map(Value::Tuple));
+        }
+        let Some((model, name)) = self.field(column) else { return Ok(Some(value)) };
         let value = match (model.cast)(name, value.clone()) {
             Ok(value) => value,
-            Err(_) if matches!(value, Value::Text(_)) => return None,
+            Err(_) if is_text => return Ok(None),
+            Err(_) if matches!(value, Value::Tuple(_)) => {
+                return Err(Error::msg(format!("`{column}` is one column, but `{value}` are the values of several")));
+            }
             Err(_) => value,
         };
-        Some(conceal((model.encrypted)(), name, value))
+        Ok(Some(conceal((model.encrypted)(), name, value)))
     }
 
-    pub fn compare(&mut self, column: &str, op: &'static str, value: Value) -> Condition {
+    /// The same while building a query.
+    fn converted(&mut self, column: &str, value: Value) -> Option<Value> {
+        self.convert(column, value).unwrap_or_else(|error| {
+            self.fail(error.to_string());
+            None
+        })
+    }
+
+    pub fn compare(&mut self, column: &str, op: &'static str, value: Value) -> Vec<Condition> {
         if !value.is_null() {
             self.check_encryption(column, matches!(op, "=" | "!="));
         }
-        match self.convert(column, value) {
-            Some(value) => Condition::Compare { column: self.resolve(column), op, value },
+        let value = match self.converted(column, value) {
+            Some(value) => value,
             // Everything that has a value differs from something it can't be.
-            None if op == "!=" => Condition::Compare { column: self.resolve(column), op, value: Value::Null },
-            None => Condition::Never,
-        }
+            None if op == "!=" => Value::Null,
+            None => return vec![Condition::Never],
+        };
+        let column = self.resolve(column);
+        if op == "=" { Condition::equal(column, value) } else { vec![Condition::Compare { column, op, value }] }
     }
 
     pub fn compare_list(&mut self, column: &str, values: impl Iterator<Item = Value>, negated: bool) -> Condition {
         self.check_encryption(column, true);
-        let values = values.filter_map(|v| self.convert(column, v)).collect();
+        let values = values.filter_map(|v| self.converted(column, v)).collect();
         Condition::In { column: self.resolve(column), values, negated }
     }
 
@@ -239,19 +275,21 @@ impl Relation {
         Expr::parse(list).into_iter().map(resolve).collect()
     }
 
-    pub fn push_order(&mut self, mut order: Order) {
-        if let OrderBy::Column(name) | OrderBy::Values(name, _) = &order.by {
-            self.check_encryption(name, matches!(order.by, OrderBy::Values(..)));
-        }
-        match &mut order.by {
-            OrderBy::Column(name) => *name = self.resolve(name),
-            OrderBy::Values(name, values) => {
-                *values = std::mem::take(values).into_iter().filter_map(|value| self.convert(name, value)).collect();
-                *name = self.resolve(name);
+    pub fn push_order(&mut self, order: Order) {
+        for mut order in order.of_each_column() {
+            if let OrderBy::Column(name) | OrderBy::Values(name, _) = &order.by {
+                self.check_encryption(name, matches!(order.by, OrderBy::Values(..)));
             }
-            _ => {}
+            match &mut order.by {
+                OrderBy::Column(name) => *name = self.resolve(name),
+                OrderBy::Values(name, values) => {
+                    *values = std::mem::take(values).into_iter().filter_map(|value| self.converted(name, value)).collect();
+                    *name = self.resolve(name);
+                }
+                _ => {}
+            }
+            self.order.push(order);
         }
-        self.order.push(order);
     }
 
     /// Use another query inside of this one.
@@ -264,7 +302,7 @@ impl Relation {
     /// Use another query as a list of values: its primary keys unless it selects something.
     pub fn nest_keys(&mut self, mut query: Relation) -> Box<Relation> {
         if query.select.is_empty() {
-            query.select.push(Expr::Column(query.primary_key_column()));
+            query.select = query.primary_key_expressions();
         }
         if query.limit.is_none() && query.offset.is_none() {
             query.order.clear();
@@ -277,9 +315,14 @@ impl Relation {
         let mut keys = Relation { primary_key: self.primary_key, model: self.model, ..Relation::new(self.table.clone()) };
         match self.association(path).filter(|association| association.targets.len() > 1) {
             Some(association) => {
-                let of_one = |target: &Target| vec![keys.is_of_model(association, *target), keys.is_there(association, *target)];
-                let of_any = association.targets.iter().map(of_one).reduce(|one, other| vec![Condition::Or(one, other)]);
-                keys.conditions.extend(of_any.into_iter().flatten());
+                let of_one = |target: &Target| Ok(vec![keys.is_of_model(association, *target), keys.is_there(association, *target)?]);
+                match association.targets.iter().map(of_one).collect::<Result<Vec<_>, String>>() {
+                    Ok(all) => {
+                        let of_any = all.into_iter().reduce(|one, other| vec![Condition::Or(one, other)]);
+                        keys.conditions.extend(of_any.into_iter().flatten());
+                    }
+                    Err(message) => keys.fail(message),
+                }
             }
             None => {
                 keys.join_association(path, false);
@@ -299,12 +342,13 @@ impl Relation {
     }
 
     /// Whether the foreign key of a `belongs_to` is one of the keys of this model.
-    fn is_there(&self, association: &Association, model: Target) -> Condition {
+    fn is_there(&self, association: &Association, model: Target) -> Result<Condition, String> {
         let mut keys = Relation::of(model);
-        let is_text = self.model.is_some_and(|model| model.is_text(&association.foreign_key));
-        let as_it_is = !is_text || model.is_text(keys.primary_key);
-        keys.select.push(if as_it_is { Expr::Column } else { Expr::Text }(keys.primary_key_column()));
-        Condition::InQuery { column: self.resolve(&association.foreign_key), query: Box::new(keys), negated: false }
+        for (foreign, key) in paired(&association.foreign_key, keys.primary_key)? {
+            let as_it_is = self.model.is_none_or(|own| !own.is_text(foreign)) || model.is_text(key);
+            keys.select.push(if as_it_is { Expr::Column } else { Expr::Text }(format!("{}.{key}", keys.table)));
+        }
+        Ok(Condition::InQuery { column: self.resolve(&association.foreign_key), query: Box::new(keys), negated: false })
     }
 
     /// Only what belongs to the record of this model with this key.
@@ -315,8 +359,8 @@ impl Relation {
             Ok((association, target)) => {
                 let of_model = association.type_column.is_some().then(|| self.is_of_model(association, target));
                 // Nothing belongs to a record that isn't saved yet.
-                let of_record = if key.is_null() { Condition::Never } else { self.compare(&association.foreign_key, "=", key) };
-                self.conditions.extend(of_model.into_iter().chain([of_record]));
+                let of_record = if key.is_null() { vec![Condition::Never] } else { self.compare(&association.foreign_key, "=", key) };
+                self.conditions.extend(of_model.into_iter().chain(of_record));
             }
             Err(message) => self.fail(message),
         }
@@ -469,7 +513,7 @@ impl Relation {
         }
         let mut keys = self.clone();
         let limited = keys.limit.is_some() || keys.offset.is_some();
-        keys.select = vec![Expr::Column(self.primary_key_column())];
+        keys.select = self.primary_key_expressions();
         keys.comments.clear();
         keys.lock = None;
         if !limited {
@@ -478,7 +522,7 @@ impl Relation {
             // changing otherwise.
             keys.distinct = keys.group.is_empty();
         }
-        sql.push(" WHERE ").name(self.primary_key).push(" IN (SELECT ").name(self.primary_key).push(" FROM (");
+        sql.push(" WHERE ").columns(self.primary_key).push(" IN (SELECT ").names(self.primary_key).push(" FROM (");
         keys.write_select(sql);
         sql.push(") AS ").name("noolara_target").push(")");
     }
@@ -486,19 +530,23 @@ impl Relation {
     /// Order by primary key unless there is an order already.
     pub fn ensure_order(&mut self) {
         if self.order.is_empty() {
-            self.order.push(Order::new(OrderBy::Column(self.primary_key_column())));
+            self.order = Order::asc(self.primary_key_column()).of_each_column();
         }
     }
 
     /// Order by primary key where the order says nothing, so that it's always the same.
     pub fn complete_order(&mut self) {
-        let key = self.primary_key_column();
-        let Some(last) = self.order.last() else { return self.ensure_order() };
-        let is_key = |order: &Order| matches!(&order.by, OrderBy::Column(name) if *name == key || name == self.primary_key);
+        let Some(last) = self.order.last().cloned() else { return self.ensure_order() };
         // Rows that stand for several don't have one.
-        if self.group.is_empty() && !matches!(last.by, OrderBy::Random) && !self.order.iter().any(is_key) {
-            let order = last.in_same_direction(OrderBy::Column(key));
-            self.order.push(order);
+        if !self.group.is_empty() || matches!(last.by, OrderBy::Random) {
+            return;
+        }
+        for name in split(self.primary_key) {
+            let key = format!("{}.{name}", self.table);
+            let is_key = |order: &Order| matches!(&order.by, OrderBy::Column(column) if *column == key || column == name);
+            if !self.order.iter().any(is_key) {
+                self.order.push(last.in_same_direction(OrderBy::Column(key)));
+            }
         }
     }
 
@@ -536,7 +584,11 @@ impl Relation {
 
     /// Join the table of `target`, which is (one of) those that the association leads to.
     fn join_one(&mut self, owner: &Side, association: &Association, target: Target, left: bool) -> Result<Side, String> {
-        let column = |table: &str, column: &str| format!("{table}.{column}");
+        // Pairs of columns, once it's known what the tables are called.
+        let equal = |pairs: &[(&str, &str)], one: &str, other: &str| {
+            let equal = |(a, b): &(&str, &str)| (format!("{one}.{a}"), JoinValue::Column(format!("{other}.{b}")));
+            pairs.iter().map(equal).collect::<Vec<_>>()
+        };
         let (table, primary_key) = ((target.table)(), (target.primary_key)());
         let owner_key = (owner.model.primary_key)();
         let name = match &association.through {
@@ -546,23 +598,26 @@ impl Relation {
                 return self.join_one(&hop, source, target, left);
             }
             Some(Through::Table { table: join_table, target_key }) => {
-                let link = self.join_table(left, join_table, &format!("{}_join", association.name), |link| {
-                    vec![(column(link, &association.foreign_key), JoinValue::Column(column(&owner.name, owner_key)))]
-                });
-                let target_key = JoinValue::Column(column(&link, target_key));
-                self.join_table(left, table, association.name, |t| vec![(column(t, primary_key), target_key.clone())])
+                let (of_owner, of_target) = (paired(&association.foreign_key, owner_key)?, paired(primary_key, target_key)?);
+                let alias = format!("{}_join", association.name);
+                let link = self.join_table(left, join_table, &alias, |link| equal(&of_owner, link, &owner.name));
+                self.join_table(left, table, association.name, |t| equal(&of_target, t, &link))
             }
-            None => self.join_table(left, table, association.name, |t| {
-                // The columns are in the table of the one that belongs to the other.
-                let foreign_key = &association.foreign_key;
-                let (own, others, child, parent) = match association.kind {
-                    AssociationKind::BelongsTo => (primary_key, foreign_key.as_str(), owner.name.as_str(), (target.model)()),
-                    _ => (foreign_key.as_str(), owner_key, t, association.owner),
-                };
-                let key = KeyColumn::new(t, own, target).equals(KeyColumn::new(&owner.name, others, owner.model));
-                let of_model = association.type_column.iter().map(|name| (column(child, name), JoinValue::Value(Value::from(parent))));
-                std::iter::once(key).chain(of_model).collect()
-            }),
+            None => {
+                let foreign_key = association.foreign_key.as_str();
+                let is_child = association.kind == AssociationKind::BelongsTo;
+                let keys = if is_child { paired(primary_key, foreign_key)? } else { paired(foreign_key, owner_key)? };
+                self.join_table(left, table, association.name, |t| {
+                    // The columns are in the table of the one that belongs to the other.
+                    let (child, parent) = if is_child { (owner.name.as_str(), (target.model)()) } else { (t, association.owner) };
+                    let same = |(own, others): &(&str, &str)| {
+                        KeyColumn::new(t, own, target).equals(KeyColumn::new(&owner.name, others, owner.model))
+                    };
+                    let of_model = association.type_column.iter();
+                    let of_model = of_model.map(|name| (format!("{child}.{name}"), JoinValue::Value(Value::from(parent))));
+                    keys.iter().map(same).chain(of_model).collect()
+                })
+            }
         };
         Ok(Side { name, model: target })
     }

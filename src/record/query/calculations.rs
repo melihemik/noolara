@@ -2,6 +2,7 @@
 
 use super::{Expr, Order, Query, Relation, Sql};
 use crate::error::{Error, Result};
+use crate::record::columns::{is_list, split};
 use crate::record::db::{Db, FromRow, Row};
 use crate::record::value::{FromValue, Value};
 
@@ -52,6 +53,25 @@ impl Relation {
         Ok(if parts.len() == 1 { parts.remove(0) } else { Expr::Raw(column.to_string()) })
     }
 
+    /// The number of different values in several columns. Those that have nothing in one of them
+    /// don't count, like NULL in `COUNT(DISTINCT title)`.
+    async fn count_combinations(mut self, db: &Db, columns: &str) -> Result<i64> {
+        self.lock = None;
+        self.select.clear();
+        let mut names = Vec::new();
+        for (i, column) in split(columns).into_iter().enumerate() {
+            if let Some(problem) = self.encryption_problem(column, true) {
+                return Err(Error::msg(problem));
+            }
+            names.push(format!("noolara_value_{i}"));
+            self.select.push(Expr::Raw(format!("{} AS noolara_value_{i}", db.dialect().quote(&self.resolve(column)))));
+        }
+        let (rows, params) = self.sql_for(db)?;
+        let (names, is_complete) = (names.join(", "), names.join(" IS NOT NULL AND "));
+        let different = format!("SELECT DISTINCT {names} FROM ({rows}) AS noolara_rows WHERE {is_complete} IS NOT NULL");
+        db.scalar(&format!("SELECT COUNT(*) FROM ({different}) AS noolara_values"), &params).await
+    }
+
     async fn compute(&self, db: &Db, function: &str, column: &str) -> Result<Value> {
         self.calculate(db, function, self.operand(column, false)?).await
     }
@@ -86,10 +106,13 @@ impl<M> Query<M> {
         db.scalar(&format!("SELECT COUNT(*) FROM ({sql}) AS noolara_rows"), &params).await
     }
 
-    /// The number of different values of a column.
+    /// The number of different values of a column, or of several (`"title, author"`).
     pub async fn count_distinct(&self, db: &Db, column: &str) -> Result<i64> {
         let mut query = self.relation.clone();
         query.distinct = false;
+        if is_list(column) {
+            return query.count_combinations(db, column).await;
+        }
         let column = match query.operand(column, true)? {
             Expr::Column(name) => Expr::Raw(db.dialect().quote(&name)),
             raw => raw,

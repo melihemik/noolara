@@ -1,5 +1,6 @@
 //! INSERT statements: one record with everything the database adds to it, or many at once.
 
+use super::columns::{is_list, split};
 use super::db::{Db, Dialect};
 use super::dirty;
 use super::encryption::conceal;
@@ -11,6 +12,7 @@ use super::value::Value;
 use crate::error::{Error, Result};
 use crate::support::time::now;
 use chrono::{DateTime, Utc};
+use uuid::Uuid;
 
 /// Fill in what isn't up to the caller: key, timestamps, tokens and the type of a shared table.
 fn prepare<M: ModelSchema>(record: &mut M, now: DateTime<Utc>) -> Result<()> {
@@ -18,6 +20,18 @@ fn prepare<M: ModelSchema>(record: &mut M, now: DateTime<Utc>) -> Result<()> {
         && let Some(key) = M::Key::generate()
     {
         record.set_id(Some(key));
+    }
+    if is_list(M::primary_key()) {
+        dirty::adopt_key(record)?;
+        for column in split(M::primary_key()) {
+            let value = record.attribute(column).unwrap_or_default();
+            // As if it were the only one.
+            if (value.is_null() || value == Value::Uuid(Uuid::nil()))
+                && let Ok(id @ Value::Uuid(_)) = M::cast(column, Uuid::now_v7().into(), false)
+            {
+                record.set_attribute(column, id)?;
+            }
+        }
     }
     for (_, field) in record.timestamps() {
         if field.is_unset() {
@@ -71,15 +85,18 @@ pub(crate) async fn insert<M: Model>(record: &mut M, db: &Db) -> Result<()> {
                 record.set_attribute(column, value.clone())?;
             }
         }
+        dirty::follow_key(record)?;
     } else {
         let (sql, params) = sql.finish();
         let result = db.execute(&sql, &params).await?;
-        if record.id().is_none()
+        // The database numbers one column at most.
+        if let Some(i) = missing.iter().position(|column| split(M::primary_key()).contains(column))
             && let Some(id) = result.last_insert_id.filter(|id| *id != 0)
         {
-            record.set_attribute(M::primary_key(), Value::Int(id))?;
+            record.set_attribute(missing.remove(i), Value::Int(id))?;
         }
-        missing.retain(|column| *column != M::primary_key());
+        dirty::follow_key(record)?;
+        missing.retain(|column| !split(M::primary_key()).contains(column));
         if !missing.is_empty() && record.id().is_some() {
             refresh(record, db, &missing).await?;
         }
@@ -176,16 +193,14 @@ pub(crate) async fn upsert_rows(db: &Db, table: &str, key: &str, columns: &[&str
 }
 
 fn write_conflict<M: ModelSchema>(sql: &mut Sql, names: &[&'static str], conflict: Conflict<'_>) {
-    let key = [M::primary_key()];
+    let key = split(M::primary_key());
     let (unique, updated): (&[&str], Vec<&str>) = match conflict {
         Conflict::Fail => return,
         Conflict::Ignore => (&[], Vec::new()),
         Conflict::Update(unique) => {
             let unique = if unique.is_empty() { &key } else { unique };
             let fixed = |name: &&&'static str| {
-                M::readonly_columns().contains(*name)
-                    || unique.contains(*name)
-                    || [M::primary_key(), "created_at", "created_on"].contains(*name)
+                [M::readonly_columns(), unique, &key, &["created_at", "created_on"]].iter().any(|columns| columns.contains(*name))
             };
             (unique, names.iter().filter(|name| !fixed(name)).copied().collect())
         }

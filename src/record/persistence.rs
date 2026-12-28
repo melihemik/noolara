@@ -2,13 +2,14 @@
 
 use super::associations::{ParentLink, Reference, Trail, count_associated, preload_all, update_parents};
 use super::boxed;
+use super::columns::split;
 use super::db::{Db, RecordEvent, Row};
 use super::dirty::{self, LOCK_VERSION, overwrite};
 use super::encryption::conceal;
 use super::errors::Errors;
 use super::global_id::GlobalId;
 use super::insert::{Conflict, insert, insert_all};
-use super::key::{Change, Presence, saved_key};
+use super::key::{Change, IntoKey, Presence, saved_key};
 use super::model::{Model, ModelSchema};
 use super::query::Query;
 use super::tokens;
@@ -69,8 +70,8 @@ pub trait Record: Model {
     }
 
     /// Find by primary key; an error, which renders a 404, if there is no such record.
-    fn find(db: &Db, id: impl Into<Self::Key>) -> impl Future<Output = Result<Self>> + Send {
-        let id = id.into();
+    fn find(db: &Db, id: impl IntoKey<Self::Key>) -> impl Future<Output = Result<Self>> + Send {
+        let id = id.into_key();
         async move { Self::query().find(db, id).await }
     }
 
@@ -93,8 +94,8 @@ pub trait Record: Model {
     }
 
     /// `exists?(id)`
-    fn exists(db: &Db, id: impl Into<Self::Key>) -> impl Future<Output = Result<bool>> + Send {
-        let query = Self::query().where_eq(Self::primary_key(), id.into());
+    fn exists(db: &Db, id: impl IntoKey<Self::Key>) -> impl Future<Output = Result<bool>> + Send {
+        let query = Self::query().where_eq(Self::primary_key(), id.into_key());
         async move { query.exists(db).await }
     }
 
@@ -409,8 +410,8 @@ pub trait Record: Model {
     }
 
     /// Delete a row by primary key, without loading it. Tells whether there was one.
-    fn delete_by_id(db: &Db, id: impl Into<Self::Key>) -> impl Future<Output = Result<bool>> + Send {
-        let row = Self::unscoped().where_eq(Self::primary_key(), id.into());
+    fn delete_by_id(db: &Db, id: impl IntoKey<Self::Key>) -> impl Future<Output = Result<bool>> + Send {
+        let row = Self::unscoped().where_eq(Self::primary_key(), id.into_key());
         async move { Ok(row.delete_all(db).await? > 0) }
     }
 
@@ -471,10 +472,7 @@ pub trait Record: Model {
     /// A new record with the same attributes, but without key, timestamps and associations.
     fn dup(&self) -> Self {
         let mut copy = self.clone();
-        copy.set_id(None);
-        if let Some(history) = copy.history_mut() {
-            history.clear();
-        }
+        copy.reset_key();
         copy.reset_associations();
         storage::reset(&mut copy);
         rich_text::reset(&mut copy);
@@ -484,8 +482,8 @@ pub trait Record: Model {
 
     /// Count the records of `has_many` associations anew and store the numbers in their counter
     /// cache columns: `Post::reset_counters(db, 1, &["comments"])`.
-    fn reset_counters(db: &Db, id: impl Into<Self::Key>, associations: &[&str]) -> impl Future<Output = Result<()>> + Send {
-        let id = id.into().to_value();
+    fn reset_counters(db: &Db, id: impl IntoKey<Self::Key>, associations: &[&str]) -> impl Future<Output = Result<()>> + Send {
+        let id = id.into_key().to_value();
         async move {
             let mut counters = Vec::new();
             for association in associations {
@@ -557,9 +555,9 @@ pub trait Record: Model {
 
     /// Like [`Record::dom_id`], for another element about the same record: `edit_post_1`.
     fn dom_id_with(&self, prefix: &str) -> String {
-        match self.id() {
-            Some(id) => format!("{prefix}_{}_{id}", Self::param_key()),
-            None => format!("{prefix}_{}", Self::param_key()),
+        match self.id_value() {
+            Value::Null => format!("{prefix}_{}", Self::param_key()),
+            id => format!("{prefix}_{}_{id}", Self::param_key()),
         }
     }
 
@@ -573,7 +571,10 @@ pub trait Record: Model {
 #[doc(hidden)]
 pub fn cache_key<M: ModelSchema>(record: &M) -> String {
     let table = M::table_name();
-    let Some(id) = record.id() else { return format!("{table}/new") };
+    let id = record.id_value();
+    if id.is_null() {
+        return format!("{table}/new");
+    }
     let version = record.attribute("updated_at").unwrap_or_default().to_string();
     let version: String = version.chars().filter(char::is_ascii_digit).collect();
     if version.is_empty() { format!("{table}/{id}") } else { format!("{table}/{id}-{version}") }
@@ -643,6 +644,7 @@ async fn hash_passwords<M: Model>(record: &mut M) -> Result<()> {
 }
 
 pub(crate) async fn validate<M: Model>(record: &mut M, db: &Db, validation: Validation<'_>) -> Result<Errors> {
+    dirty::adopt_key(record)?;
     record.normalize();
     hash_passwords(record).await?;
     record.before_validation();
@@ -707,8 +709,11 @@ fn taken<M: Model>(record: &M, creating: bool, error: Error) -> Error {
     let index = message.rsplit(" for key ").next().unwrap_or(message);
     let context = if creating { "create" } else { "update" };
     let mut errors = errors_of::<M>(context);
+    // SQLite names the columns, but the others only say that it was the primary key.
+    let is_key = index.contains("_pkey") || index.contains("PRIMARY");
+    let is_part = |column: &str| is_key && split(M::primary_key()).contains(&column);
     if index.contains(M::table_name()) {
-        for rule in record.uniqueness_rules(context).iter().filter(|rule| index.contains(rule.column)) {
+        for rule in record.uniqueness_rules(context).iter().filter(|rule| index.contains(rule.column) || is_part(rule.column)) {
             errors.report(rule.attribute, "taken", rule.message, &[]);
         }
     }
@@ -720,6 +725,7 @@ async fn save<M: Model>(record: &mut M, db: &Db, creating: bool) -> Result<()> {
         return Err(gone(record));
     }
     let before = record.clone();
+    dirty::adopt_key(record)?;
     let (target, mut uploads, mut is_written) = (&mut *record, storage::Uploads::default(), false);
     let is_written_now = &mut is_written;
     let work = async {
@@ -764,7 +770,7 @@ async fn write<M: Model>(record: &mut M, db: &Db, creating: bool, is_written: &m
         parents = stored_parents(record, db).await?.ok_or_else(|| gone(record))?;
         written = update(record, db).await?;
     }
-    dirty::mark_saved(record, creating);
+    dirty::mark_saved(record, creating)?;
     *is_written = true;
     let trail = Trail::new(record, None);
     update_parents::<M>(db, &parents, &current_parents(record), written, &trail).await?;

@@ -5,7 +5,7 @@ use crate::app::App;
 use crate::error::{Error, Result};
 use crate::http::{Browsers, CookieOptions, Format, Params, Request, SetCookie, UploadedFile};
 use crate::monitoring::{self, fault};
-use crate::record::{Db, Model};
+use crate::record::{Db, FromValue, Model};
 use crate::routing::{PathArgs, Route};
 use crate::support::current::{self, Region};
 use crate::support::lock;
@@ -269,9 +269,15 @@ impl Context {
         self.params.id_of(key)
     }
 
-    /// The `:id` path parameter of another type: `c.id_as::<Uuid>()?`.
-    pub fn id_as<T: std::str::FromStr>(&self) -> Result<T> {
+    /// The `:id` path parameter of another type: `c.id_as::<Uuid>()?`, or
+    /// `c.id_as::<(i64, String)>()?` for a [key of several columns](crate::record::key#keys-of-several-columns).
+    pub fn id_as<T: FromValue>(&self) -> Result<T> {
         self.params.id_as()
+    }
+
+    /// The same for the id in another parameter: `c.id_of_as::<Uuid>("post_id")?`.
+    pub fn id_of_as<T: FromValue>(&self, key: &str) -> Result<T> {
+        self.params.id_of_as(key)
     }
 
     /// Parse a parameter: `c.param_as::<i64>("page")`.

@@ -147,7 +147,7 @@ pub use migrations::migrations;
 #[doc(hidden)]
 pub use records::{RichTextOptions, text_of};
 pub(crate) use records::{destroy, has_changes, preload, prepare, prepare_changes, reset, save};
-pub(crate) use view::{TEMPLATES, TextValue, as_json};
+pub(crate) use view::{TEMPLATES, TextValue};
 
 /// What stands for a file or a record that is gone.
 const MISSING: &str = "☒";

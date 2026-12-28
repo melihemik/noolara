@@ -1,12 +1,126 @@
 //! Primary keys, and the memory of how a record looked when it was loaded.
+//!
+//! # Keys of several columns
+//!
+//! If only several columns together say which record it is, the model names them, and the key is a
+//! tuple. The columns are fields like all others, and what they have is the key of the record:
+//!
+//! ```
+//! use noolara::prelude::*;
+//!
+//! #[derive(Model, Clone, Debug, Default, Serialize)]
+//! pub struct Product {
+//!     #[model(primary_key = "store_id, sku")]
+//!     pub id: Id<(i64, String)>,
+//!     pub store_id: i64,
+//!     pub sku: String,
+//!     pub title: String,
+//!     #[has_many(foreign_key = "store_id, product_sku", dependent = "destroy")]
+//!     pub reviews: HasMany<Review>,
+//! }
+//!
+//! #[derive(Model, Clone, Debug, Default, Serialize)]
+//! pub struct Review {
+//!     pub id: Id,
+//!     pub store_id: i64,
+//!     pub product_sku: String,
+//!     pub body: String,
+//!     #[belongs_to(foreign_key = "store_id, product_sku")]
+//!     pub product: BelongsTo<Product>,
+//! }
+//!
+//! # impl Model for Product {} impl Model for Review {}
+//! # struct CreateProducts;
+//! # impl Migration for CreateProducts {
+//! #     fn version(&self) -> &'static str { "20260101000000" }
+//! #     fn name(&self) -> &'static str { "CreateProducts" }
+//! // In a migration:
+//! fn change(&self, s: &mut Schema) {
+//!     s.create_table("products", |t| {
+//!         t.primary_key_on(&["store_id", "sku"]);
+//!         t.bigint("store_id").not_null();
+//!         t.string("sku").not_null();
+//!         t.string("title").not_null();
+//!     });
+//!     s.create_table("reviews", |t| {
+//!         t.bigint("store_id").not_null();
+//!         t.string("product_sku").not_null();
+//!         t.string("body").not_null();
+//!         t.foreign_key("products").column("store_id, product_sku").primary_key("store_id, sku");
+//!     });
+//! }
+//! # }
+//!
+//! # tokio::runtime::Runtime::new().unwrap().block_on(async {
+//! # let db = &Db::memory().await?;
+//! # let migrations: Vec<Box<dyn Migration>> = vec![Box::new(CreateProducts)];
+//! # noolara::record::Migrator::new(db, &migrations).migrate().await?;
+//! Product::create(db, Product { store_id: 3, sku: "T-1".into(), title: "Tea".into(), ..Default::default() }).await?;
+//! let tea = Product::find(db, (3, "T-1")).await?;
+//! tea.reviews().create(db, Review { body: "Nice!".into(), ..Default::default() }).await?;
+//!
+//! let review = Review::query().includes("product").first_or_err(db).await?;
+//! assert_eq!((review.store_id, review.product_sku.as_str()), (3, "T-1"));
+//! assert_eq!(review.product.required()?.id, (3, "T-1".to_string()));
+//! # Ok::<(), noolara::Error>(()) }).unwrap();
+//! ```
+//!
+//! * An association with such a model has to name the columns of its foreign key, in the order of the
+//!   key. If the parent of a record can be of [several models](super::associations#parents-of-several-models),
+//!   one column for texts is enough.
+//! * A query can compare any columns together, whether they are a key or not:
+//!   `Product::query().where_in("store_id, sku", [(3, "T-1"), (4, "T-1")])`. They can also be
+//!   what records are ordered or counted by.
+//! * In a URL there is a `_` between the parts: `/products/3_T-1`. The controller gets the key with
+//!   `c.id_as::<(i64, String)>()?`, or `c.id_of_as("product_id")?` if the parameter has another name.
+//!   (`~` stands before a `_` that belongs to a part, so nothing gets mixed up.)
+//! * It's the same text in a template: `{{ product.id }}`. One of its parts is `product.id[1]`, and in
+//!   JSON it's a list.
+//! * If a field changes, `save` gives the row its new key. The foreign keys of other records only follow
+//!   if the database has them with `on_update(OnDelete::Cascade)`.
+//! * A UUID can be a part, too. It's made up when the record is created, as if it were the whole key.
+//!
+//! # Numbers of the database as a part of a key
+//!
+//! In an application for many customers, each table may have an `id` that the database numbers, and
+//! still no record should be found without its customer. The tables are as they always are. Only the
+//! model wants to know both, and with a foreign key of both columns nobody can refer to something
+//! of others:
+//!
+//! ```
+//! use noolara::prelude::*;
+//!
+//! #[derive(Model, Clone, Debug, Default, Serialize)]
+//! pub struct Order {
+//!     #[model(primary_key = "customer_id, id")]
+//!     pub key: Id<(i64, i64)>,
+//!     pub customer_id: i64,
+//!     /// `None` until it's saved.
+//!     #[model(column = "id")]
+//!     pub number: Option<i64>,
+//!     pub total: i64,
+//! }
+//! # impl Model for Order {}
+//! # tokio::runtime::Runtime::new().unwrap().block_on(async {
+//! # let db = &Db::memory().await?;
+//! # db.execute_batch("CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, total INTEGER)").await?;
+//! let order = Order::create(db, Order { customer_id: 5, total: 20, ..Default::default() }).await?;
+//! assert_eq!(order.number, Some(1));
+//! assert!(Order::exists(db, (5, 1)).await? && !Order::exists(db, (6, 1)).await?);
+//! # Ok::<(), noolara::Error>(()) }).unwrap();
+//! ```
+//!
+//! For a foreign key to refer to them, the database wants to be sure that they are unique:
+//! `t.index(&["customer_id", "id"], true)`.
 
+use super::columns;
 use super::db::Row;
 use super::model::ModelSchema;
 use super::value::{FromValue, ToValue, Value};
 use crate::error::{Error, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::fmt::{Debug, Display};
+use std::fmt::{Debug, Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -14,25 +128,66 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use uuid::Uuid;
 
 /// Types usable as a primary key: integers numbered by the database, UUIDs generated by the
-/// application, or strings you choose yourself.
+/// application, strings you choose yourself, or tuples for [several columns](self#keys-of-several-columns).
 pub trait PrimaryKey:
-    ToValue + FromValue + Clone + Eq + Hash + Display + Debug + Serialize + DeserializeOwned + Send + Sync + Unpin + 'static
+    IntoKey<Self> + ToValue + FromValue + Clone + Eq + Hash + Debug + Serialize + DeserializeOwned + Send + Sync + Unpin + 'static
 {
     /// A new key chosen by the application; `None` leaves it to the database.
     fn generate() -> Option<Self> {
         None
     }
-}
 
-impl PrimaryKey for i64 {}
-impl PrimaryKey for i32 {}
-impl PrimaryKey for String {}
-impl PrimaryKey for Uuid {
-    /// Version 7, so new rows are added at the end of the index.
-    fn generate() -> Option<Self> {
-        Some(Uuid::now_v7())
+    /// How an [`Id`] prints the key.
+    #[doc(hidden)]
+    fn show(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.pad(&self.to_value().to_string())
     }
 }
+
+/// What can be given for a primary key: `Post::find(db, 5)`, `Country::find(db, "tr")`,
+/// `Product::find(db, (3, "XYZ12345"))`.
+#[diagnostic::on_unimplemented(message = "`{Self}` can't be used as a key of the type `{K}`", label = "should be a `{K}`")]
+pub trait IntoKey<K> {
+    fn into_key(self) -> K;
+}
+
+macro_rules! simple_key {
+    ($($t:ty { $($generate:tt)* })+) => {$(
+        impl<T: Into<$t>> IntoKey<$t> for T {
+            fn into_key(self) -> $t { self.into() }
+        }
+        impl PrimaryKey for $t {
+            $($generate)*
+
+            fn show(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                Display::fmt(self, f)
+            }
+        }
+    )+};
+}
+simple_key! {
+    i64 {}
+    i32 {}
+    String {}
+    Uuid {
+        /// Version 7, so new rows are added at the end of the index.
+        fn generate() -> Option<Self> {
+            Some(Uuid::now_v7())
+        }
+    }
+}
+
+macro_rules! tuple_key {
+    ($(($($t:ident $from:ident $i:tt),+)),+ $(,)?) => {$(
+        impl<$($t, $from: Into<$t>),+> IntoKey<($($t,)+)> for ($($from,)+) {
+            fn into_key(self) -> ($($t,)+) { ($(self.$i.into(),)+) }
+        }
+        impl<$($t: ToValue + FromValue + Clone + Eq + Hash + Debug + Serialize + DeserializeOwned + Send + Sync + Unpin + 'static),+>
+            PrimaryKey for ($($t,)+) {}
+    )+};
+}
+tuple_key!((A S 0, B T 1), (A S 0, B T 1, C U 2), (A S 0, B T 1, C U 2, D V 3), (A S 0, B T 1, C U 2, D V 3, E W 4));
+tuple_key!((A S 0, B T 1, C U 2, D V 3, E W 4, F X 5));
 
 /// The type of a model's primary key field: [`Id`], or a plain `Option`.
 pub trait KeyField: Sized {
@@ -61,7 +216,11 @@ impl<K: PrimaryKey> KeyField for Option<K> {
         *self = key;
     }
     fn load(column: &str, row: &Row) -> Result<Self> {
-        row.get_as(column)
+        if K::PARTS == 1 {
+            return row.get_as(column);
+        }
+        let key = columns::read(column, |column| row.get(column).cloned()).unwrap_or_default();
+        Self::from_value(key).map_err(|e| Error::msg(format!("columns `{column}`: {e}")))
     }
 }
 
@@ -124,7 +283,7 @@ impl<K: PrimaryKey> KeyField for Id<K> {
         self.key = key;
     }
     fn load(column: &str, row: &Row) -> Result<Self> {
-        Ok(Id { key: row.get_as(column)?, history: History::loaded(row.clone()) })
+        Ok(Id { key: Option::load(column, row)?, history: History::loaded(row.clone()) })
     }
     fn history(&self) -> Option<&History> {
         Some(&self.history)
@@ -166,14 +325,14 @@ impl<K> From<Id<K>> for Option<K> {
     }
 }
 impl<K: Debug> Debug for Id<K> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         self.key.fmt(f)
     }
 }
 /// The key, or nothing for a new record.
-impl<K: Display> Display for Id<K> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.key.as_ref().map_or(Ok(()), |k| k.fmt(f))
+impl<K: PrimaryKey> Display for Id<K> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        self.key.as_ref().map_or(Ok(()), |key| key.show(f))
     }
 }
 impl<K: PartialEq> PartialEq for Id<K> {
@@ -212,8 +371,9 @@ impl<K: Hash> Hash for Id<K> {
 impl<K: Serialize> Serialize for Id<K> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let History { param, namespace, refused, .. } = &self.history;
+        let is_offered = self.key.as_ref().is_some_and(crate::view::offer_key_of_several::<S, K>);
         crate::view::report_key::<S>(param.as_ref(), *namespace, refused);
-        self.key.serialize(serializer)
+        if is_offered { serializer.serialize_unit() } else { self.key.serialize(serializer) }
     }
 }
 impl<'de, K: Deserialize<'de>> Deserialize<'de> for Id<K> {
@@ -229,6 +389,12 @@ impl<K: ToValue> ToValue for Id<K> {
 impl<K: FromValue> FromValue for Id<K> {
     fn from_value(value: Value) -> Result<Self> {
         Option::<K>::from_value(value).map(Into::into)
+    }
+
+    const PARTS: usize = K::PARTS;
+
+    fn from_values(values: Vec<Value>) -> Result<Self> {
+        Option::<K>::from_values(values).map(Into::into)
     }
 }
 impl<K: ToValue> From<Id<K>> for Value {
@@ -372,7 +538,7 @@ pub(crate) enum LookupKey {
 impl LookupKey {
     pub fn of(value: &Value) -> Option<LookupKey> {
         let text = match value {
-            Value::Null => return None,
+            value if value.is_incomplete() => return None,
             Value::Int(i) => return Some(LookupKey::Int(*i)),
             Value::Text(s) => s.clone(),
             other => other.to_string(),
@@ -419,7 +585,29 @@ mod tests {
         assert_eq!(serde_json::to_string(&id).unwrap(), "5");
         assert_eq!(serde_json::from_str::<Id>("null").unwrap(), Id::new());
         assert_eq!(Id::<i64>::new().to_string(), "");
+        assert_eq!(format!("{id:03} {:>4}|", Id::from("tr".to_string())), "005   tr|");
         assert_eq!(Id::<String>::from_value(Value::from("tr")).unwrap().to_value(), Value::from("tr"));
+    }
+
+    #[test]
+    fn keys_of_several_columns() {
+        fn key<K: PrimaryKey>(key: impl IntoKey<K>) -> Id<K> {
+            key.into_key().into()
+        }
+        let id = key::<(i64, String)>((3, "XYZ"));
+        assert_eq!(id, (3, "XYZ".to_string()));
+        assert_eq!((id.to_string(), format!("{id:>8}|")), ("3_XYZ".into(), "   3_XYZ|".into()));
+        assert_eq!(serde_json::to_string(&id).unwrap(), r#"[3,"XYZ"]"#);
+        assert_eq!(serde_json::from_str::<Id<(i64, String)>>(r#"[3,"XYZ"]"#).unwrap(), id);
+        assert_eq!(LookupKey::of(&id.to_value()), LookupKey::of(&"3_XYZ".into()));
+        assert_eq!(LookupKey::of(&(3, None::<i64>).to_value()), None);
+
+        let row = |values: Vec<Value>| Row::new(["sku", "store_id"].map(String::from).into(), values);
+        let load = |columns: &str, values| Id::<(i64, String)>::load(columns, &row(values));
+        assert_eq!(load("store_id, sku", crate::values!["XYZ", 3]).unwrap(), id);
+        assert_eq!(load("store_id, sku", crate::values![None::<String>, 3]).unwrap(), Id::new());
+        assert_eq!(load("store_id, name", crate::values!["XYZ", 3]).unwrap(), Id::new());
+        assert!(load("store_id, sku", crate::values!["XYZ", "a"]).unwrap_err().to_string().starts_with("columns `store_id, sku`"));
     }
 
     #[test]

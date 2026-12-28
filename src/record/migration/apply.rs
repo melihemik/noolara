@@ -3,9 +3,10 @@
 use super::definition::{ColumnSql, Definition};
 use super::index::{IndexDef, index_name};
 use super::schema::Op;
-use super::table::AddedColumn;
+use super::table::{AddedColumn, ForeignKeyDef};
 use crate::error::{Error, Result};
 use crate::record::BoxFuture;
+use crate::record::columns::{qualified, split};
 use crate::record::db::{Db, Dialect};
 use crate::record::value::Value;
 
@@ -39,16 +40,16 @@ pub(super) fn apply<'a>(db: &'a Db, op: &'a Op) -> BoxFuture<'a, Result<()>> {
             },
             Op::RemoveColumn(table, column, _) if d == Dialect::MySql => {
                 // Others drop its foreign key together with the column.
-                for key in db.foreign_keys(table).await?.into_iter().filter(|key| key.column == *column) {
-                    run(db, &Op::RemoveForeignKey(super::table::ForeignKeyDef::existing(table, &key))).await?;
+                for key in db.foreign_keys(table).await?.into_iter().filter(|key| split(&key.column).contains(&column.as_str())) {
+                    run(db, &Op::RemoveForeignKey(ForeignKeyDef::existing(table, &key))).await?;
                 }
                 run(db, op).await?;
             }
             Op::RemoveForeignKey(key) if key.name.is_none() => {
                 let keys = db.foreign_keys(&key.table).await?;
                 match keys.iter().find(|k| k.column == key.column && k.to_table == key.references.table) {
-                    Some(found) => run(db, &Op::RemoveForeignKey(super::table::ForeignKeyDef::existing(&key.table, found))).await?,
-                    None => return failed(format!("`{}.{}` has no foreign key to `{}`", key.table, key.column, key.references.table)),
+                    Some(found) => run(db, &Op::RemoveForeignKey(ForeignKeyDef::existing(&key.table, found))).await?,
+                    None => return failed(no_foreign_key(key)),
                 }
             }
             Op::ChangeColumn(table, _) | Op::ChangeNull(table, ..) | Op::ChangeColumnComment(table, ..) if d == Dialect::MySql => {
@@ -62,6 +63,10 @@ pub(super) fn apply<'a>(db: &'a Db, op: &'a Op) -> BoxFuture<'a, Result<()>> {
         }
         Ok(())
     })
+}
+
+fn no_foreign_key(key: &ForeignKeyDef) -> String {
+    format!("`{}` has no foreign key to `{}`", qualified(&key.table, &key.column), key.references.table)
 }
 
 /// `lower(title) DESC` with another name for the column.
@@ -177,7 +182,7 @@ async fn rebuild(db: &Db, op: &Op) -> Result<()> {
         Op::AddForeignKey(key) => new.add_foreign_key(key),
         Op::RemoveForeignKey(key) => {
             if !new.remove_foreign_key(&key.column, Some(&key.references.table)) {
-                return failed(format!("`{table}.{}` has no foreign key to `{}`", key.column, key.references.table));
+                return failed(no_foreign_key(key));
             }
         }
         Op::AddCheck(check) => new.add_check(check),

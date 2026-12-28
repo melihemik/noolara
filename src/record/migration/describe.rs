@@ -8,6 +8,7 @@ use super::schema::Op;
 use super::table::{AddedColumn, CheckDef, ForeignKeyDef, TableBuilder};
 use super::{Migration, Schema};
 use crate::error::Result;
+use crate::record::columns::split;
 use crate::record::db::lexer::{is, mentions, source, tokens, unquoted};
 use crate::record::db::{Db, Dialect, ForeignKeyInfo, FromRow, IndexInfo, TableDefinition};
 use std::collections::{BTreeMap, BTreeSet};
@@ -181,6 +182,12 @@ fn beyond(ops: Vec<Op>, known: &Parts) -> Option<Vec<Op>> {
         added.extend(table.checks.into_iter().filter(|check| !known.others.contains(&check.name)).map(Op::AddCheck));
     }
     Some(added)
+}
+
+/// Several columns the way that migrations name them, if they can.
+fn listed(columns: Vec<String>) -> Option<String> {
+    let list = columns.join(", ");
+    (split(&list).len() == columns.len()).then_some(list)
 }
 
 fn alter(table: &str, constraint: &str, d: Dialect) -> String {
@@ -461,8 +468,8 @@ impl<'a> Reader<'a> {
             let columns = words.names()?;
             words.eat("REFERENCES").then_some(())?;
             let keys = self.keys.len();
-            let is_known =
-                matches!(&columns[..], [only] if self.foreign_key(name.clone(), only, &mut words).and_then(|()| words.done()).is_some());
+            let key = listed(columns).and_then(|columns| self.foreign_key(name.clone(), &columns, &mut words));
+            let is_known = key.and_then(|()| words.done()).is_some();
             if !is_known {
                 self.keys.truncate(keys);
             }
@@ -513,7 +520,7 @@ impl<'a> Reader<'a> {
     fn foreign_key(&mut self, name: Option<String>, column: &str, words: &mut Words) -> Option<()> {
         let table = words.name()?;
         let to_column = match words.names() {
-            Some(columns) => <[String; 1]>::try_from(columns).ok()?.into_iter().next()?,
+            Some(columns) => listed(columns)?,
             // The primary key goes without saying.
             None => self.known_keys.iter().find(|key| key.column.eq_ignore_ascii_case(column) && key.to_table == table)?.to_column.clone(),
         };

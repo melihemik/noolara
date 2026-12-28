@@ -85,7 +85,8 @@ impl Definition {
         self.constraints.push(key.sql(self.dialect));
     }
 
-    /// Remove the foreign key of a column, whether it stands with the column or by itself.
+    /// Remove the foreign key of a column, whether it stands with the column or by itself. Several
+    /// columns are a list.
     pub fn remove_foreign_key(&mut self, column: &str, to_table: Option<&str>) -> bool {
         let to_other = |sql: &str| {
             let tokens = tokens(sql, self.dialect);
@@ -96,7 +97,8 @@ impl Definition {
             let tokens = tokens(sql, self.dialect);
             let key = tokens.iter().position(|token| token.eq_ignore_ascii_case("FOREIGN")).and_then(|i| tokens.get(i + 2));
             let names = key.and_then(|key| key.strip_prefix('(')).and_then(|key| key.strip_suffix(')'));
-            names.is_some_and(|name| unquoted(name.trim()).eq_ignore_ascii_case(column))
+            let list = |names| self::tokens(names, self.dialect).into_iter().filter(|word| *word != ",").map(unquoted).collect::<Vec<_>>();
+            names.is_some_and(|names| list(names).join(", ").eq_ignore_ascii_case(column))
         };
         let before = self.constraints.len();
         let mut constraints = std::mem::take(&mut self.constraints);
@@ -306,6 +308,9 @@ mod tests {
         assert_eq!(change("price", to_text), "`price` TEXT CONSTRAINT positive CHECK (price > 0)");
         assert!(posts.remove_foreign_key("user_id", Some("users")) && !posts.remove_foreign_key("user_id", None));
         assert!(!posts.remove_foreign_key("price", Some("users")) && posts.remove_foreign_key("price", None));
+        posts.add_foreign_key(ForeignKeyDef::new("posts", "prices").column("key, price").primary_key("a, b"));
+        assert!(posts.sql("posts").contains("CONSTRAINT `fk_posts_key_price` FOREIGN KEY (`key`, `price`) REFERENCES `prices`(`a`, `b`)"));
+        assert!(!posts.remove_foreign_key("price", None) && posts.remove_foreign_key("key, price", Some("prices")));
         let mut without_title = posts.clone();
         assert!(without_title.remove_column("title") && !without_title.remove_check("chk"));
         assert!(posts.remove_check("chk") && !posts.remove_check("chk"));

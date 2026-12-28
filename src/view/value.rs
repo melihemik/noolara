@@ -3,11 +3,12 @@
 //! A struct looks like a map to a template. Here it also keeps its name, so that helpers know
 //! what a record is called and where it is found: `link_to(post.title, post)`, `dom_id(post)`.
 
-use crate::record::Errors;
+use super::json::is_json;
 use crate::record::associations::is_ids_param;
 use crate::record::key::Refused;
+use crate::record::{self, Errors};
 use crate::support::{lock, pluralize, underscore};
-use minijinja::value::{DynObject, Enumerator, Object, Value, from_args, merge_maps};
+use minijinja::value::{DynObject, Enumerator, Object, ObjectRepr, Value, from_args, merge_maps};
 use minijinja::{Error, ErrorKind, State};
 use serde::ser::{self, Serialize, Serializer};
 use std::any::type_name;
@@ -187,6 +188,46 @@ pub(crate) fn report_key<S: Serializer>(param: Option<&Arc<str>>, namespace: Opt
     if is_for_templates::<S>() {
         KEY.set(Some(Key { param: param.cloned(), namespace, refused: refused.to_vec() }));
     }
+}
+
+/// A primary key of several columns. In a template it's what stands for the record in a URL, such as
+/// `3_XYZ`, and `product.id[1]` is one of its parts. In JSON it's a list.
+#[derive(Debug)]
+struct KeyOfSeveral {
+    text: String,
+    parts: Vec<Value>,
+}
+
+impl Object for KeyOfSeveral {
+    fn repr(self: &Arc<Self>) -> ObjectRepr {
+        if is_json() { ObjectRepr::Seq } else { ObjectRepr::Plain }
+    }
+
+    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        self.parts.get(key.as_usize()?).cloned()
+    }
+
+    fn enumerate(self: &Arc<Self>) -> Enumerator {
+        Enumerator::Seq(self.parts.len())
+    }
+
+    fn custom_cmp(self: &Arc<Self>, other: &DynObject) -> Option<std::cmp::Ordering> {
+        other.downcast_ref::<Self>().map(|other| self.text.cmp(&other.text))
+    }
+
+    fn render(self: &Arc<Self>, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// [`offer`] a key, if it's one of several columns.
+pub(crate) fn offer_key_of_several<S: Serializer, K: Serialize>(key: &K) -> bool {
+    type_name::<K>().starts_with('(')
+        && offer::<S>(|| {
+            let parts: Vec<Value> = to_value(key).try_iter().map(Iterator::collect).unwrap_or_default();
+            let text = record::Value::Tuple(parts.iter().map(|part| part.to_string().into()).collect()).to_string();
+            Value::from_object(KeyOfSeveral { text, parts })
+        })
 }
 
 /// Called by an association that has changes.

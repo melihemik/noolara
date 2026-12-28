@@ -214,6 +214,80 @@ async fn references_keys_and_types_change() {
     assert_eq!(db.foreign_keys("posts").await.unwrap()[0].to_table, "users");
 }
 
+/// Foreign keys can consist of several columns, as the keys that they refer to.
+#[tokio::test]
+async fn keys_of_several_columns() {
+    let db = support::database("mig_several").await;
+    let migrations = steps(&[
+        |s| {
+            s.create_table("products", |t| {
+                t.primary_key_on(&["store_id", "sku"]);
+                t.string("sku").limit(20).not_null();
+                t.bigint("store_id").not_null();
+            });
+            s.create_table("reviews", |t| {
+                t.bigint("store_id").not_null();
+                t.string("product_sku").limit(20);
+                t.foreign_key("products").column("store_id,product_sku").primary_key("store_id,sku").on_delete(OnDelete::Cascade);
+            });
+        },
+        |s| {
+            let key = s.remove_foreign_key("reviews", "products").column("store_id, product_sku");
+            key.primary_key("store_id, sku").on_delete(OnDelete::Cascade);
+        },
+        |s| {
+            s.add_foreign_key("reviews", "products").column("store_id, product_sku").primary_key("store_id, sku").name("of_product");
+        },
+        |s| {
+            s.rename_column("reviews", "product_sku", "sku");
+        },
+        |s| {
+            s.remove_column("reviews", "sku");
+        },
+    ]);
+    let migrator = Migrator::new(&db, &migrations);
+    let keys = async || {
+        let keys = db.foreign_keys("reviews").await.unwrap();
+        keys.into_iter().map(|key| (key.column, key.to_table, key.to_column)).collect::<Vec<_>>()
+    };
+    let key = |columns: &str| (columns.to_string(), "products".to_string(), "store_id, sku".to_string());
+    let add = async |sku: Option<&str>| db.execute("INSERT INTO reviews (store_id, product_sku) VALUES (1, ?)", &[sku.to_value()]).await;
+
+    migrator.migrate_to("1").await.unwrap();
+    assert_eq!(db.primary_key("products").await.unwrap(), ["store_id", "sku"]);
+    assert_eq!(db.primary_key("reviews").await.unwrap(), ["id"]);
+    assert!(db.primary_key("schema_migrations").await.unwrap().len() == 1 && db.primary_key("nothing").await.unwrap().is_empty());
+    assert_eq!(keys().await, [key("store_id, product_sku")]);
+    db.execute("INSERT INTO products (store_id, sku) VALUES (1, 'A')", &[]).await.unwrap();
+    add(Some("A")).await.unwrap();
+    add(None).await.unwrap();
+    assert!(matches!(add(Some("B")).await, Err(Error::InvalidForeignKey(_))));
+    db.execute("DELETE FROM products", &[]).await.unwrap();
+    assert_eq!(count(&db, "reviews").await, 1);
+
+    migrator.migrate_to("2").await.unwrap();
+    assert!(keys().await.is_empty());
+    migrator.redo(1).await.unwrap();
+    migrator.rollback(1).await.unwrap();
+    assert_eq!(keys().await, [key("store_id, product_sku")]);
+    migrator.migrate_to("3").await.unwrap();
+    let name = &db.foreign_keys("reviews").await.unwrap()[0].name;
+    assert!(name == "of_product" || db.dialect() == Dialect::Sqlite, "{name}");
+    assert!(matches!(add(Some("B")).await, Err(Error::InvalidForeignKey(_))));
+    migrator.migrate_to("4").await.unwrap();
+    assert_eq!(keys().await, [key("store_id, sku")]);
+    migrator.migrate().await.unwrap();
+    assert!(keys().await.is_empty());
+    assert_eq!(count(&db, "reviews").await, 1);
+
+    let wrong = steps(&[|s| {
+        s.remove_foreign_key("reviews", "products").column("store_id, sku");
+    }]);
+    db.execute("DELETE FROM schema_migrations", &[]).await.unwrap();
+    let error = Migrator::new(&db, &wrong).migrate().await.unwrap_err().to_string();
+    assert!(error.contains("`reviews.store_id, reviews.sku` has no foreign key to `products`"), "{error}");
+}
+
 /// Indexes are read back the way that migrations write them, and found by what they are about.
 #[tokio::test]
 async fn all_kinds_of_indexes() {

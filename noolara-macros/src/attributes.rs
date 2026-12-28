@@ -21,6 +21,22 @@ pub fn optional_string(meta: &ParseNestedMeta) -> Result<Option<String>> {
     if meta.input.peek(syn::Token![=]) { string(meta).map(Some) } else { Ok(None) }
 }
 
+/// `name = "user_id"`, or `name = "store_id, sku"` for several columns together.
+pub fn columns(meta: &ParseNestedMeta) -> Result<String> {
+    let text = meta.value()?.parse::<LitStr>()?;
+    let list = text.value();
+    let columns: Vec<&str> = list.split(',').map(str::trim).collect();
+    if columns.iter().any(|column| column.is_empty()) {
+        return Err(Error::new(text.span(), "expected a column, or several such as \"store_id, sku\""));
+    }
+    Ok(columns.join(", "))
+}
+
+/// Each of [`columns`].
+pub fn each_column(columns: &str) -> impl Iterator<Item = &str> {
+    columns.split(", ")
+}
+
 /// `name = 5`
 pub fn integer(meta: &ParseNestedMeta) -> Result<usize> {
     meta.value()?.parse::<LitInt>()?.base10_parse()

@@ -222,6 +222,7 @@ pub use polymorphic::{AnyModel, Polymorphic};
 #[doc(hidden)]
 pub use polymorphic::{AnyRecord, Build, Fresh, Variant, copy_of, targets_of};
 
+use super::columns::split;
 use super::encryption::Encrypted;
 use super::model::ModelSchema;
 use super::value::{ToValue, Value};
@@ -259,7 +260,7 @@ pub struct Association {
     /// The other model. A polymorphic `belongs_to` can lead to several.
     pub targets: Vec<Target>,
     /// The column holding the other side's key: in the owner's table for `belongs_to`, in the
-    /// target's (or the join) table otherwise.
+    /// target's (or the join) table otherwise. For a key of several columns, it's a list of them.
     pub foreign_key: String,
     /// The column next to it with the name of the model that the key is of, if the association is
     /// polymorphic.
@@ -362,6 +363,27 @@ impl Association {
                 ))
             }
         }
+    }
+
+    /// Whether the foreign key can hold the keys of the parent. They need as many columns, or one
+    /// for texts, such as that of a polymorphic association.
+    fn check_key(&self, child: Target, parent: Target) -> Result<(), String> {
+        let (own, key) = (split(&self.foreign_key), split((parent.primary_key)()));
+        if own.len() == key.len() || (own.len() == 1 && child.is_text(own[0])) {
+            return Ok(());
+        }
+        Err(self.key_mismatch((child.table)(), parent))
+    }
+
+    fn key_mismatch(&self, table: &str, parent: Target) -> String {
+        format!(
+            "`{}` of {} goes by `{}` of {table}, but the key of a {} is `{}`: name as many columns with `foreign_key`",
+            self.name,
+            self.owner,
+            self.foreign_key,
+            (parent.model)(),
+            (parent.primary_key)()
+        )
     }
 
     /// The one of the other models with this name.

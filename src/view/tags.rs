@@ -1,6 +1,7 @@
 //! Writing HTML tags.
 
-use crate::rich_text::{TextValue, as_json};
+use super::json::as_json;
+use crate::rich_text::TextValue;
 use crate::support::escape_html;
 use crate::support::html::VOID_TAGS;
 use minijinja::value::{Kwargs, Object, ObjectRepr, Value, ValueKind, from_args};

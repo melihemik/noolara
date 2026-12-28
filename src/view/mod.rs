@@ -52,6 +52,7 @@
 mod engine;
 mod globals;
 mod helpers;
+mod json;
 mod tags;
 mod turbo;
 mod value;
@@ -59,9 +60,10 @@ mod value;
 pub use crate::context;
 pub(crate) use engine::{Extension, RenderState, Services, render_own};
 pub use engine::{Page, ViewEngine};
+pub(crate) use json::{as_page, is_json};
 pub(crate) use turbo::PageRequest;
 pub use turbo::TurboStream;
-pub(crate) use value::{Unsaved, fail, merge, offer, report_key, report_unloaded, report_unsaved};
+pub(crate) use value::{Unsaved, fail, merge, offer, offer_key_of_several, report_key, report_unloaded, report_unsaved};
 pub use value::{to_value, variables};
 
 #[cfg(test)]

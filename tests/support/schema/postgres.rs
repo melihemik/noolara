@@ -68,6 +68,12 @@ END");
   CONSTRAINT numbered_during_excl EXCLUDE USING gist (during WITH &&)
 )"#);
 
+    s.create_table("parcels", |t| {
+        t.bigint("shop_id").not_null();
+        t.integer("line_number");
+        t.integer("next_number");
+    });
+
     s.create_table("posts", |t| {
         t.string("title").limit(120).not_null();
         t.text("body").not_null().default("");
@@ -130,6 +136,8 @@ END");
     });
 
     s.add_foreign_key("lines", "small").column("country");
+    s.add_foreign_key("parcels", "lines").column("shop_id, line_number").primary_key("shop_id, number").on_delete(OnDelete::Cascade);
+    s.add_foreign_key("parcels", "lines").column("shop_id, next_number").primary_key("shop_id, number").name("next_line");
     s.add_foreign_key("posts", "users").column("editor_id").on_delete(OnDelete::Nullify).on_update(OnDelete::Cascade);
     s.add_foreign_key("posts", "users").on_delete(OnDelete::Cascade);
     s.add_foreign_key("sessions", "countries").column("country_code").primary_key("code").name("from_country");

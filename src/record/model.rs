@@ -36,6 +36,8 @@ pub trait ModelSchema: Sized + Send + Sync + Unpin + Clone + 'static {
     fn model_name() -> &'static str;
     /// `"blog_posts"`
     fn table_name() -> &'static str;
+    /// `"id"`, or `"store_id, sku"` for a [key of several columns](super::key#keys-of-several-columns).
+    /// Queries understand that wherever they take a column.
     fn primary_key() -> &'static str {
         "id"
     }
@@ -67,6 +69,14 @@ pub trait ModelSchema: Sized + Send + Sync + Unpin + Clone + 'static {
     /// The primary key as a value, NULL for a record without one.
     fn id_value(&self) -> Value {
         self.id().to_value()
+    }
+    /// Make it the key of a new record.
+    #[doc(hidden)]
+    fn reset_key(&mut self) {
+        self.set_id(None);
+        if let Some(history) = self.history_mut() {
+            history.clear();
+        }
     }
 
     /// The columns and their values, without the primary key.

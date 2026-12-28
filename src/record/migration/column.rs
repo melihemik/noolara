@@ -1,6 +1,7 @@
 //! Columns, their types and what they refer to.
 
 use crate::error::Result;
+use crate::record::columns;
 use crate::record::db::Dialect;
 use crate::record::db::lexer::tokens;
 use crate::record::value::{FromValue, ToValue, Value};
@@ -218,6 +219,7 @@ impl OnDelete {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reference {
     pub table: String,
+    /// `id`, or a list such as `store_id, sku`.
     pub column: String,
     pub on_delete: Option<OnDelete>,
     pub on_update: Option<OnDelete>,
@@ -225,11 +227,12 @@ pub struct Reference {
 
 impl Reference {
     pub fn new(table: &str, column: &str) -> Self {
-        Reference { table: table.to_string(), column: column.to_string(), on_delete: None, on_update: None }
+        Reference { table: table.to_string(), column: columns::tidy(column), on_delete: None, on_update: None }
     }
 
     pub(super) fn sql(&self, d: Dialect) -> String {
-        let mut sql = format!("REFERENCES {}({})", d.quote_ident(&self.table), d.quote_ident(&self.column));
+        let columns = columns::map(&self.column, |column| d.quote_ident(column));
+        let mut sql = format!("REFERENCES {}({columns})", d.quote_ident(&self.table));
         for (event, action) in [("DELETE", self.on_delete), ("UPDATE", self.on_update)] {
             if let Some(action) = action {
                 sql.push_str(&format!(" ON {event} {}", action.sql()));

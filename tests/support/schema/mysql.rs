@@ -59,6 +59,14 @@ RETURN n * 2");
         t.index(&["country"], false).name("fk_lines_country");
     });
 
+    s.create_table("parcels", |t| {
+        t.bigint("shop_id").not_null();
+        t.integer("line_number");
+        t.integer("next_number");
+        t.index(&["shop_id", "line_number"], false).name("fk_parcels_shop_id_line_number");
+        t.index(&["shop_id", "next_number"], false).name("next_line");
+    });
+
     s.create_table("posts", |t| {
         t.string("title").limit(120).not_null();
         t.text("body").not_null().default("");
@@ -119,6 +127,8 @@ RETURN n * 2");
 
     s.add_foreign_key("hidden", "authors").column("author").on_delete(OnDelete::Nullify).name("written_by");
     s.add_foreign_key("lines", "small").column("country");
+    s.add_foreign_key("parcels", "lines").column("shop_id, line_number").primary_key("shop_id, number").on_delete(OnDelete::Cascade);
+    s.add_foreign_key("parcels", "lines").column("shop_id, next_number").primary_key("shop_id, number").name("next_line");
     s.add_foreign_key("posts", "users").column("editor_id").on_delete(OnDelete::Nullify).on_update(OnDelete::Cascade);
     s.add_foreign_key("posts", "users").on_delete(OnDelete::Cascade);
     s.add_foreign_key("sessions", "countries").column("country_code").primary_key("code").name("from_country");

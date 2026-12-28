@@ -122,8 +122,8 @@ impl Association {
             attr::attribute(attribute, |meta| {
                 match attr::name(&meta).as_str() {
                     "join_table" => join_table.name = Some(attr::string(&meta)?),
-                    "foreign_key" => self.foreign_key = Some(attr::string(&meta)?),
-                    "association_foreign_key" => join_table.target_key = Some(attr::string(&meta)?),
+                    "foreign_key" => self.foreign_key = Some(attr::columns(&meta)?),
+                    "association_foreign_key" => join_table.target_key = Some(attr::columns(&meta)?),
                     "scope" => self.scope = Some(meta.value()?.parse()?),
                     _ => return Err(attr::unknown(&meta, "join_table, foreign_key, association_foreign_key or scope")),
                 }
@@ -135,7 +135,7 @@ impl Association {
         let kind = self.kind;
         attr::attribute(attribute, |meta| {
             match (attr::name(&meta).as_str(), kind) {
-                ("foreign_key", _) => self.foreign_key = Some(attr::string(&meta)?),
+                ("foreign_key", _) => self.foreign_key = Some(attr::columns(&meta)?),
                 ("foreign_type", _) => self.foreign_type = Some(attr::string(&meta)?),
                 ("polymorphic", Kind::BelongsTo) => self.is_polymorphic = true,
                 ("optional", Kind::BelongsTo) => self.required = Some(false),
@@ -205,7 +205,20 @@ impl Association {
         self.kind == Kind::HasMany
     }
 
-    /// The column of this model that refers to the parent.
+    /// There is no conventional name for the columns that refer to a key of several.
+    pub fn check_keys(&self, model: &Model, field: &Field) -> Result<()> {
+        let is_known = self.kind == Kind::BelongsTo || self.foreign_key.is_some() || self.through.is_some() || self.counterpart.is_some();
+        if is_known || model.key_parts().is_empty() {
+            return Ok(());
+        }
+        let message = format!(
+            "`{}` needs a `foreign_key = \"…\"`: the columns over there that are the same as `{}` here, in this order",
+            field.name, model.key.column
+        );
+        attr::error(field.ident.span(), message)
+    }
+
+    /// The column of this model that refers to the parent, or a list of them.
     pub fn parent_key(&self, field: &Field) -> Option<String> {
         (self.kind == Kind::BelongsTo).then(|| self.foreign_key.clone().unwrap_or_else(|| format!("{}_id", field.name)))
     }
@@ -223,8 +236,8 @@ impl Association {
 
     fn is_required(&self, model: &Model, field: &Field) -> bool {
         self.required.unwrap_or_else(|| {
-            let foreign_key = self.parent_key(field).and_then(|column| model.column(&column));
-            foreign_key.is_some_and(|key| !is_option(&key.ty))
+            let foreign_key = self.parent_key(field).unwrap_or_default();
+            attr::each_column(&foreign_key).all(|column| model.column(column).is_some_and(|key| !is_option(&key.ty)))
         })
     }
 
@@ -247,7 +260,7 @@ impl Association {
     }
 }
 
-fn is_option(ty: &Type) -> bool {
+pub fn is_option(ty: &Type) -> bool {
     matches!(ty, Type::Path(path) if path.path.segments.last().is_some_and(|last| last.ident == "Option"))
 }
 

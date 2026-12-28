@@ -3,6 +3,7 @@
 use super::column::{ColumnDef, ColumnType, OnDelete, Reference};
 use super::index::IndexDef;
 use crate::error::Result;
+use crate::record::columns;
 use crate::record::db::{Dialect, ForeignKeyInfo};
 use crate::support::{pluralize, singularize};
 
@@ -26,6 +27,7 @@ pub(super) fn limited(name: &str, short: &str) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ForeignKeyDef {
     pub table: String,
+    /// `user_id`, or a list such as `store_id, product_sku`.
     pub column: String,
     pub references: Reference,
     pub name: Option<String>,
@@ -51,15 +53,16 @@ impl ForeignKeyDef {
         }
     }
 
-    /// The column that refers to the other table, if it isn't called `user_id`.
+    /// The column that refers to the other table, if it isn't called `user_id`. Several can do it
+    /// together: `.column("store_id, product_sku").primary_key("store_id, sku")`.
     pub fn column(&mut self, column: &str) -> &mut Self {
-        self.column = column.to_string();
+        self.column = columns::tidy(column);
         self
     }
 
-    /// The column it refers to, if it isn't called `id`.
+    /// The column it refers to, if it isn't called `id`, or those of a key of several.
     pub fn primary_key(&mut self, column: &str) -> &mut Self {
-        self.references.column = column.to_string();
+        self.references.column = columns::tidy(column);
         self
     }
 
@@ -80,13 +83,14 @@ impl ForeignKeyDef {
 
     /// The one it gets if nobody has said another.
     pub(super) fn usual_name(&self) -> String {
-        let name = format!("fk_{}_{}", self.table, self.column);
+        let name = format!("fk_{}_{}", self.table, columns::split(&self.column).join("_"));
         limited(&name, &name)
     }
 
     pub(super) fn sql(&self, d: Dialect) -> String {
         let name = self.name.clone().unwrap_or_else(|| self.usual_name());
-        format!("CONSTRAINT {} FOREIGN KEY ({}) {}", d.quote_ident(&name), d.quote_ident(&self.column), self.references.sql(d))
+        let columns = columns::map(&self.column, |column| d.quote_ident(column));
+        format!("CONSTRAINT {} FOREIGN KEY ({columns}) {}", d.quote_ident(&name), self.references.sql(d))
     }
 }
 

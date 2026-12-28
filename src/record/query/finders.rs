@@ -3,9 +3,10 @@
 use super::{Condition, Expr, Query, Relation};
 use crate::error::{Error, Result};
 use crate::record::associations::preload_all;
+use crate::record::columns;
 use crate::record::db::{Db, Dialect, FromRow, Row};
 use crate::record::dirty::remember_param;
-use crate::record::key::LookupKey;
+use crate::record::key::{IntoKey, LookupKey};
 use crate::record::model::{Model, ModelSchema};
 use crate::record::value::{ToValue, Value};
 use std::collections::{HashMap, HashSet};
@@ -128,16 +129,20 @@ impl<M: Model> Query<M> {
 
     /// The records together with the value of another column in each row.
     pub(crate) async fn load_with(mut self, db: &Db, column: &str) -> Result<(Vec<Value>, Vec<M>)> {
-        const NAME: &str = "noolara_with";
         let r = &mut self.relation;
         if r.select.is_empty() {
             r.select.push(Expr::Column(format!("{}.*", r.table)));
         }
-        r.select.push(Expr::Raw(format!("{} AS {NAME}", db.dialect().quote(column))));
+        let mut names = Vec::new();
+        for (i, column) in columns::split(column).into_iter().enumerate() {
+            names.push(format!("noolara_with_{i}"));
+            r.select.push(Expr::Raw(format!("{} AS noolara_with_{i}", db.dialect().quote(column))));
+        }
+        let names = names.join(", ");
         let mut values = Vec::new();
         let mut records = Vec::new();
-        for mut row in self.rows(db).await? {
-            values.push(row.take(NAME)?);
+        for row in self.rows(db).await? {
+            values.push(columns::read(&names, |name| row.get(name).cloned()).unwrap_or_default());
             records.push(load(row)?);
         }
         preload_all(db, &mut records, &self.relation.includes).await?;
@@ -188,15 +193,15 @@ impl<M: Model> Query<M> {
     }
 
     /// Find by primary key; an error, which renders a 404, if there is no such record.
-    pub async fn find(&self, db: &Db, id: impl Into<M::Key>) -> Result<M> {
-        let id = id.into();
+    pub async fn find(&self, db: &Db, id: impl IntoKey<M::Key>) -> Result<M> {
+        let id = id.into_key();
         self.clone().where_eq(M::primary_key(), id.clone()).first(db).await?.ok_or_else(|| not_found::<M>(&id))
     }
 
     /// Find several records by primary key, in the order of the keys. An error if one is missing.
-    pub async fn find_many<K: Into<M::Key>>(&self, db: &Db, ids: impl IntoIterator<Item = K>) -> Result<Vec<M>> {
+    pub async fn find_many<K: IntoKey<M::Key>>(&self, db: &Db, ids: impl IntoIterator<Item = K>) -> Result<Vec<M>> {
         let mut seen = HashSet::new();
-        let ids: Vec<M::Key> = ids.into_iter().map(Into::into).filter(|id: &M::Key| seen.insert(id.clone())).collect();
+        let ids: Vec<M::Key> = ids.into_iter().map(K::into_key).filter(|id| seen.insert(id.clone())).collect();
         let records = self.clone().where_in(M::primary_key(), &ids).all(db).await?;
         let mut by_key: HashMap<_, M> = records.into_iter().map(|r| (LookupKey::of(&r.id_value()), r)).collect();
         ids.iter().map(|id| by_key.remove(&LookupKey::of(&id.to_value())).ok_or_else(|| not_found::<M>(id))).collect()
@@ -266,7 +271,7 @@ impl<M: Model> Query<M> {
 }
 
 fn not_found<M: Model>(id: &M::Key) -> Error {
-    Error::RecordNotFound(format!("{} with '{}'={id}", M::model_name(), M::primary_key()))
+    Error::RecordNotFound(format!("{} with '{}'={}", M::model_name(), M::primary_key(), id.to_value()))
 }
 
 /// Walks through a table by primary key.

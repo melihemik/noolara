@@ -7,12 +7,12 @@ use crate::app::App;
 use crate::record::GlobalId;
 use crate::storage::{Blob, image_for};
 use crate::support::html::{Element, escape_html, is_harmless_url, write};
-use crate::view::{RenderState, fail, to_value};
+use crate::view::{RenderState, as_page, fail, is_json, to_value};
 use crate::{Result, context};
 use minijinja::value::{Object, ObjectRepr, Value};
 use minijinja::{Error, ErrorKind, Output, State, escape_formatter};
 use serde_json::Value as Json;
-use std::cell::{Cell, OnceCell};
+use std::cell::OnceCell;
 use std::fmt::Formatter;
 use std::sync::Arc;
 
@@ -28,26 +28,6 @@ pub(crate) const TEMPLATES: &[(&str, &[u8])] = &[
 pub(super) const FILE: &str = "rich_text/file";
 
 type Rendered = Result<String, Error>;
-
-thread_local! {
-    /// Whether what a text becomes is part of some JSON.
-    static IS_JSON: Cell<bool> = const { Cell::new(false) };
-}
-
-struct Restore(bool);
-
-impl Drop for Restore {
-    fn drop(&mut self) {
-        IS_JSON.set(self.0);
-    }
-}
-
-/// Write values with texts in them as JSON. As in the answers of an API, there is no `div` around
-/// those texts.
-pub(crate) fn as_json<T>(write: impl FnOnce() -> T) -> T {
-    let _before = Restore(IS_JSON.replace(true));
-    write()
-}
 
 fn failed(error: crate::Error) -> Error {
     Error::new(ErrorKind::InvalidOperation, error.to_string())
@@ -138,9 +118,8 @@ impl<'a> Renderer<'a> {
 
     fn partial(&self, name: &str, variables: Value) -> Rendered {
         let page = self.page()?;
-        let _before = Restore(IS_JSON.replace(false));
         // The line break at the end of the file would be a space between the words around it.
-        page.render_partial(name, variables).map(|html| html.trim().to_string())
+        as_page(|| page.render_partial(name, variables)).map(|html| html.trim().to_string())
     }
 
     /// The way back into the editor, which has its own description of attachments.
@@ -295,9 +274,10 @@ impl Object for TextValue {
         !self.0.is_blank()
     }
 
-    /// The same HTML that pages show, so that `{{ post.body | safe }}` can't do harm.
+    /// The same HTML that pages show, so that `{{ post.body | safe }}` can't do harm. As in the
+    /// answers of an API, there is no `div` around it in JSON.
     fn render(self: &Arc<Self>, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match if IS_JSON.get() { self.html() } else { self.for_page() } {
+        match if is_json() { self.html() } else { self.for_page() } {
             Ok(html) => f.write_str(&html),
             // An error here would be a panic. The template fails at the end instead.
             Err(error) => {

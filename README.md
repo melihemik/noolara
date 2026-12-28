@@ -65,7 +65,7 @@ tells where to find what.
 |---|---|---|
 | Routes | `resources`, `resource`, `namespace`, `scope`, nested and shallow ones, constraints, subdomains, redirects, a path helper for each | `routing` |
 | Action Controller | `before_action`, `around_action`, `after_action`, `rescue_from`, strong parameters, sessions, flash, cookies, `respond_to`, ETags, streams, server-sent events, `rate_limit`, `allow_browser`, HTTP authentication | `controller` |
-| Active Record | Associations of all kinds, also with one of several models (`delegated_type`), queries, validations, callbacks, dirty tracking, enums, normalization, encryption, single table inheritance, optimistic and pessimistic locks, nested attributes, counter caches, signed ids, read replicas, several databases | `record` |
+| Active Record | Associations of all kinds, also with one of several models (`delegated_type`), queries, validations, callbacks, dirty tracking, enums, normalization, encryption, single table inheritance, optimistic and pessimistic locks, nested attributes, counter caches, signed ids, keys of several columns, read replicas, several databases | `record` |
 | Migrations, `db/schema.rb` | The same ones for SQLite, PostgreSQL and MySQL, which can be undone without extra code; `src/db/schema.rs` has the result, and makes new databases | `record::migration` |
 | Action View | Layouts, partials, collections, `form_with`, helpers for links, assets, numbers, dates and texts, cached fragments, variants, templates in several languages | `view` |
 | Hotwire, import maps | Turbo with frames and streams, Stimulus, `importmap` without a bundler, files for an installable app (PWA) | `view` |
@@ -93,7 +93,6 @@ If you know Rails, this is different:
 - Templates are written in the language of [Jinja](https://docs.rs/minijinja).
 - There is no console, since Rust has none. `noolara dbconsole` opens the database, and
   `noolara generate task` writes commands of your own.
-- Not there, or not yet: models with composite primary keys.
 
 ## A tour
 

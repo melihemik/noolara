@@ -35,6 +35,9 @@ pub enum Value {
     Uuid(Uuid),
     /// A value for an [encrypted](super::encryption) column.
     Secret(Secret),
+    /// The values of [several columns](super::key#keys-of-several-columns). In one column, and
+    /// in a URL, that's a text: `3_25`.
+    Tuple(Vec<Value>),
 }
 
 impl Value {
@@ -42,11 +45,39 @@ impl Value {
         matches!(self, Value::Null)
     }
 
+    /// Whether there is nothing, or nothing in one of several columns.
+    pub(crate) fn is_incomplete(&self) -> bool {
+        matches!(self, Value::Tuple(parts) if parts.iter().any(Value::is_incomplete)) || self.is_null()
+    }
+
+    /// The values for several columns: those of a tuple or a JSON list, or what is between the
+    /// underscores of a text such as `3_25`.
+    pub(crate) fn into_parts(self) -> Vec<Value> {
+        match self {
+            Value::Tuple(parts) => parts,
+            Value::Json(serde_json::Value::Array(items)) => items.iter().map(Value::from_json).collect(),
+            Value::Text(text) => {
+                let (mut parts, mut part, mut letters) = (Vec::new(), String::new(), text.chars());
+                while let Some(letter) = letters.next() {
+                    match letter {
+                        '_' => parts.push(std::mem::take(&mut part).into()),
+                        // `~_` is an underscore that belongs to the value.
+                        '~' => part.extend(letters.next()),
+                        letter => part.push(letter),
+                    }
+                }
+                parts.push(part.into());
+                parts
+            }
+            other => vec![other],
+        }
+    }
+
     /// The type of a PostgreSQL parameter holding this value, as a cast. Spelling the type out
     /// also keeps prepared statements for `x = 1` and `x = 1.5` apart.
     pub(crate) fn postgres_cast(&self) -> &'static str {
         match self {
-            Value::Null | Value::Text(_) | Value::Secret(_) => "",
+            Value::Null | Value::Text(_) | Value::Secret(_) | Value::Tuple(_) => "",
             Value::Bool(_) => "::bool",
             Value::Int(_) => "::int8",
             Value::Float(_) => "::float8",
@@ -102,6 +133,7 @@ impl Value {
             Value::Text(s) => s.clone().into(),
             Value::Json(v) => v.clone(),
             Value::DateTime(t) => serde_json::to_value(t).unwrap_or_default(),
+            Value::Tuple(parts) => parts.iter().map(Value::to_json).collect(),
             other => other.to_string().into(),
         }
     }
@@ -137,6 +169,13 @@ impl std::fmt::Display for Value {
             Value::Json(v) => write!(f, "{v}"),
             Value::Uuid(u) => write!(f, "{u}"),
             Value::Secret(secret) => write!(f, "{secret}"),
+            Value::Tuple(parts) => {
+                for (i, part) in parts.iter().enumerate() {
+                    f.write_str(if i > 0 { "_" } else { "" })?;
+                    f.write_str(&part.to_string().replace('~', "~~").replace('_', "~_"))?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -189,6 +228,16 @@ pub trait FromValue: Sized {
     /// validation error.
     fn refusal(_value: &Value) -> &'static str {
         "invalid"
+    }
+
+    /// The number of columns that a value is made of. It's more than one for tuples.
+    #[doc(hidden)]
+    const PARTS: usize = 1;
+
+    /// The value from its columns, or from the first ones if there are more.
+    #[doc(hidden)]
+    fn from_values(values: Vec<Value>) -> Result<Self> {
+        Self::from_value(values.into_iter().next().unwrap_or_default())
     }
 }
 
@@ -403,7 +452,45 @@ impl<T: FromValue> FromValue for Option<T> {
     fn refusal(value: &Value) -> &'static str {
         T::refusal(value)
     }
+
+    const PARTS: usize = T::PARTS;
+
+    fn from_values(values: Vec<Value>) -> Result<Self> {
+        match T::PARTS {
+            1 => Self::from_value(values.into_iter().next().unwrap_or_default()),
+            // A key that isn't complete isn't one.
+            parts if values.len() < parts || values[..parts].iter().any(Value::is_null) => Ok(None),
+            _ => T::from_values(values).map(Some),
+        }
+    }
 }
+
+/// The values of several columns, such as a [key](super::key#keys-of-several-columns).
+macro_rules! tuple_value {
+    ($(($($t:ident $i:tt),+)),+ $(,)?) => {$(
+        impl<$($t: ToValue),+> ToValue for ($($t,)+) {
+            fn to_value(&self) -> Value { Value::Tuple(vec![$(self.$i.to_value()),+]) }
+        }
+        impl<$($t: FromValue),+> FromValue for ($($t,)+) {
+            fn from_value(value: Value) -> Result<Self> {
+                let shown = value.clone();
+                let parts = value.into_parts();
+                if parts.len() != Self::PARTS {
+                    return Err(type_error(&format!("{} values", Self::PARTS), &shown));
+                }
+                Self::from_values(parts)
+            }
+
+            const PARTS: usize = 0 $(+ $t::PARTS)+;
+
+            fn from_values(values: Vec<Value>) -> Result<Self> {
+                let mut values = values.into_iter();
+                Ok(($($t::from_values((0..$t::PARTS).map(|_| values.next().unwrap_or_default()).collect())?,)+))
+            }
+        }
+    )+};
+}
+tuple_value!((A 0, B 1), (A 0, B 1, C 2), (A 0, B 1, C 2, D 3), (A 0, B 1, C 2, D 3, E 4), (A 0, B 1, C 2, D 3, E 4, F 5));
 
 impl ToValue for DateTime<Utc> {
     fn to_value(&self) -> Value {
@@ -696,6 +783,33 @@ mod tests {
         assert_eq!(back.timestamp_micros(), t.timestamp_micros());
         assert!(u8::from_value(Value::Int(300)).is_err());
         assert_eq!(values![1, "a", true], vec![Value::Int(1), Value::Text("a".into()), Value::Bool(true)]);
+    }
+
+    #[test]
+    fn values_of_several_columns() {
+        let key = (3, "XYZ_1~".to_string());
+        assert_eq!(key.to_value(), Value::Tuple(vec![Value::Int(3), "XYZ_1~".into()]));
+        assert_eq!(key.to_value().to_string(), "3_XYZ~_1~~");
+        assert_eq!((3, 25).to_value().to_string(), "3_25");
+        for value in [key.to_value(), "3_XYZ~_1~~".into(), Value::Json(json!([3, "XYZ_1~"])), Value::Json(json!(["3", "XYZ_1~"]))] {
+            assert_eq!(<(i32, String)>::from_value(value).unwrap(), key);
+        }
+        assert_eq!(<(i64, String)>::from_value("3_".into()).unwrap(), (3, String::new()));
+        for wrong in ["3", "3_a_b", "a_b", ""] {
+            assert!(<(i64, String)>::from_value(wrong.into()).is_err(), "{wrong}");
+        }
+        assert_eq!(Option::<(i64, String)>::from_value(Value::Null).unwrap(), None);
+        assert_eq!(key.to_value().to_json(), json!([3, "XYZ_1~"]));
+        assert_eq!(serde_json::to_value(key.to_value()).unwrap(), json!([3, "XYZ_1~"]));
+
+        let row = || values![1, None::<i64>, "a", "b", 9];
+        assert_eq!(<(i64, Option<i64>)>::from_values(row()).unwrap(), (1, None));
+        type Nested = ((i64, Option<i64>), String, (String, i64));
+        assert_eq!(Nested::from_values(row()).unwrap(), ((1, None), "a".into(), ("b".into(), 9)));
+        type Parts = (Option<(i64, i64)>, Option<(String, String)>, Option<(i64, i64)>);
+        assert_eq!(<Parts as FromValue>::PARTS, 6);
+        assert_eq!(Parts::from_values(row()).unwrap(), (None, Some(("a".into(), "b".into())), None));
+        assert!((1, None::<i64>).to_value().is_incomplete() && !(1, 2).to_value().is_incomplete());
     }
 
     #[test]

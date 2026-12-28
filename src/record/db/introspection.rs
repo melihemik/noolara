@@ -103,8 +103,10 @@ fn indexed(whole: &str, item: &[&str]) -> String {
 pub struct ForeignKeyInfo {
     /// Empty on SQLite, which doesn't tell.
     pub name: String,
+    /// `user_id`, or a list such as `store_id, product_sku`.
     pub column: String,
     pub to_table: String,
+    /// `id`, or a list of as many columns.
     pub to_column: String,
 }
 
@@ -165,6 +167,26 @@ impl Db {
             Ok(ColumnInfo { name, sql_type, null, default, primary_key })
         };
         rows.into_iter().map(column).collect()
+    }
+
+    /// The columns of a table's primary key, in the order that they have there. There can be several
+    /// or none.
+    pub async fn primary_key(&self, table: &str) -> Result<Vec<String>> {
+        let sql = match self.dialect() {
+            Dialect::Sqlite => "SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk",
+            Dialect::Postgres => {
+                "SELECT a.attname::text FROM pg_index i \
+                 CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS part (number, position) \
+                 JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = part.number \
+                 WHERE i.indisprimary AND i.indrelid = to_regclass(quote_ident(current_schema()) || '.' || quote_ident(?)) \
+                 ORDER BY part.position"
+            }
+            Dialect::MySql => {
+                "SELECT column_name FROM information_schema.statistics \
+                 WHERE table_schema = DATABASE() AND table_name = ? AND index_name = 'PRIMARY' ORDER BY seq_in_index"
+            }
+        };
+        self.fetch_all(sql, &[table.into()]).await?.into_iter().map(String::from_row).collect()
     }
 
     /// The indexes of a table, without its primary key.
@@ -228,29 +250,40 @@ impl Db {
     /// The foreign keys of a table.
     pub async fn foreign_keys(&self, table: &str) -> Result<Vec<ForeignKeyInfo>> {
         let sql = match self.dialect() {
+            // Without columns, it refers to the primary key.
             Dialect::Sqlite => {
-                "SELECT '', k.\"from\", k.\"table\", COALESCE(k.\"to\", (SELECT name FROM pragma_table_info(k.\"table\") WHERE pk = 1), 'id') \
-                 FROM pragma_foreign_key_list(?) k ORDER BY k.id DESC"
+                "SELECT k.seq, '', k.\"from\", k.\"table\", \
+                 COALESCE(k.\"to\", (SELECT name FROM pragma_table_info(k.\"table\") WHERE pk = k.seq + 1), 'id') \
+                 FROM pragma_foreign_key_list(?) k ORDER BY k.id DESC, k.seq"
             }
             Dialect::Postgres => {
-                "SELECT c.conname::text, a.attname::text, t.relname::text, ta.attname::text FROM pg_constraint c \
+                "SELECT pair.position - 1, c.conname::text, a.attname::text, t.relname::text, ta.attname::text FROM pg_constraint c \
                  JOIN pg_class t ON t.oid = c.confrelid \
-                 JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1] \
-                 JOIN pg_attribute ta ON ta.attrelid = c.confrelid AND ta.attnum = c.confkey[1] \
-                 WHERE c.contype = 'f' AND c.conrelid = to_regclass(quote_ident(current_schema()) || '.' || quote_ident(?)) ORDER BY c.conname"
+                 CROSS JOIN LATERAL unnest(c.conkey, c.confkey) WITH ORDINALITY AS pair (own, other, position) \
+                 JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = pair.own \
+                 JOIN pg_attribute ta ON ta.attrelid = c.confrelid AND ta.attnum = pair.other \
+                 WHERE c.contype = 'f' AND c.conrelid = to_regclass(quote_ident(current_schema()) || '.' || quote_ident(?)) \
+                 ORDER BY c.conname, pair.position"
             }
             Dialect::MySql => {
-                "SELECT constraint_name, column_name, referenced_table_name, referenced_column_name \
+                "SELECT ordinal_position - 1, constraint_name, column_name, referenced_table_name, referenced_column_name \
                  FROM information_schema.key_column_usage \
-                 WHERE table_schema = DATABASE() AND table_name = ? AND referenced_table_name IS NOT NULL ORDER BY constraint_name"
+                 WHERE table_schema = DATABASE() AND table_name = ? AND referenced_table_name IS NOT NULL \
+                 ORDER BY constraint_name, ordinal_position"
             }
         };
-        let rows = self.fetch_all(sql, &[table.into()]).await?;
-        let key = |row: Row| {
-            let (name, column, to_table, to_column) = <(String, String, String, String)>::from_row(row)?;
-            Ok(ForeignKeyInfo { name, column, to_table, to_column })
-        };
-        rows.into_iter().map(key).collect()
+        let mut keys: Vec<ForeignKeyInfo> = Vec::new();
+        for row in self.fetch_all(sql, &[table.into()]).await? {
+            let (position, name, column, to_table, to_column) = <(i64, String, String, String, String)>::from_row(row)?;
+            match keys.last_mut() {
+                Some(key) if position > 0 => {
+                    key.column.push_str(&format!(", {column}"));
+                    key.to_column.push_str(&format!(", {to_column}"));
+                }
+                _ => keys.push(ForeignKeyInfo { name, column, to_table, to_column }),
+            }
+        }
+        Ok(keys)
     }
 }
 

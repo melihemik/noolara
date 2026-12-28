@@ -83,6 +83,13 @@ fn tables(s: &mut Schema) {
         t.integer("number").not_null();
         t.integer("country");
     });
+    s.create_table("parcels", |t| {
+        t.bigint("shop_id").not_null();
+        t.integer("line_number");
+        t.integer("next_number");
+        t.foreign_key("lines").column("shop_id, line_number").primary_key("shop_id, number").on_delete(OnDelete::Cascade);
+        t.foreign_key("lines").column("shop_id, next_number").primary_key("shop_id, number").name("next_line");
+    });
     s.create_table("small", |t| {
         t.id(ColumnType::Integer);
     });

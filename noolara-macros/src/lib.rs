@@ -60,7 +60,9 @@ use syn::{DeriveInput, parse_macro_input};
 ///
 /// # On a field
 ///
-/// * `#[model(primary_key)]`: the primary key, if it isn't called `id`.
+/// * `#[model(primary_key)]`: the primary key, if it isn't called `id`. For a key of several columns
+///   it names them: `#[model(primary_key = "store_id, sku")] id: Id<(i64, String)>`. These have
+///   fields of their own as well, see `noolara::record::key`.
 /// * `#[model(column = "name")]`: the column, if it isn't called like the field.
 /// * `#[model(attribute)]`: a virtual attribute. It isn't saved, but can be assigned from
 ///   request parameters, validated, and is filled when a query selects a column of its name.
@@ -104,7 +106,8 @@ use syn::{DeriveInput, parse_macro_input};
 /// `#[belongs_to(...)]`, `#[has_one(...)]` and `#[has_many(...)]`:
 ///
 /// * `foreign_key = "author_id"`: by default the name of the field with `_id` (`belongs_to`) or
-///   the name of this model with `_id`.
+///   the name of this model with `_id`. For a key of several columns it has to name as many:
+///   `foreign_key = "store_id, product_sku"`.
 /// * `belongs_to`: `optional` or `required` (by default required unless the foreign key is an
 ///   `Option`), `counter_cache` or `counter_cache = "column"`, `touch` or `touch = "column"`;
 ///   `polymorphic` if the parent can be of several models, with their names in the column

@@ -1,9 +1,10 @@
 //! What changed in a record since it was loaded or saved (`ActiveModel::Dirty`).
 
+use super::columns::{self, is_list, pairs, read};
 use super::db::Row;
-use super::key::{Change, History, Refused};
+use super::key::{Change, History, LookupKey, Refused};
 use super::model::{Model, ModelSchema};
-use super::value::Value;
+use super::value::{FromValue, Value};
 use crate::error::{Error, Result};
 use crate::http::Param;
 
@@ -19,15 +20,39 @@ pub(crate) fn is_new<M: ModelSchema>(record: &M) -> bool {
     record.id().is_none() || record.history().is_some_and(|h| h.stored().is_none())
 }
 
+fn key_of_row<M: ModelSchema>(record: &M) -> Option<Value> {
+    stored(record).and_then(|row| read(M::primary_key(), |column| row.get(column).cloned()))
+}
+
 /// The key of the record's row, even if the record has been given another one.
 pub(crate) fn stored_key<M: ModelSchema>(record: &M) -> Value {
-    let key = stored(record).and_then(|row| row.get(M::primary_key())).cloned();
-    key.unwrap_or_else(|| record.id_value())
+    key_of_row(record).unwrap_or_else(|| record.id_value())
+}
+
+/// A key of several columns is in their fields, and in the `id` that stands for all of them. If
+/// someone has given the record another `id`, the fields become like that.
+pub(crate) fn adopt_key<M: ModelSchema>(record: &mut M) -> Result<()> {
+    let id = record.id_value();
+    if !id.is_null() && is_list(M::primary_key()) && key_of_row(record).as_ref().and_then(LookupKey::of) != LookupKey::of(&id) {
+        columns::set_attribute(record, M::primary_key(), id)?;
+    }
+    Ok(())
+}
+
+/// The other way round: the `id` becomes what the row has in these columns.
+pub(crate) fn follow_key<M: ModelSchema>(record: &mut M) -> Result<()> {
+    if is_list(M::primary_key()) {
+        let key = key_of_row(record).or_else(|| read(M::primary_key(), |column| record.attribute(column)));
+        record.set_id(FromValue::from_value(key.unwrap_or_default())?);
+    }
+    Ok(())
 }
 
 /// All columns of the record, beginning with the primary key.
 pub(crate) fn columns<M: ModelSchema>(record: &M) -> Vec<(&'static str, Value)> {
-    std::iter::once((M::primary_key(), record.id_value())).chain(record.attributes()).collect()
+    // Several ones are among the attributes.
+    let key = (!is_list(M::primary_key())).then(|| (M::primary_key(), record.id_value()));
+    key.into_iter().chain(record.attributes()).collect()
 }
 
 /// A stored value as the model's field shows it: SQLite, for one, stores `true` as 1.
@@ -45,7 +70,8 @@ fn unsaved<M: ModelSchema>(record: &M, attribute: &'static str, to: Value) -> Op
     if record.history().is_none() && record.id().is_some() {
         // Nobody knows what is stored, so everything may have changed, except for the key that
         // the row is found by.
-        return (attribute != M::primary_key()).then_some(Change { attribute, from: Value::Null, to });
+        let key = pairs(M::primary_key(), record.id_value()).unwrap_or_default();
+        return (!key.contains(&(attribute, to.clone()))).then_some(Change { attribute, from: Value::Null, to });
     }
     difference::<M>(attribute, stored(record), to)
 }
@@ -73,7 +99,7 @@ pub(crate) fn saved_changes<M: ModelSchema>(record: &M) -> Vec<Change> {
 }
 
 /// The record has been written the way it is now, apart from changes to read-only columns.
-pub(crate) fn mark_saved<M: Model>(record: &mut M, created: bool) {
+pub(crate) fn mark_saved<M: Model>(record: &mut M, created: bool) -> Result<()> {
     let (mut names, mut values) = (Vec::new(), Vec::new());
     for (column, value) in columns(record) {
         let kept = stored(record).filter(|_| !created && M::readonly_columns().contains(&column)).and_then(|row| row.get(column));
@@ -83,7 +109,9 @@ pub(crate) fn mark_saved<M: Model>(record: &mut M, created: bool) {
     if let Some(history) = record.history_mut() {
         history.save(Row::new(names.into(), values));
     }
+    follow_key(record)?;
     remember_param(record);
+    Ok(())
 }
 
 /// Set an attribute from a request parameter. If that isn't possible, the record remembers it for
@@ -143,6 +171,7 @@ pub(crate) fn overwrite<M: Model>(record: &mut M, column: &str, value: Value) ->
     if let Some(history) = record.history_mut() {
         history.overwrite(column, value);
     }
+    follow_key(record)?;
     remember_param(record);
     Ok(())
 }

@@ -9,9 +9,10 @@ mod writes;
 pub use finders::Page;
 pub(crate) use relation::{Owner, Relation};
 pub use sql::Order;
-pub(crate) use sql::{Condition, Expr, Join, JoinValue, KeyColumn, Sql};
+pub(crate) use sql::{Condition, Expr, Join, JoinValue, KeyColumn, Sql, is_column, paired};
 
 use super::associations::{AnyModel, Target};
+use super::columns::split;
 use super::db::Dialect;
 use super::model::ModelSchema;
 use super::value::{IntoValues, ToValue, Value};
@@ -84,8 +85,8 @@ impl<M: ModelSchema> Query<M> {
     pub(crate) fn of_model() -> Self {
         let mut relation = Relation::of(Target::of::<M>());
         if let Some((column, name)) = M::inheritance() {
-            let condition = relation.compare(column, "=", Value::from(name));
-            relation.conditions.push(condition);
+            let of_model = relation.compare(column, "=", Value::from(name));
+            relation.conditions.extend(of_model);
         }
         Query::from(relation)
     }
@@ -136,7 +137,10 @@ impl<M> Query<M> {
     }
 
     fn compare(self, column: &str, op: &'static str, value: impl ToValue) -> Self {
-        self.condition(|r| r.compare(column, op, value.to_value()))
+        self.edit(|r| {
+            let conditions = r.compare(column, op, value.to_value());
+            r.conditions.extend(conditions);
+        })
     }
 
     // ----- conditions -----------------------------------------------------
@@ -344,8 +348,9 @@ impl<M> Query<M> {
     /// Drop the conditions on a column (`unscope(where: :column)`).
     pub fn unscope_where(self, column: &str) -> Self {
         self.edit(|r| {
-            let column = r.resolve(column);
-            r.conditions.retain(|c| c.column() != Some(&column));
+            let columns = r.resolve(column);
+            let each = split(&columns);
+            r.conditions.retain(|c| c.column().is_none_or(|column| column != columns && !each.contains(&column)));
         })
     }
 

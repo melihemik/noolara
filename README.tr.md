@@ -65,11 +65,11 @@ bulacağınızı kendi README'si anlatır.
 |---|---|---|
 | Routes | `resources`, `resource`, `namespace`, `scope`, iç içe ve kısaltılmış rotalar, kısıtlar, alt alan adları, yönlendirmeler, her rota için bir yol fonksiyonu | `routing` |
 | Action Controller | `before_action`, `around_action`, `after_action`, `rescue_from`, güçlü parametreler, oturumlar, flash, çerezler, `respond_to`, ETag'ler, akışlar, sunucudan gelen olaylar (SSE), `rate_limit`, `allow_browser`, HTTP kimlik doğrulaması | `controller` |
-| Active Record | Birkaç modelden birine giden (`delegated_type`) dahil her türden ilişki, sorgular, doğrulamalar, geri çağrılar, değişiklik takibi, enum'lar, normalleştirme, şifreleme, tek tabloda kalıtım, iyimser ve kötümser kilitler, iç içe kayıtlar, sayaçlar, imzalı kimlikler, okuma kopyaları, birden çok veritabanı | `record` |
+| Active Record | Birkaç modelden birine giden (`delegated_type`) dahil her türden ilişki, sorgular, doğrulamalar, geri çağrılar, değişiklik takibi, enum'lar, normalleştirme, şifreleme, tek tabloda kalıtım, iyimser ve kötümser kilitler, iç içe kayıtlar, sayaçlar, imzalı kimlikler, birkaç sütunlu anahtarlar, okuma kopyaları, birden çok veritabanı | `record` |
 | Migrations, `db/schema.rb` | SQLite, PostgreSQL ve MySQL için aynı migration'lar; geri almak için ayrıca kod yazılmaz. Sonuç `src/db/schema.rs` dosyasındadır, yeni veritabanları ondan kurulur | `record::migration` |
 | Action View | Yerleşimler, parçalar, koleksiyonlar, `form_with`; bağlantı, dosya, sayı, tarih ve metin yardımcıları; önbelleğe alınan parçalar, varyantlar, dile göre şablonlar | `view` |
 | Hotwire, import maps | Frame'leri ve stream'leriyle Turbo, Stimulus, paketleyici istemeyen `importmap`, kurulabilir uygulama (PWA) dosyaları | `view` |
-| Active Job, Solid Queue | Kuyruklar, öncelikler, yeniden denemeler, ileri tarihli ve yinelenen işler, aynı anda çalışanlara sınır, kaldığı yerden süren uzun işler | `jobs` |
+| Active Job, Solid Queue | Kuyruklar, öncelikler, yeniden denemeler, ileri tarihli ve yinelenen işler, aynı anda çalışanlara sınır, kaldığı yerden süren uzun işler, geri çağrılar | `jobs` |
 | Action Mailer | HTML ve metin şablonları, ekler, önizlemeler, araya giren kodlar, SMTP | `mailer` |
 | Action Mailbox | Gelen e-postalar için kurallar; Postmark, SendGrid, Mailgun, Mandrill ya da kendi e-posta sunucunuzdan | `mailbox` |
 | Action Cable, Solid Cable | Kanallar ve kendiliğinden değişen sayfalar; birden çok sunucu arasında da | `cable` |
@@ -93,7 +93,6 @@ Rails'i biliyorsanız, şunlar farklıdır:
 - Şablonlar [Jinja](https://docs.rs/minijinja) diliyle yazılır.
 - Rust'ta bulunmadığı için konsol yoktur. `noolara dbconsole` veritabanını açar,
   `noolara generate task` size özel komutlar yazar.
-- Olmayan ya da henüz olmayan: birincil anahtarı birkaç sütundan oluşan modeller.
 
 ## Kısa bir tur
 

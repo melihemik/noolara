@@ -4,6 +4,7 @@ use crate::app::App;
 use crate::app::databases::PRIMARY;
 use crate::config::Config;
 use crate::error::{Error, Result};
+use crate::record::columns::{self, is_list, split};
 use crate::record::db::{ColumnInfo, Db, Dialect, ForeignKeyInfo};
 use crate::record::{ColumnType, FromValue, Model, Query, Record, Value};
 use crate::security::{password, sha256_hex};
@@ -47,6 +48,8 @@ use std::sync::Arc;
 ///
 /// * Records without a key get one that is made of the label, so that others can refer to it.
 ///   `{{ id("ada") }}` is this key, or `{{ uuid("ada") }}` for tables where keys are UUIDs.
+/// * `product: widget` also stands for several columns, if there is a foreign key in the database
+///   that consists of them.
 /// * `created_at` and `updated_at` are the current time if a record doesn't say anything else.
 /// * The files are templates. They can use `now()`, `today()`, `ago(days=1, hours=2)`,
 ///   `from_now(weeks=1)`, `id(label)` and `uuid(label)`.
@@ -67,12 +70,14 @@ pub struct Fixtures {
 #[derive(Debug, Default)]
 pub(super) struct Tables(HashMap<String, Labels>);
 
-/// The labels of a table in their order, with the keys of the records. Tables without a primary
-/// key of one column have none.
+/// The labels of a table in their order, with the keys of the records, and all else that is known
+/// about them. If a table has no primary key, the keys are NULL.
 #[derive(Debug, Clone, Default)]
 struct Labels {
     path: PathBuf,
     keys: Vec<(String, Value)>,
+    /// Those of a table come after those of the tables that it refers to.
+    rows: Vec<Row>,
 }
 
 impl Labels {
@@ -83,6 +88,18 @@ impl Labels {
         let labels: Vec<&str> = self.keys.iter().map(|(label, _)| label.as_str()).collect();
         Err(Error::msg(format!("{} has no {label:?}, only {}", self.path.display(), labels.join(", "))))
     }
+
+    /// What a record has in several columns.
+    fn values(&self, label: &str, columns: &str) -> Result<Value> {
+        self.key(label)?;
+        let row = self.keys.iter().zip(&self.rows).find(|((known, _), _)| known == label).map(|(_, row)| row);
+        let values = columns::read(columns, |column| value_of(row?, column).cloned());
+        values.ok_or_else(|| Error::msg(format!("{}: nobody knows yet what {label:?} has for {columns}", self.path.display())))
+    }
+}
+
+fn value_of<'r>(row: &'r Row, column: &str) -> Option<&'r Value> {
+    row.iter().find(|(name, _)| name == column).map(|(_, value)| value)
 }
 
 /// The key of a record that is given none: `ActiveRecord::FixtureSet.identify`.
@@ -214,6 +231,7 @@ struct Table {
     path: PathBuf,
     name: String,
     columns: Vec<(ColumnInfo, ColumnType)>,
+    primary_key: Vec<String>,
     foreign_keys: Vec<ForeignKeyInfo>,
     /// The tables behind fields such as `tags`.
     links: HashMap<String, Link>,
@@ -224,9 +242,19 @@ struct Table {
 #[derive(Clone)]
 struct Link {
     table: String,
-    /// The columns for this side and for the other one.
-    columns: [(String, ColumnType); 2],
-    other: String,
+    own: Side,
+    other: Side,
+}
+
+/// What refers to one of the two.
+#[derive(Clone)]
+struct Side {
+    table: String,
+    /// A column of the table in between, or a list of them.
+    columns: String,
+    /// What they are the same as.
+    key: String,
+    ty: ColumnType,
 }
 
 impl Table {
@@ -236,8 +264,8 @@ impl Table {
         if columns.is_empty() {
             return Err(Error::msg(format!("{}: there is no table `{name}`", path.display())));
         }
-        let foreign_keys = db.foreign_keys(&name).await?;
-        let mut table = Table { path, name, columns, foreign_keys, links: HashMap::new(), fixtures };
+        let (primary_key, foreign_keys) = (db.primary_key(&name).await?, db.foreign_keys(&name).await?);
+        let mut table = Table { path, name, columns, primary_key, foreign_keys, links: HashMap::new(), fixtures };
         let mut fields: Vec<&String> = table.fixtures.iter().flat_map(|fixture| fixture.fields.iter().map(|(name, _)| name)).collect();
         fields.sort();
         fields.dedup();
@@ -258,7 +286,18 @@ impl Table {
     }
 
     fn is_known(&self, field: &str) -> bool {
-        [field.to_string(), format!("{field}_id"), format!("{field}_digest")].iter().any(|name| self.column(name).is_some())
+        let names = [field.to_string(), format!("{field}_id"), format!("{field}_digest")];
+        names.iter().any(|name| self.column(name).is_some()) || self.reference(field).is_some()
+    }
+
+    /// The foreign key of several columns that a field such as `product` stands for, unless there is
+    /// one that only consists of `product_id`.
+    fn reference(&self, field: &str) -> Option<&ForeignKeyInfo> {
+        let (table, column) = (pluralize(field), format!("{field}_id"));
+        let is_there = |key: &ForeignKeyInfo| {
+            is_list(&key.column) && key.to_table.strip_suffix(&table).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('_'))
+        };
+        self.foreign_keys.iter().find(|key| is_there(key)).filter(|_| !self.foreign_keys.iter().any(|key| key.column == column))
     }
 
     fn unknown(&self, field: &str) -> Error {
@@ -269,12 +308,14 @@ impl Table {
 
     /// The primary key, if it's one column.
     fn key(&self) -> Option<&(ColumnInfo, ColumnType)> {
-        let mut keys = self.columns.iter().filter(|(column, _)| column.primary_key);
-        keys.next().filter(|_| keys.next().is_none())
+        match &self.primary_key[..] {
+            [only] => self.columns.iter().find(|(column, _)| column.name == *only),
+            _ => None,
+        }
     }
 
     fn labels(&self) -> Result<Labels> {
-        let mut labels = Labels { path: self.path.clone(), keys: Vec::new() };
+        let mut labels = Labels { path: self.path.clone(), ..Default::default() };
         for fixture in &self.fixtures {
             let key = match self.key() {
                 None => Value::Null,
@@ -306,7 +347,7 @@ impl Table {
 
     /// The columns of a record, and what other tables are to say about it.
     fn row(&self, fixture: &Fixture, key: &Value, all: &Tables) -> Result<(Row, Vec<(Link, Row)>)> {
-        let (mut row, mut others) = (Row::new(), Vec::new());
+        let (mut row, mut links) = (Row::new(), Vec::new());
         if let Some((column, _)) = self.key() {
             row.push((column.name.clone(), key.clone()));
         }
@@ -316,6 +357,17 @@ impl Table {
                 continue;
             } else if let Some(ty) = self.column(name) {
                 row.push((name.clone(), self.read(fixture, name, yaml, ty)?));
+            } else if let Some(key) = self.reference(name) {
+                let values = text_of(yaml).map(|label| all.values(&key.to_table, label.trim(), &key.to_column)).transpose();
+                let values = values.map_err(|e| self.problem(fixture, name, e))?.unwrap_or_default();
+                for (column, value) in columns::pairs(&key.column, values)? {
+                    // It can be that of another reference, too, such as the store of both.
+                    let names = [column, column.strip_suffix("_id").unwrap_or(column)];
+                    let is_said = fixture.fields.iter().any(|(field, _)| field != name && names.contains(&field.as_str()));
+                    if !is_said && value_of(&row, column).is_none() {
+                        row.push((column.to_string(), value));
+                    }
+                }
             } else if let Some(ty) = self.column(&reference) {
                 let Some(label) = text_of(yaml) else {
                     row.push((reference, Value::Null));
@@ -343,11 +395,18 @@ impl Table {
                     Yaml::Sequence(items) => items.iter().filter_map(text_of).collect(),
                     other => text_of(other).unwrap_or_default().split(',').map(|label| label.trim().to_string()).collect(),
                 };
-                let [(own, _), (other, ty)] = &link.columns;
                 for label in labels.iter().filter(|label| !label.is_empty()) {
-                    let other_key = all.key(&link.other, label, ty).map_err(|e| self.problem(fixture, name, e))?;
-                    others.push((link.clone(), vec![(own.clone(), key.clone()), (other.clone(), other_key)]));
+                    let Side { table, columns, key, ty } = &link.other;
+                    let key = if is_list(columns) { all.values(table, label, key) } else { all.key(table, label, ty) };
+                    links.push((link, key.map_err(|e| self.problem(fixture, name, e))?));
                 }
+            }
+        }
+        // A part of the key can be made of the label, too, but none that refers to something.
+        for (name, ty) in self.primary_key.iter().filter_map(|name| Some((name, self.column(name)?))) {
+            let is_reference = self.foreign_keys.iter().any(|key| split(&key.column).contains(&name.as_str()));
+            if value_of(&row, name).is_none() && !is_reference {
+                row.push((name.clone(), identify_as(&fixture.label, ty)));
             }
         }
         for name in ["created_at", "created_on", "updated_at", "updated_on"] {
@@ -355,7 +414,30 @@ impl Table {
                 row.push((name.to_string(), ty.cast(now().into())?));
             }
         }
+        let mut others = Vec::new();
+        for (link, other) in links {
+            let own = if is_list(&link.own.columns) {
+                columns::read(&link.own.key, |column| value_of(&row, column).cloned())
+            } else {
+                Some(key.clone())
+            };
+            let mut connection = Row::new();
+            for (column, value) in
+                columns::pairs(&link.own.columns, own.unwrap_or_default())?.into_iter().chain(columns::pairs(&link.other.columns, other)?)
+            {
+                if value_of(&connection, column).is_none() {
+                    connection.push((column.to_string(), value));
+                }
+            }
+            others.push((link.clone(), connection));
+        }
         Ok((row, others))
+    }
+
+    /// The primary key of a row that is complete.
+    fn key_of(&self, row: &Row) -> Value {
+        let values = self.primary_key.iter().map(|column| value_of(row, column).cloned().unwrap_or_default());
+        Value::Tuple(values.collect())
     }
 }
 
@@ -378,12 +460,24 @@ impl Link {
             names.sort();
             let name = names.join("_");
             let types = typed_columns(db, &name).await?;
-            let column = |table: &str| {
-                let name = format!("{}_id", singularize(&table[prefix.len()..]));
-                types.iter().find(|(column, _)| column.name == name).map(|(column, ty)| (column.name.clone(), ty.clone()))
+            if types.is_empty() {
+                continue;
+            }
+            let keys = db.foreign_keys(&name).await?;
+            let side = |table: &str| {
+                let usual = format!("{}_id", singularize(&table[prefix.len()..]));
+                let ty = |name: &str| types.iter().find(|(column, _)| column.name == name).map(|(_, ty)| ty.clone());
+                let (columns, key, ty) = match ty(&usual) {
+                    Some(ty) => (usual, "id".to_string(), ty),
+                    None => {
+                        let key = keys.iter().find(|key| key.to_table == table)?;
+                        (key.column.clone(), key.to_column.clone(), ty(split(&key.column)[0])?)
+                    }
+                };
+                Some(Side { table: table.to_string(), columns, key, ty })
             };
-            if let Some(columns) = column(table).zip(column(&other)) {
-                return Ok(Some(Link { table: name, columns: columns.into(), other }));
+            if let Some((own, other)) = side(table).zip(side(&other)) {
+                return Ok(Some(Link { table: name, own, other }));
             }
         }
         Ok(None)
@@ -420,8 +514,10 @@ impl<'a> Plan<'a> {
         let table = &tables[index];
         let comes_later = |name: &str| tables[index..].iter().any(|table| table.name == name);
         let is_optional = |name: &str| table.columns.iter().any(|(column, _)| column.name == name && column.null);
-        let references = table.foreign_keys.iter().filter(|key| comes_later(&key.to_table) && is_optional(&key.column));
-        let late = references.map(|key| key.column.clone()).collect();
+        let references = table.foreign_keys.iter().filter(|key| comes_later(&key.to_table));
+        // Without one of its columns, a reference is none.
+        let late = references.filter_map(|key| split(&key.column).into_iter().find(|column| is_optional(column)));
+        let late = late.map(String::from).collect();
         let (mut rows, mut links) = (Vec::with_capacity(table.fixtures.len()), Vec::new());
         for (fixture, (_, key)) in table.fixtures.iter().zip(&all.0[&table.name].keys) {
             let (row, others) = table.row(fixture, key, all)?;
@@ -450,12 +546,14 @@ impl<'a> Plan<'a> {
     }
 
     async fn add_references(&self, db: &Db) -> Result<()> {
-        let Some((key, _)) = self.table.key() else { return Ok(()) };
-        for row in &self.rows {
+        for row in self.rows.iter().filter(|_| !self.table.primary_key.is_empty()) {
             let late = row.iter().filter(|(name, value)| !value.is_null() && self.late.contains(name));
             let changes: Vec<(&str, Value)> = late.map(|(name, value)| (name.as_str(), value.clone())).collect();
-            if let Some((_, value)) = row.iter().find(|(name, _)| *name == key.name).filter(|_| !changes.is_empty()) {
-                Query::<()>::table(&self.table.name).where_eq(&key.name, value.clone()).update_all(db, &changes).await?;
+            if !changes.is_empty() {
+                let columns = self.table.primary_key.iter();
+                let this = Query::<()>::table(&self.table.name);
+                let this = columns.fold(this, |this, column| this.where_eq(column, value_of(row, column).cloned().unwrap_or_default()));
+                this.update_all(db, &changes).await?;
             }
         }
         Ok(())
@@ -475,10 +573,16 @@ async fn replace(db: Db, files: Vec<File>) -> Result<Tables> {
         tables.push(Table::find(&db, file).await?);
     }
     let tables = parents_first(tables);
-    let all = Tables(tables.iter().map(|table| Ok((table.name.clone(), table.labels()?))).collect::<Result<_>>()?);
+    let mut all = Tables(tables.iter().map(|table| Ok((table.name.clone(), table.labels()?))).collect::<Result<_>>()?);
     let (mut plans, mut links) = (Vec::with_capacity(tables.len()), Vec::new());
     for index in 0..tables.len() {
         let (plan, others) = Plan::of(&tables, index, &all)?;
+        if let Some(labels) = all.0.get_mut(&plan.table.name) {
+            if plan.table.primary_key.len() > 1 {
+                labels.keys.iter_mut().zip(&plan.rows).for_each(|((_, key), row)| *key = plan.table.key_of(row));
+            }
+            labels.rows.clone_from(&plan.rows);
+        }
         plans.push(plan);
         links.extend(others);
     }
@@ -541,6 +645,11 @@ impl Tables {
     fn key(&self, table: &str, label: &str, ty: &ColumnType) -> Result<Value> {
         self.0.get(table).map_or_else(|| Ok(identify_as(label, ty)), |labels| labels.key(label).cloned())
     }
+
+    /// What it has in the columns that others refer to it by.
+    fn values(&self, table: &str, label: &str, columns: &str) -> Result<Value> {
+        self.0.get(table).ok_or_else(|| Error::msg(format!("there are no fixtures for `{table}`")))?.values(label, columns)
+    }
 }
 
 impl Fixtures {
@@ -591,7 +700,8 @@ impl Fixtures {
     /// The key of a record: `fixtures.id::<Post>("first")?`.
     pub fn id<M: Model>(&self, label: &str) -> Result<M::Key> {
         let (_, labels) = self.labels(M::table_name())?;
-        M::Key::from_value(labels.key(label)?.clone())
+        let is_whole = !is_list(M::primary_key());
+        M::Key::from_value(if is_whole { labels.key(label)?.clone() } else { labels.values(label, M::primary_key())? })
     }
 
     /// The record, as it's in the database now: `fixtures.find::<Post>(&db, "first").await?`.

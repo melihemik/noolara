@@ -1,9 +1,9 @@
 //! Text: shortening, highlighting, cleaning, and names in all their forms.
 
 use super::super::engine::RenderState;
+use super::super::json::as_json;
 use super::super::tags::{Attributes, element, html_of, is_html, is_nothing, markup_of, safe, text_of};
 use super::functions_and_filters;
-use crate::rich_text::as_json;
 use crate::support::html::escape_once;
 use crate::support::{self, Sanitizer, StringExt, escape_html};
 use minijinja::filters::tojson;

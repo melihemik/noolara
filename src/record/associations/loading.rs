@@ -5,11 +5,12 @@ use super::polymorphic::{AnyModel, AnyRecord, Variant, names, variant};
 use super::{Association, AssociationKind, Link, Target, Through};
 use crate::error::{Error, Result};
 use crate::record::BoxFuture;
+use crate::record::columns::{is_list, pairs, qualified, read, split};
 use crate::record::db::Db;
 use crate::record::key::LookupKey;
 use crate::record::model::{Model, ModelSchema};
 use crate::record::persistence::Record;
-use crate::record::query::{Condition, Join, JoinValue, KeyColumn, Owner, Query};
+use crate::record::query::{Condition, Join, JoinValue, KeyColumn, Owner, Query, paired};
 use crate::record::value::Value;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -25,7 +26,7 @@ pub(super) fn association<O: ModelSchema>(name: &str) -> &'static Association {
 /// How to get from an owner to its associated records.
 struct Path {
     joins: Vec<Join>,
-    /// The column of the first table that equals the owner's key.
+    /// The column of the first table that equals the owner's key, or those of a key of several.
     owner_column: String,
     /// Give a key the type of this column.
     cast: fn(&str, Value) -> Result<Value>,
@@ -38,47 +39,53 @@ struct Path {
     owner: Option<Owner>,
 }
 
-fn qualified(table: &str, column: &str) -> String {
-    format!("{table}.{column}")
-}
-
 fn inner_join(table: &str, on: Vec<(String, JoinValue)>) -> Vec<Join> {
     vec![Join::Table { left: false, table: table.to_string(), alias: None, on }]
 }
 
 impl Path {
     fn of<O: ModelSchema>(association: &Association) -> Result<Path, String> {
-        let target = association.target()?;
+        let (owner, target) = (Target::of::<O>(), association.target()?);
         let (target_table, primary_key) = ((target.table)(), (target.primary_key)());
+        // The columns of a table in between that refer to another one.
+        let same = |table: &str, model: Option<Target>, key: &str, others: &str| -> Result<Vec<_>, String> {
+            let same = |(own, other)| match model {
+                Some(model) => KeyColumn::new(table, own, model).equals(KeyColumn::new(target_table, other, target)),
+                None => (qualified(table, own), JoinValue::Column(qualified(target_table, other))),
+            };
+            Ok(paired(key, others)?.into_iter().map(same).collect())
+        };
         match &association.through {
-            None => Ok(Self::direct(association, target)),
-            Some(Through::Table { table, target_key: key }) => Ok(Path {
-                joins: inner_join(table, vec![(qualified(table, key), JoinValue::Column(qualified(target_table, primary_key)))]),
-                owner_column: qualified(table, &association.foreign_key),
-                cast: |_, key| Ok(key),
-                owner_attribute: None,
-                owner_type: None,
-                conditions: Vec::new(),
-                owner: Some(Owner::Link(Box::new(Link {
-                    table: table.clone(),
-                    owner_column: association.foreign_key.clone(),
-                    owner_key: Value::Null,
-                    target_column: key.clone(),
-                    values: Vec::new(),
-                    target: None,
-                }))),
-            }),
+            None => Self::direct(association, owner, target),
+            Some(Through::Table { table, target_key: key }) if paired(&association.foreign_key, (owner.primary_key)()).is_ok() => {
+                Ok(Path {
+                    joins: inner_join(table, same(table, None, key, primary_key)?),
+                    owner_column: qualified(table, &association.foreign_key),
+                    cast: |_, key| Ok(key),
+                    owner_attribute: None,
+                    owner_type: None,
+                    conditions: Vec::new(),
+                    owner: Some(Owner::Link(Box::new(Link {
+                        table: table.clone(),
+                        owner_column: association.foreign_key.clone(),
+                        owner_key: Value::Null,
+                        target_column: key.clone(),
+                        values: Vec::new(),
+                        target: None,
+                    }))),
+                })
+            }
+            Some(Through::Table { table, .. }) => Err(association.key_mismatch(table, owner)),
             Some(Through::Association { .. }) => {
                 let (via, source) = association.through_parts(O::associations())?;
                 let middle = via.target()?;
                 let hop = (middle.table)();
-                let mut path = Path { owner: None, ..Self::direct(via, middle) };
+                let mut path = Path { owner: None, ..Self::direct(via, owner, middle)? };
                 if source.kind == AssociationKind::BelongsTo {
                     let source_type = source.type_column.as_ref().map(|column| (column.clone(), Value::from((target.model)())));
                     let on_type = source_type.iter().map(|(column, model)| (qualified(hop, column), JoinValue::Value(model.clone())));
-                    let foreign_key = KeyColumn::new(hop, &source.foreign_key, middle);
-                    let on_key = foreign_key.equals(KeyColumn::new(target_table, primary_key, target));
-                    path.joins = inner_join(hop, std::iter::once(on_key).chain(on_type).collect());
+                    let on_key = same(hop, Some(middle), &source.foreign_key, primary_key)?;
+                    path.joins = inner_join(hop, on_key.into_iter().chain(on_type).collect());
                     if via.kind != AssociationKind::BelongsTo {
                         let via_type = via.type_column.as_ref().map(|column| (column.clone(), Value::from(via.owner)));
                         path.owner = Some(Owner::Link(Box::new(Link {
@@ -91,8 +98,7 @@ impl Path {
                         })));
                     }
                 } else {
-                    let hop_key = KeyColumn::new(hop, (middle.primary_key)(), middle);
-                    path.joins = inner_join(hop, vec![hop_key.equals(KeyColumn::new(target_table, &source.foreign_key, target))]);
+                    path.joins = inner_join(hop, same(hop, Some(middle), (middle.primary_key)(), &source.foreign_key)?);
                     if let Some(column) = &source.type_column {
                         path.conditions.push((qualified(target_table, column), Value::from(source.owner)));
                     }
@@ -102,10 +108,11 @@ impl Path {
         }
     }
 
-    fn direct(association: &Association, target: Target) -> Path {
+    fn direct(association: &Association, owner: Target, target: Target) -> Result<Path, String> {
         let (table, foreign_key, type_column) = ((target.table)(), &association.foreign_key, &association.type_column);
         if association.kind == AssociationKind::BelongsTo {
-            return Path {
+            association.check_key(owner, target)?;
+            return Ok(Path {
                 joins: Vec::new(),
                 owner_column: qualified(table, (target.primary_key)()),
                 cast: target.cast,
@@ -113,17 +120,18 @@ impl Path {
                 owner_type: type_column.clone().map(|column| (column, (target.model)())),
                 conditions: Vec::new(),
                 owner: None,
-            };
+            });
         }
-        Path {
+        association.check_key(target, owner)?;
+        Ok(Path {
             joins: Vec::new(),
             owner_column: qualified(table, foreign_key),
             cast: target.cast,
             owner_attribute: None,
             owner_type: None,
             conditions: type_column.iter().map(|column| (qualified(table, column), Value::from(association.owner))).collect(),
-            owner: Some(Owner::Columns(std::iter::once(foreign_key).chain(type_column).cloned().collect())),
-        }
+            owner: Some(Owner::Columns(split(foreign_key).into_iter().map(String::from).chain(type_column.clone()).collect())),
+        })
     }
 
     fn owner_key<O: ModelSchema>(&self, owner: &O) -> Value {
@@ -141,8 +149,9 @@ impl Path {
     /// What the column has for a key: a text if it has those of several models. `None` if this can't
     /// be one of its keys.
     fn in_column(&self, key: Value) -> Option<Value> {
-        let column = self.owner_column.rsplit('.').next().unwrap_or_default();
-        (self.cast)(column, key).ok()
+        let cast = |(column, value): (&str, Value)| (self.cast)(column.rsplit('.').next().unwrap_or_default(), value).ok();
+        let mut parts: Vec<Value> = pairs(&self.owner_column, key).ok()?.into_iter().map(cast).collect::<Option<_>>()?;
+        if is_list(&self.owner_column) { Some(Value::Tuple(parts)) } else { parts.pop() }
     }
 
     fn query<T: Model>(&self, scope: Scope<T>) -> Query<T> {
@@ -177,9 +186,9 @@ pub fn related<O: ModelSchema, T: Model>(owner: &O, name: &str, scope: Scope<T>)
         Owner::Link(link) => Owner::Link(Box::new(Link { owner_key: key.clone(), ..*link })),
         columns => columns,
     });
-    query.relation.conditions.push(match path.in_column(key) {
-        Some(value) => Condition::Compare { column: path.owner_column, op: "=", value },
-        None => Condition::Never,
+    query.relation.conditions.extend(match path.in_column(key) {
+        Some(value) => Condition::equal(path.owner_column, value),
+        None => vec![Condition::Never],
     });
     query
 }
@@ -194,9 +203,9 @@ pub struct Reference {
 }
 
 impl Reference {
-    pub(super) fn read(type_column: Option<&str>, foreign_key: &str, read: impl Fn(&str) -> Option<Value>) -> Reference {
-        let model = type_column.map(|column| read(column).filter(|name| !name.is_null()).map(|name| name.to_string()).unwrap_or_default());
-        Reference { model, key: read(foreign_key).unwrap_or_default() }
+    pub(super) fn read(type_column: Option<&str>, foreign_key: &str, value: impl Fn(&str) -> Option<Value>) -> Reference {
+        let model = type_column.map(|column| value(column).filter(|name| !name.is_null()).map(|name| name.to_string()).unwrap_or_default());
+        Reference { model, key: read(foreign_key, value).unwrap_or_default() }
     }
 
     pub(super) fn of<O: ModelSchema>(owner: &O, association: &Association) -> Reference {
@@ -205,12 +214,16 @@ impl Reference {
 
     /// Whether nobody has been chosen yet: `user_id: i64` is zero until then.
     pub(super) fn is_unset(&self) -> bool {
-        match &self.key {
-            Value::Null | Value::Int(0) => true,
-            Value::Text(key) => key.is_empty(),
-            Value::Uuid(key) => key.is_nil(),
-            _ => false,
+        fn is_unset(key: &Value) -> bool {
+            match key {
+                Value::Null | Value::Int(0) => true,
+                Value::Text(key) => key.is_empty(),
+                Value::Uuid(key) => key.is_nil(),
+                Value::Tuple(parts) => parts.iter().any(is_unset),
+                _ => false,
+            }
         }
+        is_unset(&self.key)
     }
 
     /// Whether this record is the parent.
