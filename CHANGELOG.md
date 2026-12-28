@@ -85,6 +85,18 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
 - In development templates, styles and now translations show changes at once.
 - Fixed: pages stayed in memory after they were rendered.
 
+### Engines
+
+- **New:** a part of an application can come from another crate: `r.mount("/shop", shop::engine())`.
+  An engine brings its routes, controllers, models, migrations, templates, styles, scripts,
+  translations, jobs and seeds along. Its links, partials and texts are its own without saying so,
+  and `main_app.root_path()` leads out of it.
+- The application has the last word: a template, style or translation of the same name takes the
+  place of that of the engine.
+- `#[model(namespace = "shop")]` puts a model and its table (`shop_products`) into a part of the
+  application, with or without an engine.
+- `noolara::files!()` puts the files of an engine into programs that are built for production.
+
 ### Jobs
 
 - Priorities, queues, limits for jobs of a kind, recurring jobs (`every monday at 9:30`), jobs that go

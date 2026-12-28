@@ -1,10 +1,9 @@
 //! What an app can say, in all of its languages.
 
 use super::I18n;
+use crate::app::{Content, Root};
 use crate::config::Config;
 use crate::error::{Error, Result};
-use std::fs::Metadata;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 use std::time::SystemTime;
 
@@ -13,12 +12,26 @@ pub(crate) type Setup = Box<dyn Fn(&mut I18n) + Send + Sync>;
 
 /// The translations of an app. With `views.reload`, they change with the files in `config/locales`.
 pub(crate) struct Translations {
-    dir: PathBuf,
+    /// Those of the app come last, so that they can say something else than those of engines.
+    sources: Vec<Source>,
     reload: bool,
     default_locale: String,
     available_locales: Vec<String>,
-    setup: Vec<Setup>,
     latest: RwLock<Latest>,
+}
+
+/// The files and closures of the app, or of an engine.
+struct Source {
+    root: Root,
+    setup: Vec<Setup>,
+}
+
+impl Source {
+    /// Its files, to see whether they have changed.
+    fn files(&self) -> Vec<File> {
+        let file = |name: String| self.root.find(&name).map(|content| (name, size_of(&content), content.modified()));
+        self.root.list().into_iter().filter_map(file).collect()
+    }
 }
 
 /// What was in the files when they were read.
@@ -30,22 +43,34 @@ struct Latest {
 }
 
 /// A file, its size, and when it was changed.
-type File = (PathBuf, u64, Option<SystemTime>);
+type File = (String, u64, Option<SystemTime>);
+
+fn size_of(content: &Content) -> u64 {
+    match content {
+        Content::File(path) => path.metadata().map_or(0, |metadata| metadata.len()),
+        Content::BuiltIn(content) => content.len() as u64,
+    }
+}
 
 impl Translations {
-    pub fn new(config: &Config, setup: Vec<Setup>) -> Result<Self> {
+    /// Translations from these directories, each with closures that add others. The last one has the
+    /// last word.
+    pub fn new(config: &Config, sources: Vec<(Root, Vec<Setup>)>) -> Result<Self> {
         let latest = Latest { i18n: Arc::new(I18n::new(&config.i18n.default_locale)), files: Vec::new(), mistake: None };
         let mut translations = Translations {
-            dir: config.path("config/locales"),
+            sources: sources.into_iter().map(|(root, setup)| Source { root, setup }).collect(),
             reload: config.views.reload,
             default_locale: config.i18n.default_locale.clone(),
             available_locales: config.i18n.available_locales.clone(),
-            setup,
             latest: RwLock::new(latest),
         };
-        let latest = Latest { files: files_in(&translations.dir), i18n: Arc::new(translations.read()?), mistake: None };
+        let latest = Latest { files: translations.files(), i18n: Arc::new(translations.read()?), mistake: None };
         translations.latest = RwLock::new(latest);
         Ok(translations)
+    }
+
+    fn files(&self) -> Vec<File> {
+        self.sources.iter().flat_map(Source::files).collect()
     }
 
     /// The translations as they are now.
@@ -63,7 +88,7 @@ impl Translations {
         if !self.reload {
             return Ok(());
         }
-        let files = files_in(&self.dir);
+        let files = self.files();
         if self.latest().files != files {
             let read = self.read();
             let mut latest = self.latest.write().unwrap_or_else(PoisonError::into_inner);
@@ -86,33 +111,18 @@ impl Translations {
     fn read(&self) -> Result<I18n> {
         let mut i18n = I18n::new(&self.default_locale);
         i18n.set_available_locales(self.available_locales.clone());
-        i18n.load_dir(&self.dir)?;
-        for setup in &self.setup {
-            setup(&mut i18n);
+        for source in &self.sources {
+            i18n.load(&source.root)?;
+            source.setup.iter().for_each(|setup| setup(&mut i18n));
         }
         Ok(i18n)
     }
 }
 
-/// All files in a directory and the ones in it.
-fn files_in(dir: &Path) -> Vec<File> {
-    let mut files = Vec::new();
-    for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()) {
-        match path.metadata() {
-            Ok(metadata) if metadata.is_dir() => files.extend(files_in(&path)),
-            metadata => {
-                let (size, time) = (metadata.as_ref().map_or(0, Metadata::len), metadata.and_then(|metadata| metadata.modified()).ok());
-                files.push((path, size, time));
-            }
-        }
-    }
-    files.sort();
-    files
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::Files;
     use crate::config::Environment;
 
     #[test]
@@ -127,7 +137,7 @@ mod tests {
             let mut config = Config::defaults(env);
             config.root = dir.path().into();
             let setup: Setup = Box::new(|i18n| i18n.add_translations("en", serde_json::json!({ "own": "always there" })));
-            Translations::new(&config, vec![setup])
+            Translations::new(&config, vec![(Root::Dir(config.path("config/locales")), vec![setup])])
         };
         let say = |translations: &Translations, key: &str| translations.get().t("en", key, &[]);
 
@@ -157,5 +167,24 @@ mod tests {
 
         in_production.refresh().unwrap();
         assert_eq!(say(&in_production, "hello"), "Hi");
+    }
+
+    #[test]
+    fn those_of_engines_come_first() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("config/locales")).unwrap();
+        std::fs::write(dir.path().join("config/locales/en.yml"), "en:\n  b: app file\n  c: app file\n  d: app file\n").unwrap();
+        let mut config = Config::defaults(Environment::Development);
+        config.root = dir.path().into();
+        let setup = |keys: &'static [&'static str], text: &'static str| -> Setup {
+            Box::new(move |i18n| keys.iter().for_each(|key| i18n.add_translations("en", serde_json::json!({ *key: text }))))
+        };
+        let files = Files::embedded(&[("config/locales/en.yml", b"en:\n  a: engine file\n  b: engine file\n")]);
+        let engine = (files.root("config/locales"), vec![setup(&["c"], "engine code")]);
+        let own = (Root::Dir(config.path("config/locales")), vec![setup(&["d"], "app code")]);
+        let translations = Translations::new(&config, vec![engine, own]).unwrap();
+        translations.refresh().unwrap();
+        let all = ["a", "b", "c", "d"].map(|key| translations.get().t("en", key, &[]));
+        assert_eq!(all, ["engine file", "app file", "app file", "app code"]);
     }
 }

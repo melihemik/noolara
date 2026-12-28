@@ -76,6 +76,7 @@ bulacağınızı kendi README'si anlatır.
 | Active Storage | Kayıtların diskteki ya da S3'teki dosyaları, yansılar, resimlerin küçük halleri, PDF ve video önizlemeleri, doğrudan yükleme | `storage` |
 | Action Text | Trix düzenleyicisiyle yazılan biçimli metinler; içlerinde resimler, dosyalar ve kayıtlar | `rich_text` |
 | `Rails.cache`, Solid Cache | Bellekte, dosyalarda ya da veritabanında; `fetch` ve son kullanma süresiyle | `cache` |
+| Engine'ler | Uygulamanın başka crate'lerden gelen bölümleri; rotaları, modelleri, migration'ları, şablonları, stilleri, betikleri, çevirileri ve işleriyle | `app::engine` |
 | Active Support | Çekimler, süreler, saat dilimleri, isteğe özel değerler, olaylar (`ActiveSupport::Notifications`), hata bildirimi | `support`, `monitoring` |
 | I18n | Çeviriler, çoğullar, dile göre tarih ve sayılar; Türkçe ve İngilizce hazır gelir | `i18n` |
 | Güvenlik | Sahte isteklere karşı koruma (CSRF), içerik güvenliği politikası, izinli alan adları, imzalı ve şifreli iletiler, Argon2 ile parolalar | `security` |
@@ -92,7 +93,7 @@ Rails'i biliyorsanız, şunlar farklıdır:
 - Şablonlar [Jinja](https://docs.rs/minijinja) diliyle yazılır.
 - Rust'ta bulunmadığı için konsol yoktur. `noolara dbconsole` veritabanını açar,
   `noolara generate task` size özel komutlar yazar.
-- Olmayan ya da henüz olmayan: engine'ler.
+- Olmayan ya da henüz olmayan: birincil anahtarı birkaç sütundan oluşan modeller.
 
 ## Kısa bir tur
 

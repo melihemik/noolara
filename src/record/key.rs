@@ -211,7 +211,8 @@ impl<K: Hash> Hash for Id<K> {
 }
 impl<K: Serialize> Serialize for Id<K> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        crate::view::report_key::<S>(self.history.param.as_ref(), &self.history.refused);
+        let History { param, namespace, refused, .. } = &self.history;
+        crate::view::report_key::<S>(param.as_ref(), *namespace, refused);
         self.key.serialize(serializer)
     }
 }
@@ -246,6 +247,8 @@ pub struct History {
     presence: Arc<AtomicU8>,
     /// How the stored record appears in URLs, if that isn't just its key.
     param: Option<Arc<str>>,
+    /// That of the model.
+    namespace: Option<&'static str>,
     refused: Vec<Refused>,
 }
 
@@ -326,8 +329,9 @@ impl History {
         Arc::make_mut(stored).set(column, value);
     }
 
-    pub(crate) fn set_param(&mut self, param: Option<String>) {
+    pub(crate) fn set_param(&mut self, param: Option<String>, namespace: Option<&'static str>) {
         self.param = param.map(Arc::from);
+        self.namespace = namespace;
     }
 
     pub(crate) fn refused(&self) -> &[Refused] {

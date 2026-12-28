@@ -5,17 +5,18 @@ use super::super::tags::{Attributes, block, element, error, hidden_input, html_o
 use super::super::value::{Struct, Unloaded};
 use crate::app::App;
 use crate::http::url;
-use crate::routing::PathArgs;
+use crate::routing::{MAIN_APP, PathArgs};
 use crate::storage::FileValue;
-use minijinja::value::{Kwargs, Rest, Value, ValueKind, from_args};
-use minijinja::{Environment, Error, State};
+use minijinja::value::{Kwargs, Object, ObjectRepr, Rest, Value, ValueKind, from_args};
+use minijinja::{Environment, Error, ErrorKind, State};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// What stays as it is in `mailto:` links.
 const ENCODED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~').remove(b'@').remove(b',').remove(b'+');
 
-pub(super) fn register(env: &mut Environment<'static>, services: &Arc<Services>) {
+pub(super) fn register(env: &mut Environment<'static>) {
     env.add_function("url_for", url_for);
     env.add_function("back_url", back_url);
     env.add_function("current_page", current_page);
@@ -37,15 +38,40 @@ pub(super) fn register(env: &mut Environment<'static>, services: &Arc<Services>)
         kwargs.assert_all_used()?;
         direct_uploads_url(&*RenderState::of(state)?, service.as_deref())
     });
+}
 
-    // post_path(post), posts_url(page=2)
-    for name in services.routes.names() {
+/// `post_path(post)`, `posts_url(page=2)`. An engine and the app can have some of the same name.
+pub(super) fn register_routes(env: &mut Environment<'static>, services: &Services) {
+    let names = services.routes.names();
+    let names: BTreeSet<&str> = names.iter().map(|name| name.rsplit('.').next().unwrap_or(name)).collect();
+    for name in names {
         for (suffix, is_url) in [("path", false), ("url", true)] {
-            let route = name.clone();
+            let route = name.to_string();
             env.add_function(format!("{name}_{suffix}"), move |state: &State, args: Rest<Value>| {
                 route_helper(state, &route, is_url, &args)
             });
         }
+    }
+    let engines = services.routes.mounts().iter().map(|mount| mount.name.as_str());
+    for name in engines.chain([MAIN_APP]) {
+        env.add_global(name.to_string(), Value::from_object(Place(name.to_string())));
+    }
+}
+
+/// Where the names of routes belong to: `shop.product_path(product)` is in the engine that is
+/// mounted as `shop`, and `main_app.root_path()` in the app.
+#[derive(Debug)]
+struct Place(String);
+
+impl Object for Place {
+    fn repr(self: &Arc<Self>) -> ObjectRepr {
+        ObjectRepr::Plain
+    }
+
+    fn call_method(self: &Arc<Self>, state: &State<'_, '_>, method: &str, args: &[Value]) -> Result<Value, Error> {
+        let helper = [("_path", false), ("_url", true)].into_iter().find_map(|(end, is_url)| Some((method.strip_suffix(end)?, is_url)));
+        let (route, is_url) = helper.ok_or_else(|| Error::from(ErrorKind::UnknownMethod))?;
+        route_helper(state, &format!("{}.{route}", self.0), is_url, args).map(Value::from)
     }
 }
 
@@ -92,9 +118,13 @@ fn flatten(name: &str, value: &Value, named: &mut Vec<(String, String)>) -> Resu
     Ok(())
 }
 
-fn build(page: &RenderState, route: &str, positional: Vec<String>, named: Vec<(String, String)>) -> Result<String, Error> {
+/// The path of a route in the engine that this template or this record is from, or of the app.
+fn build(state: &State, record: Option<&Struct>, route: &str, args: PathArgs) -> Result<String, Error> {
+    let page = RenderState::of(state)?;
     let defaults = page.request.as_ref().map(|c| c.path_defaults()).unwrap_or_default();
-    page.services.routes.build_path(route, &PathArgs { positional, named, defaults }).map_err(|e| error(e.to_string()))
+    let of_record = record.and_then(|record| page.mount_called(record.namespace?));
+    let mount = of_record.or_else(|| page.mount_of(state.name()));
+    page.services.routes.build_path_in(mount, route, &PathArgs { defaults, ..args }).map_err(|e| error(e.to_string()))
 }
 
 fn route_helper(state: &State, route: &str, is_url: bool, args: &[Value]) -> Result<String, Error> {
@@ -103,38 +133,44 @@ fn route_helper(state: &State, route: &str, is_url: bool, args: &[Value]) -> Res
     for name in kwargs.args() {
         flatten(name, &kwargs.get::<Value>(name)?, &mut named)?;
     }
+    let positional = positional.iter().map(param_of).collect::<Result<_, _>>()?;
+    let path = build(state, None, route, PathArgs { positional, named, ..Default::default() })?;
     let page = RenderState::of(state)?;
-    let path = build(&page, route, positional.iter().map(param_of).collect::<Result<_, _>>()?, named)?;
     Ok(if is_url { page.absolute(path) } else { page.reachable(path) })
 }
 
 /// Where something is: a URL is itself, a record has a route of its own, and `["admin", post]`
 /// or `[post, "comments"]` has the one that is made up of these names (`url_for`,
-/// `polymorphic_path`).
-pub(super) fn url_of(page: &RenderState, target: &Value) -> Result<String, Error> {
+/// `polymorphic_path`). `[shop, product]` is in the engine `shop`.
+pub(super) fn url_of(state: &State, target: &Value) -> Result<String, Error> {
     Unloaded::check(target)?;
+    let page = RenderState::of(state)?;
     if let Some(record) = Struct::of(target) {
-        return url_of_all(page, &[Value::from_dyn_object(record)]);
+        return url_of_all(state, &[Value::from_dyn_object(record)]);
     }
     if let Some(file) = FileValue::of(target) {
         return file.url().map(|url| page.reachable(url)).map_err(|e| error(e.to_string()));
     }
     match target.kind() {
-        ValueKind::Seq | ValueKind::Iterable => url_of_all(page, &target.try_iter()?.collect::<Vec<_>>()),
+        _ if target.downcast_object_ref::<Place>().is_some() => url_of_all(state, std::slice::from_ref(target)),
+        ValueKind::Seq | ValueKind::Iterable => url_of_all(state, &target.try_iter()?.collect::<Vec<_>>()),
         ValueKind::Undefined | ValueKind::None => Err(error("the URL is missing")),
         ValueKind::Map => Err(error(format!("only records and files have a URL of their own, not {target}"))),
         _ => Ok(page.reachable(target.to_string())),
     }
 }
 
-fn url_of_all(page: &RenderState, parts: &[Value]) -> Result<String, Error> {
-    let mut names = Vec::new();
-    let mut args = Vec::new();
+fn url_of_all(state: &State, parts: &[Value]) -> Result<String, Error> {
+    let place = parts.first().and_then(|first| first.downcast_object_ref::<Place>());
+    let parts = if place.is_some() { &parts[1..] } else { parts };
+    let (mut names, mut positional) = (Vec::new(), Vec::new());
+    let mut first = None;
     for (i, part) in parts.iter().enumerate() {
         match Struct::of(part) {
             Some(record) if record.id().is_some() => {
                 names.push(record.model());
-                args.push(record.param().unwrap_or_default());
+                positional.push(record.param().unwrap_or_default());
+                first.get_or_insert(record);
             }
             Some(record) if i + 1 == parts.len() => {
                 let (one, all) = (record.model(), record.plural());
@@ -144,16 +180,21 @@ fn url_of_all(page: &RenderState, parts: &[Value]) -> Result<String, Error> {
             None => names.push(text_of(part)),
         }
     }
-    build(page, &names.join("_"), args, Vec::new()).map(|path| page.reachable(path))
+    let name = match place {
+        Some(Place(place)) if names.is_empty() => format!("{place}.root"),
+        Some(Place(place)) => format!("{place}.{}", names.join("_")),
+        None => names.join("_"),
+    };
+    let path = build(state, first.as_deref(), &name, PathArgs { positional, ..Default::default() })?;
+    Ok(RenderState::of(state)?.reachable(path))
 }
 
 /// `url_for(post)`, `url_for(["admin", post], only_path=false)`
 fn url_for(state: &State, target: Value, kwargs: Kwargs) -> Result<String, Error> {
-    let page = RenderState::of(state)?;
-    let url = url_of(&page, &target)?;
+    let url = url_of(state, &target)?;
     let only_path = kwargs.get::<Option<bool>>("only_path")?.unwrap_or(true);
     kwargs.assert_all_used()?;
-    Ok(if only_path { url } else { page.absolute(url) })
+    Ok(if only_path { url } else { RenderState::of(state)?.absolute(url) })
 }
 
 /// The page that the visitor comes from, if it is one of this site: `link_to("Back", back_url())`.
@@ -168,7 +209,7 @@ fn current_page(state: &State, target: Value) -> Result<bool, Error> {
     let page = RenderState::of(state)?;
     let Some(c) = &page.request else { return Ok(false) };
     let request = c.request();
-    let target = url_of(&page, &target)?;
+    let target = url_of(state, &target)?;
     let target = target.strip_prefix(&page.base_url).unwrap_or(&target);
     let target = target.split('#').next().unwrap_or_default();
     let current = if target.contains('?') { request.fullpath() } else { request.path.clone() };
@@ -193,7 +234,7 @@ fn text_and_target(state: &State, helper: &str, args: &[Value], kwargs: &Kwargs)
 fn link_to(state: &State, args: Rest<Value>) -> Result<Value, Error> {
     let (positional, kwargs): (&[Value], Kwargs) = from_args(&args)?;
     let (content, target) = text_and_target(state, "link_to", positional, &kwargs)?;
-    let mut link = Attributes::new([("href", url_of(&*RenderState::of(state)?, &target)?)]).with(&kwargs, &["method", "confirm"])?;
+    let mut link = Attributes::new([("href", url_of(state, &target)?)]).with(&kwargs, &["method", "confirm"])?;
     if let Some(method) = kwargs.get::<Option<String>>("method")? {
         link.set_default("data-turbo-method", &method);
         link.set_default("rel", "nofollow");
@@ -224,7 +265,7 @@ fn button_to(state: &State, args: Rest<Value>) -> Result<Value, Error> {
     let method = method.to_ascii_lowercase();
 
     let mut form = Attributes::new([("class", "button_to"), ("method", if method == "get" { "get" } else { "post" })]);
-    form.set("action", &url_of(&page, &target)?.into())?;
+    form.set("action", &url_of(state, &target)?.into())?;
     if let Some(class) = kwargs.get::<Option<Value>>("form_class")? {
         form.set("class", &class)?;
     }

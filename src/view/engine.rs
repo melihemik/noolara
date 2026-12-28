@@ -1,10 +1,10 @@
 //! Finding and rendering templates.
 
-use super::globals::Globals;
+use super::globals::{Globals, NAMES};
 use super::tags::error;
 use super::value::{Unloaded, merge};
 use super::{helpers, to_value};
-use crate::app::{Assets, ImportMap};
+use crate::app::{Assets, Content, ImportMap, Installed, Root};
 use crate::cache::MemoryStore;
 use crate::config::Config;
 use crate::controller::Context;
@@ -13,7 +13,7 @@ use crate::http::Format;
 use crate::i18n::{I18n, Translations};
 use crate::monitoring;
 use crate::rich_text::{self, TextValue, as_json};
-use crate::routing::RouteTable;
+use crate::routing::{Mount, RouteTable};
 use crate::security::{MessageVerifier, sha256_hex};
 use crate::support::current::{self, Region};
 use crate::support::time::Tz;
@@ -23,6 +23,7 @@ use minijinja::{AutoEscape, Environment, Output, State, UndefinedBehavior, escap
 use regex::Regex;
 use serde::Serialize;
 use serde_json::json;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
@@ -115,18 +116,56 @@ impl RenderState {
         policy.contains("{nonce}").then(|| c.csp_nonce())
     }
 
+    /// The engine that a template is from, which is where it means what it says.
+    pub fn engine_of(&self, template: &str) -> Option<&str> {
+        self.services.engine_of(template)
+    }
+
+    /// Where that is mounted, for the names of routes.
+    pub fn mount_of(&self, template: &str) -> Option<usize> {
+        self.engine_of(template).and_then(|engine| self.mount_called(engine))
+    }
+
+    /// Where an engine is mounted: preferably where the request has come to.
+    pub fn mount_called(&self, engine: &str) -> Option<usize> {
+        self.services.routes.mount_of(engine, self.request.as_ref().and_then(Context::mount))
+    }
+
+    /// What translations call a model that is meant by a template: `shop/product` in an engine.
+    /// It can also be just `product` in the translations.
+    pub fn model_name(&self, template: &str, model: &str) -> String {
+        let engine = self.engine_of(template).filter(|_| !model.is_empty() && !model.contains('/'));
+        engine.map_or(model.to_string(), |engine| format!("{engine}/{model}"))
+    }
+
+    /// The engine that the request is for.
+    fn engine_here(&self) -> Option<&str> {
+        let mount = self.request.as_ref().and_then(Context::mount)?;
+        self.services.routes.mounts().get(mount).map(|mount| mount.engine.as_str())
+    }
+
     /// The template that an action means: `index` is one of its controller, `posts/index`, or else
-    /// one that all controllers have, `application/index`.
+    /// one that all controllers have, `application/index`. Those of the same engine come first.
     fn template_of(&self, controller: &str, name: &str) -> String {
-        if name.contains('/') || controller.is_empty() {
-            return name.to_string();
+        let engine = self.engine_here();
+        let is_whole = name.contains('/') || controller.is_empty();
+        let mut names = if is_whole { Vec::new() } else { vec![format!("{controller}/{name}")] };
+        for name in if is_whole { vec![name.to_string()] } else { vec![format!("application/{name}"), name.to_string()] } {
+            names.extend(engine.and_then(|engine| own_name(engine, &name)));
+            names.push(name);
         }
-        let own = format!("{controller}/{name}");
-        let exists = |name: &str| {
+        let exists = |name: &&String| {
             let has_formats = || !self.templates.formats_of(name, &self.locale, self.variant.as_deref()).is_empty();
-            self.templates.files.contains(name) || has_formats()
+            self.templates.files.contains(*name) || has_formats()
         };
-        [&own, &format!("application/{name}"), name].into_iter().find(|name| exists(name)).unwrap_or(&own).to_string()
+        names.iter().find(exists).unwrap_or(&names[0]).clone()
+    }
+
+    /// The file of a layout. Pages of an engine have the layout of the app if it has none of its own.
+    fn layout_file(&self, engine: Option<&str>, layout: &str, extension: &str) -> Option<String> {
+        let name = format!("{LAYOUTS}{layout}");
+        let mut names = engine.and_then(|engine| own_name(engine, &name)).into_iter().chain([name]);
+        names.find_map(|name| self.templates.file(&name, extension, &self.locale, self.variant.as_deref()))
     }
 
     /// The URL for a path.
@@ -224,6 +263,7 @@ pub struct Page {
 /// What helpers work with.
 pub(crate) struct Services {
     pub routes: Arc<RouteTable>,
+    pub engines: Vec<Installed>,
     pub translations: Arc<Translations>,
     pub assets: Arc<Assets>,
     pub import_map: ImportMap,
@@ -241,23 +281,56 @@ pub(crate) struct Services {
     pub extensions: Vec<Extension>,
 }
 
+impl Services {
+    /// The engine that a template belongs to by its name, also if the app has a version of its own:
+    /// `shop` for `shop/products/index.html` and `layouts/shop/application.html`.
+    fn engine_of(&self, template: &str) -> Option<&str> {
+        let (rest, ends) = match template.strip_prefix(LAYOUTS) {
+            Some(rest) => (rest, &['/', '.', '+'][..]),
+            None => (template, &['/'][..]),
+        };
+        let first = &rest[..rest.find(ends)?];
+        self.engines.iter().map(|engine| engine.name.as_str()).find(|name| *name == first)
+    }
+}
+
+const LAYOUTS: &str = "layouts/";
+
+/// The whole name of what an engine calls like this: its `products/index` is `shop/products/index`,
+/// and its `layouts/plain` is `layouts/shop/plain`. None if the name is whole already.
+pub(super) fn own_name(engine: &str, name: &str) -> Option<String> {
+    let (dir, rest) = name.strip_prefix(LAYOUTS).map_or(("", name), |layout| (LAYOUTS, layout));
+    let is_whole = rest.strip_prefix(engine).is_some_and(|rest| rest.starts_with('/'));
+    (!is_whole).then(|| format!("{dir}{engine}/{rest}"))
+}
+
 /// The templates and translations as they are now.
 pub(crate) struct Templates {
     pub environment: Environment<'static>,
     i18n: Arc<I18n>,
-    dir: PathBuf,
+    roots: Arc<[Root]>,
     reload: bool,
     /// All files: `posts/show.html`.
-    files: BTreeSet<String>,
+    files: Arc<BTreeSet<String>>,
     version: OnceLock<String>,
 }
 
 impl Templates {
-    fn new(dir: &Path, reload: bool, services: &Arc<Services>) -> Self {
+    fn new(roots: &Arc<[Root]>, reload: bool, services: &Arc<Services>) -> Self {
         let mut environment = Environment::new();
-        let of_app = minijinja::path_loader(dir);
-        let of_framework = |name: &str| rich_text::TEMPLATES.iter().find(|(known, _)| *known == name).map(|(_, source)| source.to_string());
-        environment.set_loader(move |name| Ok(of_app(name)?.or_else(|| of_framework(name))));
+        let files: Arc<BTreeSet<String>> = Arc::new(roots.iter().flat_map(Root::list).collect());
+        let sources = roots.clone();
+        environment.set_loader(move |name| {
+            let source = find_in(&sources, name).map(|file| file.read_text()).transpose();
+            source.map_err(|e| error(format!("{name} can't be read")).with_source(e))
+        });
+        // `{% include "shared/menu.html" %}` in an engine is the one of the engine, if it has that.
+        let (known, engines) = (files.clone(), services.clone());
+        environment.set_path_join_callback(move |name, parent| {
+            let own = engines.engine_of(parent).and_then(|engine| own_name(engine, name));
+            // A layout can be put into the one of the app that has the same name.
+            own.filter(|own| own != parent && known.contains(own)).map_or(Cow::Borrowed(name), Cow::Owned)
+        });
         environment.set_undefined_behavior(UndefinedBehavior::Chainable);
         environment.set_auto_escape_callback(|name| match name.rsplit('.').next().unwrap_or_default() {
             "html" | "turbo_stream" | "xml" | "svg" | "atom" | "rss" => AutoEscape::Html,
@@ -266,14 +339,14 @@ impl Templates {
         });
         environment.set_keep_trailing_newline(true);
         environment.set_formatter(write_value);
-        helpers::register(&mut environment, services);
+        helpers::register(&mut environment);
+        // The names of routes belong to the app.
+        helpers::register_routes(&mut environment, services);
         for extension in &services.extensions {
             extension(&mut environment);
         }
-        let mut files = BTreeSet::new();
-        list_files(dir, "", &mut files);
         let i18n = services.translations.get();
-        Templates { environment, i18n, dir: dir.to_path_buf(), reload, files, version: OnceLock::new() }
+        Templates { environment, i18n, roots: roots.clone(), reload, files, version: OnceLock::new() }
     }
 
     /// The file of a template. `about` is `about.tr+phone.html`, `about.tr.html`,
@@ -316,13 +389,16 @@ impl Templates {
     pub fn version(&self) -> &str {
         self.version.get_or_init(|| {
             let mut all = self.i18n.fingerprint().to_string();
-            for file in &self.files {
-                let path = self.dir.join(file);
-                let version = if self.reload { modified(&path) } else { std::fs::read(&path).map(sha256_hex).unwrap_or_default() };
+            for file in self.files.iter() {
+                let version = match find_in(&self.roots, file) {
+                    Some(content) if self.reload => nanos(content.modified()),
+                    content => content.and_then(|content| content.read().ok()).map(sha256_hex).unwrap_or_default(),
+                };
                 let _ = writeln!(all, "{file} {version}");
             }
             // Pages also depend on the program itself.
-            all.push_str(&std::env::current_exe().map(|program| modified(&program)).unwrap_or_default());
+            let program = std::env::current_exe().ok().and_then(|program| Content::File(program).modified());
+            all.push_str(&nanos(program));
             sha256_hex(all)[..16].to_string()
         })
     }
@@ -331,6 +407,8 @@ impl Templates {
 /// Loads and renders templates.
 pub struct ViewEngine {
     dir: PathBuf,
+    /// Where templates are: in the directory of the app, in its engines, and in the framework.
+    roots: Arc<[Root]>,
     reload: bool,
     templates: OnceLock<Arc<Templates>>,
     services: Arc<Services>,
@@ -344,8 +422,12 @@ pub struct ViewEngine {
 
 impl ViewEngine {
     pub(crate) fn new(config: &Config, services: Services) -> Self {
+        let dir = config.path(&config.views.path);
+        let of_engines = services.engines.iter().rev().map(|engine| engine.files.root("app/views"));
+        let of_framework = Root::Program(rich_text::TEMPLATES, String::new());
         ViewEngine {
-            dir: config.path(&config.views.path),
+            roots: [Root::Dir(dir.clone())].into_iter().chain(of_engines).chain([of_framework]).collect(),
+            dir,
             reload: config.views.reload,
             templates: OnceLock::new(),
             services: Arc::new(services),
@@ -360,10 +442,28 @@ impl ViewEngine {
         &self.dir
     }
 
+    /// The names of engines are variables in templates, and can't be those of something else.
+    pub(crate) fn check_mounts(&self, routes: &RouteTable) -> Result<()> {
+        if routes.mounts().is_empty() {
+            return Ok(());
+        }
+        let mut environment = Environment::new();
+        helpers::register(&mut environment);
+        self.services.extensions.iter().for_each(|extension| extension(&mut environment));
+        let known: BTreeSet<&str> = environment.globals().map(|(name, _)| name).chain(NAMES).collect();
+        match routes.mounts().iter().find(|mount| known.contains(mount.name.as_str())) {
+            Some(Mount { name, engine, .. }) => {
+                let hint = format!("give it another name: r.mount(\"/...\", {engine}::engine()).name(\"...\")");
+                Err(Error::Config(format!("templates know `{name}` as something else than the engine {engine}; {hint}")))
+            }
+            None => Ok(()),
+        }
+    }
+
     /// The templates. They are read again on each call when `views.reload` is on, so that changes
     /// show immediately.
     fn templates(&self) -> Arc<Templates> {
-        let new = || Arc::new(Templates::new(&self.dir, self.reload, &self.services));
+        let new = || Arc::new(Templates::new(&self.roots, self.reload, &self.services));
         if self.reload { new() } else { self.templates.get_or_init(new).clone() }
     }
 
@@ -373,9 +473,21 @@ impl ViewEngine {
         self.templates().version().to_string()
     }
 
-    /// Whether there is such a file in `app/views`: `template_exists("posts/show.html")`.
+    /// Whether there is such a file in `app/views` of the app or of one of its
+    /// [engines](crate::app::engine): `template_exists("posts/show.html")`.
     pub fn template_exists(&self, name: &str) -> bool {
-        self.dir.join(name).is_file()
+        self.source(name).is_some()
+    }
+
+    /// The file of a template.
+    pub(crate) fn source(&self, name: &str) -> Option<Content> {
+        find_in(&self.roots, name)
+    }
+
+    /// Where a template of this name would have to be, for messages.
+    pub(crate) fn place_of(&self, template: &str) -> String {
+        let engine = self.services.engine_of(template).map(|engine| format!("app/views of the engine {engine} or "));
+        format!("{}{}", engine.unwrap_or_default(), self.dir.display())
     }
 
     /// The template file for the first of the formats that there is one for.
@@ -405,7 +517,7 @@ impl ViewEngine {
         }
         let mut looked_for: Vec<String> = formats.iter().map(|format| format!("{name}.{}", format.extension())).collect();
         looked_for.dedup();
-        Err(Error::MissingTemplate(format!("{} in {}", looked_for.join(" or "), self.dir.display())))
+        Err(Error::MissingTemplate(format!("{} in {}", looked_for.join(" or "), self.place_of(name))))
     }
 
     fn page(&self, request: Option<&Context>, region: Region) -> RenderState {
@@ -518,13 +630,17 @@ impl ViewEngine {
 
             let has_layout = format == *layout_format && !page.templates.extends(&file);
             let Some(layout) = layout.filter(|_| has_layout) else { return Ok(Page { body, format }) };
-            let name = format!("layouts/{layout}");
-            let Some(file) = page.templates.file(&name, layout_format.extension(), &page.locale, page.variant.as_deref()) else {
+            // It's the controller that has a layout, whatever it shows. Mails have none.
+            let engine = if page.request.is_some() { page.engine_here() } else { self.services.engine_of(&file) };
+            let extension = layout_format.extension();
+            let Some(file) = page.layout_file(engine, layout, extension) else {
                 let is_optional = layout == self.default_layout || page.request.is_none();
                 if is_optional {
                     return Ok(Page { body, format });
                 }
-                return Err(Error::MissingTemplate(format!("{name}.{} in {}", layout_format.extension(), self.dir.display())));
+                let name = format!("{LAYOUTS}{layout}");
+                let name = engine.and_then(|engine| own_name(engine, &name)).unwrap_or(name);
+                return Err(Error::MissingTemplate(format!("{name}.{extension} in {}", self.place_of(&name))));
             };
             let content = Value::from_safe_string(body);
             let body = render("render_layout.view", &file, crate::context! { content => content, r#yield => content })?;
@@ -543,19 +659,11 @@ impl ViewEngine {
     }
 }
 
-fn list_files(dir: &Path, prefix: &str, files: &mut BTreeSet<String>) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let Ok(name) = entry.file_name().into_string() else { continue };
-        let path = entry.path();
-        if path.is_dir() {
-            list_files(&path, &format!("{prefix}{name}/"), files);
-        } else {
-            files.insert(format!("{prefix}{name}"));
-        }
-    }
+fn find_in(roots: &[Root], name: &str) -> Option<Content> {
+    roots.iter().find_map(|root| root.find(name))
 }
 
-fn modified(file: &Path) -> String {
-    let time = file.metadata().and_then(|metadata| metadata.modified()).ok();
-    time.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|time| time.as_nanos().to_string()).unwrap_or_default()
+fn nanos(time: Option<SystemTime>) -> String {
+    let since = time.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok());
+    since.map(|time| time.as_nanos().to_string()).unwrap_or_default()
 }

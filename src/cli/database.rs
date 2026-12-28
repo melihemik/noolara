@@ -112,7 +112,7 @@ pub(super) async fn prepare(application: Application, args: Args) -> Result<()> 
         }
     }
     let prepare = async |app: App| {
-        let is_new = app.database().is_some() && app.migrator()?.current_version().await?.is_none();
+        let is_new = app.database().is_some() && app.migrator()?.applied_versions().await?.is_empty();
         migrate_all(&app, &names).await?;
         if is_new { seed_if(&app, &names).await } else { Ok(()) }
     };
@@ -241,10 +241,13 @@ pub(super) async fn abort_if_pending(app: App) -> Result<()> {
 pub(super) async fn status(app: App, args: Args) -> Result<()> {
     for (i, name) in chosen(app.config(), &args)?.iter().enumerate() {
         println!("{}Database: {}\n", if i == 0 { "" } else { "\n" }, redact_url(app.db_of(name)?.url()));
-        println!("Status  Version         Name");
-        println!("{}", "-".repeat(56));
-        for migration in app.migrator_of(name)?.status().await? {
-            println!("{:<6}  {:<14}  {}", if migration.applied { "up" } else { "down" }, migration.version, migration.name);
+        let all = app.migrator_of(name)?.status().await?;
+        // Those of engines are longer: shop.20260101120000.
+        let width = all.iter().map(|migration| migration.version.len()).max().unwrap_or(0).max(14);
+        println!("Status  {:<width$}  Name", "Version");
+        println!("{}", "-".repeat(42 + width));
+        for migration in all {
+            println!("{:<6}  {:<width$}  {}", if migration.applied { "up" } else { "down" }, migration.version, migration.name);
         }
     }
     Ok(())

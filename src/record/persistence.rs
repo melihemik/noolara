@@ -597,7 +597,8 @@ pub(crate) struct Validation<'a> {
 }
 
 fn errors_of<M: ModelSchema>(context: &str) -> Errors {
-    Errors::of_model(M::param_key(), context)
+    let name = M::param_key();
+    Errors::of_model(M::namespace().map_or(name.clone(), |namespace| format!("{namespace}/{name}")), context)
 }
 
 fn no_column<M: ModelSchema>(column: &str) -> Error {

@@ -32,10 +32,31 @@ pub struct Migrator<'a> {
     report: Option<Box<dyn Fn(&str) + Send + Sync + 'a>>,
 }
 
-/// Versions are numbers, however many digits they have.
-pub(super) fn order(version: &str) -> (usize, &str) {
-    let digits = version.trim_start_matches('0');
-    (digits.len(), digits)
+/// Versions are numbers, however many digits they have. Those of an engine have its name in front,
+/// which only counts if the numbers are the same.
+pub(super) fn order(version: &str) -> (usize, &str, &str) {
+    let (engine, digits) = version.rsplit_once('.').unwrap_or(("", version));
+    let digits = digits.trim_start_matches('0');
+    (digits.len(), digits, engine)
+}
+
+/// The engine that a migration belongs to: `shop` for the version `shop.20260101120000`.
+pub(super) fn engine_of(version: &str) -> Option<&str> {
+    version.rsplit_once('.').map(|(engine, _)| engine)
+}
+
+/// The place of a migration among all others: that of its version, or right after the one that it
+/// has to wait for.
+type Place<'v> = ((usize, &'v str), bool, (usize, &'v str, &'v str));
+
+fn place<'v>(version: &'v str, after: Option<&'v str>) -> Place<'v> {
+    let digits = |version: &'v str| (order(version).0, order(version).1);
+    let after = after.map(digits).filter(|after| *after >= digits(version));
+    (after.unwrap_or_else(|| digits(version)), after.is_some(), order(version))
+}
+
+fn place_of(migration: &dyn Migration) -> Place<'_> {
+    place(migration.version(), migration.after())
 }
 
 /// What is made at once, and the versions that are applied then, or not any more.
@@ -55,7 +76,7 @@ impl<'a> Migrator<'a> {
 
     /// Build a migrator from borrowed migrations (app + framework migrations).
     pub fn from_refs(db: &'a Db, mut migrations: Vec<&'a dyn Migration>) -> Self {
-        migrations.sort_by(|a, b| order(a.version()).cmp(&order(b.version())));
+        migrations.sort_by(|a, b| place_of(*a).cmp(&place_of(*b)));
         Migrator { db, migrations, framework: Vec::new(), schema: None, report: None }
     }
 
@@ -104,9 +125,10 @@ impl<'a> Migrator<'a> {
         sha256_hex(self.migrations.iter().map(up).collect::<String>() + &format!("{:?}", self.schema))
     }
 
-    /// The newest version applied (`db:version`).
+    /// The newest version applied (`db:version`), not counting those of engines.
     pub async fn current_version(&self) -> Result<Option<String>> {
-        Ok(self.applied_versions().await?.into_iter().max_by(|a, b| order(a).cmp(&order(b))))
+        let own = self.applied_versions().await?.into_iter().filter(|version| engine_of(version).is_none());
+        Ok(own.max_by(|a, b| order(a).cmp(&order(b))))
     }
 
     /// Migrations not yet applied.
@@ -120,19 +142,14 @@ impl<'a> Migrator<'a> {
     /// none of them.
     pub async fn status(&self) -> Result<Vec<MigrationStatus>> {
         let applied = self.applied_versions().await?;
-        let known = self.migrations.iter().map(|m| MigrationStatus {
-            version: m.version().into(),
-            name: m.name().into(),
-            applied: applied.contains(m.version()),
-        });
-        let mut status: Vec<MigrationStatus> = known.collect();
-        for version in &applied {
-            if !self.migrations.iter().any(|m| m.version() == version) {
-                status.push(MigrationStatus { version: version.clone(), name: "********** NO MIGRATION **********".into(), applied: true });
-            }
-        }
-        status.sort_by(|a, b| order(&a.version).cmp(&order(&b.version)));
-        Ok(status)
+        let status =
+            |version: &str, name: &str| MigrationStatus { version: version.into(), name: name.into(), applied: applied.contains(version) };
+        let known = self.migrations.iter().map(|m| (place_of(*m), status(m.version(), m.name())));
+        let unknown = applied.iter().filter(|version| self.migrations.iter().all(|m| m.version() != *version));
+        let unknown = unknown.map(|version| (place(version, None), status(version, "********** NO MIGRATION **********")));
+        let mut all: Vec<_> = known.chain(unknown).collect();
+        all.sort_by_key(|(place, _)| *place);
+        Ok(all.into_iter().map(|(_, status)| status).collect())
     }
 
     /// Apply all pending migrations; returns the names applied. A database that hasn't seen any of
@@ -159,16 +176,24 @@ impl<'a> Migrator<'a> {
         Ok(waiting)
     }
 
-    /// Apply or revert migrations so the schema is at `version`; `0` reverts all of them.
+    /// Apply or revert migrations so the schema is at `version`; `0` reverts all of them. With the
+    /// name of an [engine](crate::app::engine) only its migrations count: `shop.0` reverts these.
     pub async fn migrate_to(&self, version: &str) -> Result<Vec<String>> {
-        if !order(version).1.is_empty() {
-            self.find(version)?;
+        let engine = engine_of(version);
+        let meant = self.migrations.iter().copied().filter(|m| engine.is_none() || engine_of(m.version()) == engine);
+        let meant: Vec<_> = meant.collect();
+        let last = match order(version).1.is_empty() {
+            false => Some(place_of(self.find(version)?)),
+            true => None,
+        };
+        if let Some(engine) = engine.filter(|_| meant.is_empty()) {
+            return Err(Error::Migration(format!("there are no migrations of an engine {engine}")));
         }
         self.check()?;
         self.exclusively(async {
             let applied = self.applied_versions().await?;
             let is_applied = |m: &&dyn Migration| applied.contains(m.version());
-            let (older, newer): (Vec<_>, Vec<_>) = self.migrations.iter().copied().partition(|m| order(m.version()) <= order(version));
+            let (older, newer): (Vec<_>, Vec<_>) = meant.into_iter().partition(|m| last.is_some_and(|last| place_of(*m) <= last));
             let mut done = self.run_all(newer.into_iter().rev().filter(is_applied).collect(), false).await?;
             done.iter_mut().for_each(|name| name.insert_str(0, "reverted "));
             done.extend(self.run_all(older.into_iter().filter(|m| !is_applied(m)).collect(), true).await?);

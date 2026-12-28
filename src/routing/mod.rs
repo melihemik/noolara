@@ -30,6 +30,8 @@
 //! Paths can have dynamic segments (`/posts/:id`), segments that take the rest of the path
 //! (`/files/*path`), parts that may be missing (`(/:locale)/about`) and any mix with fixed text
 //! (`/@:name`, `/:file.:extension`).
+//!
+//! A part of the site can also come from another crate, see [engines](crate::app::engine).
 
 mod pattern;
 mod resources;
@@ -38,9 +40,10 @@ mod table;
 
 pub use crate::http::url::with_query;
 pub use resources::Resources;
-pub use router::{RouteRef, Router, ScopeOptions};
+pub(crate) use router::is_engine_name;
+pub use router::{Mounted, RouteRef, Router, ScopeOptions};
+pub(crate) use table::{MAIN_APP, Mount, describe, describe_expanded};
 pub use table::{PathArgs, Route, RouteMatch, RouteTable};
-pub(crate) use table::{describe, describe_expanded};
 
 use crate::controller::Context;
 use crate::error::Result;

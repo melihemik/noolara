@@ -2,8 +2,9 @@
 
 use super::pattern::{Pattern, unanchored};
 use super::resources::ResourceInfo;
-use super::table::DirectUrl;
+use super::table::{DirectUrl, MAIN_APP, Mount};
 use super::{Condition, Handler, Route, RouteTable, handler};
+use crate::app::Engine;
 use crate::controller::{Context, Controller, Layout, modules_of_controllers, settle, wrap_action};
 use crate::error::{Error, Result};
 use crate::http::url::encode_segment;
@@ -13,6 +14,33 @@ use std::any::TypeId;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
+
+/// What surrounds the action of a route.
+#[derive(Clone)]
+enum Layer {
+    Controller(ControllerInfo),
+    /// The border of an engine, by its number among the mounted ones.
+    Engine(usize),
+}
+
+impl Layer {
+    fn controller(&self) -> Option<&ControllerInfo> {
+        match self {
+            Layer::Controller(controller) => Some(controller),
+            Layer::Engine(_) => None,
+        }
+    }
+
+    fn around(&self, inner: Handler) -> Handler {
+        match *self {
+            Layer::Controller(ControllerInfo { wrap, .. }) => wrap(inner),
+            Layer::Engine(mount) => Arc::new(move |mut c| {
+                c.enter(mount);
+                inner(c)
+            }),
+        }
+    }
+}
 
 /// A controller whose filters surround routes.
 #[derive(Clone)]
@@ -58,7 +86,9 @@ pub(super) struct Frame {
     pub prefix: String,
     pub naming: Naming,
     /// The outermost first.
-    pub controllers: Vec<ControllerInfo>,
+    layers: Vec<Layer>,
+    /// The engine that is being drawn, and which of the mounted ones it is.
+    engine: Option<(String, usize)>,
     pub constraints: Vec<(String, String)>,
     pub defaults: Vec<(String, String)>,
     pub conditions: Vec<Condition>,
@@ -71,11 +101,32 @@ pub(super) struct Frame {
 }
 
 impl Frame {
+    /// The controllers around the routes, the outermost first.
+    fn controllers(&self) -> impl DoubleEndedIterator<Item = &ControllerInfo> {
+        self.layers.iter().filter_map(Layer::controller)
+    }
+
     /// Filters run once, even if the same controller is given twice.
-    pub fn add_controller(&mut self, controller: ControllerInfo) {
-        if self.controllers.iter().all(|known| known.id != controller.id) {
-            self.controllers.push(controller);
+    pub fn add_controller(&mut self, mut controller: ControllerInfo) {
+        if self.controllers().all(|known| known.id != controller.id) {
+            controller.name = self.of_engine(controller.name);
+            self.layers.push(Layer::Controller(controller));
         }
+    }
+
+    /// What a controller is called here: `shop/products` for `products` in the engine `shop`.
+    fn of_engine(&self, controller: String) -> String {
+        match &self.engine {
+            Some((engine, _)) if !controller.strip_prefix(engine.as_str()).is_some_and(|rest| rest.starts_with('/')) => {
+                format!("{engine}/{controller}")
+            }
+            _ => controller,
+        }
+    }
+
+    /// The number of the engine that is being drawn.
+    fn mount(&self) -> Option<usize> {
+        self.engine.as_ref().map(|(_, mount)| *mount)
     }
 }
 
@@ -162,7 +213,9 @@ struct Draft {
     method: String,
     path: String,
     pattern: Pattern,
+    /// Without the name of the engine that it's in.
     name: Option<String>,
+    mount: Option<usize>,
     controller: String,
     action: String,
     handler: Handler,
@@ -194,18 +247,17 @@ impl RouteRef<'_> {
         if let Some(draft) = self.router.routes.get_mut(self.from)
             && let Some(automatic) = draft.name.replace(name.clone())
         {
-            self.router.names.remove(&automatic);
+            self.router.names.remove(&(draft.mount, automatic));
         }
-        if !self.router.names.insert(name.clone()) {
-            self.router.errors.push(format!("two routes are named `{name}`"));
-        }
+        self.router.take_name(name);
         self
     }
 
     /// Label shown by `routes` (e.g. `"pages#about"`).
     pub fn to(self, target: &str) -> Self {
         let (controller, action) = target.split_once('#').unwrap_or((target, ""));
-        self.each(|draft| (draft.controller, draft.action) = (controller.into(), action.into()))
+        let controller = self.router.frame().of_engine(controller.into());
+        self.each(|draft| (draft.controller, draft.action) = (controller.clone(), action.into()))
     }
 
     /// `constraints: { id: /\d+/ }`: the whole segment must match.
@@ -243,12 +295,32 @@ impl RouteRef<'_> {
     }
 }
 
+/// An engine that was just [mounted](Router::mount), to say more about it.
+pub struct Mounted<'r> {
+    router: &'r mut Router,
+    mount: usize,
+}
+
+impl Mounted<'_> {
+    /// `as: "outlet"` – what its routes are found by from outside: `outlet.products_path()` in
+    /// templates, and `c.path_for("outlet.products", &[])`. Without this it's the name of the engine.
+    pub fn name(self, name: &str) {
+        self.router.mounts[self.mount].name = name.to_string();
+    }
+}
+
+/// The names of routes, each with the engine that it's in.
+type Names = HashSet<(Option<usize>, String)>;
+
 /// The route builder.
 pub struct Router {
     routes: Vec<Draft>,
     frames: Vec<Frame>,
-    names: HashSet<String>,
-    direct: HashMap<String, DirectUrl>,
+    names: Names,
+    direct: HashMap<(Option<usize>, String), DirectUrl>,
+    mounts: Vec<Mount>,
+    /// Those that were mounted, for the application that has their other parts.
+    engines: Vec<Engine>,
     pub(super) errors: Vec<String>,
 }
 
@@ -302,7 +374,8 @@ impl Router {
             path: String::new(),
             prefix: String::new(),
             naming: Naming::Path,
-            controllers: Vec::new(),
+            layers: Vec::new(),
+            engine: None,
             constraints: Vec::new(),
             defaults: Vec::new(),
             conditions: Vec::new(),
@@ -311,7 +384,15 @@ impl Router {
             outside: None,
             shallow: false,
         };
-        Router { routes: Vec::new(), frames: vec![root], names: HashSet::new(), direct: HashMap::new(), errors: Vec::new() }
+        Router {
+            routes: Vec::new(),
+            frames: vec![root],
+            names: HashSet::new(),
+            direct: HashMap::new(),
+            mounts: Vec::new(),
+            engines: Vec::new(),
+            errors: Vec::new(),
+        }
     }
 
     pub(super) fn frame(&self) -> &Frame {
@@ -336,19 +417,30 @@ impl Router {
             Naming::Path if pattern.is_fixed() => format!("{}{name}", self.frame().prefix),
             Naming::Path | Naming::Nothing => return None,
         };
-        (!self.names.contains(&name)).then_some(name)
+        self.is_free(&name).then_some(name)
+    }
+
+    /// Whether nothing else in the same engine has this name.
+    fn is_free(&self, name: &str) -> bool {
+        !self.names.contains(&(self.frame().mount(), name.to_string()))
+    }
+
+    fn take_name(&mut self, name: String) {
+        let mount = self.frame().mount();
+        if !self.names.insert((mount, name.clone())) {
+            self.errors.push(format!("two routes are named `{name}`"));
+        }
     }
 
     /// `(controller, action)` for a function: `PagesController::about`, `pages::about` and
     /// `pages_controller::about` are `pages#about`. Closures have no name.
     fn label_of<H>(&mut self, path: &str, action: &str) -> (String, String) {
-        let surrounding = &self.frame().controllers;
-        let around = surrounding.last().map(|controller| controller.name.clone());
+        let around = self.frame().controllers().last().map(|controller| controller.name.clone());
         let Some((owner, action)) = split_name(std::any::type_name::<H>()) else {
             return (around.unwrap_or_else(|| "-".into()), action.to_string());
         };
         let action = action.to_string();
-        if let Some(own) = surrounding.iter().find(|controller| controller.path == owner) {
+        if let Some(own) = self.frame().controllers().find(|controller| controller.path == owner) {
             return (own.name.clone(), action);
         }
         let last = owner.rsplit("::").next().unwrap_or(owner);
@@ -361,7 +453,7 @@ impl Router {
         // A module with functions can be a controller too.
         let modules = modules_of_controllers(owner).filter(|modules| !modules.is_empty()).map(|modules| modules.join("/"));
         let module = modules.or(around).unwrap_or_else(|| last.to_string());
-        (module.trim_end_matches("_controller").to_string(), action)
+        (self.frame().of_engine(module.trim_end_matches("_controller").to_string()), action)
     }
 
     /// Add a route to the current frame. Without a name it gets one if possible. The label says
@@ -374,30 +466,33 @@ impl Router {
             self.errors.push(format!("{method} {full}: {e}"));
             Default::default()
         });
-        let name = name.filter(|name| !self.names.contains(name)).or_else(|| self.automatic_name(&own));
-        self.names.extend(name.clone());
+        let name = name.filter(|name| self.is_free(name)).or_else(|| self.automatic_name(&own));
+        if let Some(name) = &name {
+            self.take_name(name.clone());
+        }
 
-        let frame = self.frame().clone();
-        let controllers = &frame.controllers;
+        let frame = self.frame();
         let known = pattern.params();
-        let constraints = frame.constraints.into_iter().filter(|(param, _)| known.contains(&param.as_str())).collect();
-        self.routes.push(Draft {
+        let constraints = frame.constraints.iter().filter(|(param, _)| known.contains(&param.as_str())).cloned().collect();
+        let draft = Draft {
             method: method.to_string(),
             path: full,
             name,
-            controller: match (label.0, controllers.last()) {
+            mount: frame.mount(),
+            controller: match (label.0, frame.controllers().last()) {
                 ("", Some(controller)) => controller.name.clone(),
                 (name, _) => name.to_string(),
             },
             action: label.1.to_string(),
-            handler: controllers.iter().rev().fold(settle(handler), |inner, controller| (controller.wrap)(inner)),
-            skip_csrf: frame.skip_csrf || controllers.iter().any(|c| c.skip_csrf),
-            layout: controllers.iter().rev().map(|c| c.layout).find(|layout| *layout != Layout::Inherit).unwrap_or_default(),
+            handler: frame.layers.iter().rev().fold(settle(handler), |inner, layer| layer.around(inner)),
+            skip_csrf: frame.skip_csrf || frame.controllers().any(|c| c.skip_csrf),
+            layout: frame.controllers().rev().map(|c| c.layout).find(|layout| *layout != Layout::Inherit).unwrap_or_default(),
             constraints,
-            defaults: frame.defaults,
-            conditions: frame.conditions,
+            defaults: frame.defaults.clone(),
+            conditions: frame.conditions.clone(),
             pattern,
-        });
+        };
+        self.routes.push(draft);
         RouteRef { router: self, from }
     }
 
@@ -521,10 +616,8 @@ impl Router {
     /// ```
     pub fn direct(&mut self, name: &str, url: impl Fn(&[String]) -> String + Send + Sync + 'static) {
         let name = format!("{}{name}", self.frame().prefix);
-        if !self.names.insert(name.clone()) {
-            self.errors.push(format!("two routes are named `{name}`"));
-        }
-        self.direct.insert(name, Arc::new(url));
+        self.take_name(name.clone());
+        self.direct.insert((self.frame().mount(), name), Arc::new(url));
     }
 
     /// Group routes under a path and name prefix (`namespace :admin`).
@@ -584,8 +677,57 @@ impl Router {
         draw(self);
     }
 
+    /// Put an [engine](crate::app::engine) here: a part of the application that comes from somewhere
+    /// else (`mount Shop::Engine => "/shop"`).
+    ///
+    /// ```
+    /// # use noolara::prelude::*;
+    /// # mod shop { pub fn engine() -> noolara::app::Engine { noolara::app::Engine::new("shop") } }
+    /// # mod dashboard { pub fn engine() -> noolara::app::Engine { noolara::app::Engine::new("dashboard") } }
+    /// # struct AdminController;
+    /// # impl Controller for AdminController {}
+    /// # let mut r = Router::new();
+    /// r.mount("/shop", shop::engine());
+    /// // Only for those who get past the filters of this controller.
+    /// r.controller::<AdminController>(|r| {
+    ///     r.mount("/jobs", dashboard::engine());
+    /// });
+    /// # r.build().unwrap();
+    /// ```
+    ///
+    /// Everything that is around it applies to its routes too: paths, conditions and controllers.
+    pub fn mount(&mut self, path: &str, mut engine: Engine) -> Mounted<'_> {
+        let mount = self.mounts.len();
+        let (name, path) = (engine.name().to_string(), join_path(&self.frame().path, path));
+        let params = Pattern::parse(&path).unwrap_or_default().params().into_iter().map(String::from).collect();
+        self.mounts.push(Mount { name: name.clone(), engine: name.clone(), params });
+        let change = |frame: &mut Frame| {
+            frame.path = path;
+            frame.prefix.clear();
+            frame.naming = Naming::Path;
+            frame.layers.push(Layer::Engine(mount));
+            frame.engine = Some((name, mount));
+            (frame.resource, frame.outside, frame.shallow) = (None, None, false);
+        };
+        let draw = engine.take_routes();
+        self.within(change, |r| draw.into_iter().for_each(|draw| draw(r)));
+        self.engines.push(engine);
+        Mounted { router: self, mount }
+    }
+
+    /// The engines that were mounted since this was called the last time.
+    pub(crate) fn take_engines(&mut self) -> Vec<Engine> {
+        std::mem::take(&mut self.engines)
+    }
+
     /// Finish drawing. All mistakes are reported at once.
     pub fn build(mut self) -> Result<RouteTable> {
+        self.check_mounts();
+        // `shop.products` for `products` in the engine that is mounted as `shop`.
+        let whole = |mount: Option<usize>, name: String| match mount {
+            Some(mount) => format!("{}.{name}", self.mounts[mount].name),
+            None => name,
+        };
         let mut routes = Vec::with_capacity(self.routes.len());
         for draft in self.routes {
             let matcher = match draft.pattern.matcher(&draft.constraints) {
@@ -598,7 +740,7 @@ impl Router {
             routes.push(Route {
                 method: draft.method,
                 path: draft.path,
-                name: draft.name,
+                name: draft.name.map(|name| whole(draft.mount, name)),
                 controller: draft.controller,
                 action: draft.action,
                 handler: draft.handler,
@@ -614,6 +756,26 @@ impl Router {
         if !self.errors.is_empty() {
             return Err(Error::Config(format!("the routes have mistakes:\n  {}", self.errors.join("\n  "))));
         }
-        Ok(RouteTable::new(routes, self.direct))
+        let direct = self.direct.into_iter().map(|((mount, name), url)| (whole(mount, name), url)).collect();
+        Ok(RouteTable::new(routes, direct, self.mounts))
     }
+
+    /// The names of engines are variables in templates, and each needs one of its own.
+    fn check_mounts(&mut self) {
+        for (at, mount) in self.mounts.iter().enumerate() {
+            let Mount { name, engine, .. } = mount;
+            if !is_engine_name(name) {
+                self.errors.push(format!("the engine {engine} can't be mounted as `{name}`: its name has to be like `help_desk`"));
+            } else if self.mounts[..at].iter().any(|other| other.name == *name) {
+                let example = format!("r.mount(\"/...\", ...).name(\"other_{name}\")");
+                self.errors.push(format!("two engines are mounted as `{name}`; give one of them another name: {example}"));
+            }
+        }
+    }
+}
+
+/// Whether an engine can have this name: it's a variable in templates, and a directory among them.
+pub(crate) fn is_engine_name(name: &str) -> bool {
+    let is_plain = name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    is_plain && name.starts_with(|c: char| c.is_ascii_lowercase()) && ![MAIN_APP, "layouts", "application"].contains(&name)
 }

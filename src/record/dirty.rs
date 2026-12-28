@@ -133,7 +133,7 @@ pub(crate) fn remember_param<M: Model>(record: &mut M) {
     let param = record.to_param();
     let is_key = param == record.id_value().to_string();
     if let Some(history) = record.history_mut() {
-        history.set_param((!is_key).then_some(param));
+        history.set_param((!is_key).then_some(param), M::namespace());
     }
 }
 

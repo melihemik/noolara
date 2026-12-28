@@ -6,8 +6,22 @@ use crate::controller::Layout;
 use crate::error::{Error, Result};
 use crate::http::Request;
 use crate::http::url::{encode_segment, with_query};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// What stands for the application in the names of routes, where there are engines.
+pub(crate) const MAIN_APP: &str = "main_app";
+
+/// An engine that is [mounted](super::Router::mount).
+#[derive(Debug, Clone)]
+pub(crate) struct Mount {
+    /// What the names of its routes begin with. Usually it's that of the engine.
+    pub name: String,
+    pub engine: String,
+    /// The dynamic segments in front of it: `tenant` for `/:tenant/shop`.
+    pub params: Vec<String>,
+}
 
 /// A single route.
 #[derive(Clone)]
@@ -16,6 +30,7 @@ pub struct Route {
     pub method: String,
     /// As it was written, with the scopes around it: `/posts/:id`.
     pub path: String,
+    /// `post`, or `shop.product` in an [engine](super::Router::mount) that is mounted as `shop`.
     pub name: Option<String>,
     pub controller: String,
     pub action: String,
@@ -97,17 +112,18 @@ pub struct RouteTable {
     routes: Vec<Route>,
     by_name: HashMap<String, usize>,
     direct: HashMap<String, DirectUrl>,
+    mounts: Vec<Mount>,
 }
 
 impl RouteTable {
-    pub(super) fn new(routes: Vec<Route>, direct: HashMap<String, DirectUrl>) -> Self {
+    pub(super) fn new(routes: Vec<Route>, direct: HashMap<String, DirectUrl>, mounts: Vec<Mount>) -> Self {
         let mut by_name = HashMap::new();
         for (index, route) in routes.iter().enumerate() {
             if let Some(name) = &route.name {
                 by_name.entry(name.clone()).or_insert(index);
             }
         }
-        RouteTable { routes, by_name, direct }
+        RouteTable { routes, by_name, direct, mounts }
     }
 
     pub fn routes(&self) -> &[Route] {
@@ -116,6 +132,28 @@ impl RouteTable {
 
     pub fn get(&self, name: &str) -> Option<&Route> {
         self.by_name.get(name).map(|index| &self.routes[*index])
+    }
+
+    /// The engines that are mounted.
+    pub(crate) fn mounts(&self) -> &[Mount] {
+        &self.mounts
+    }
+
+    /// Where an engine is mounted: preferably here, if it's more than once.
+    pub(crate) fn mount_of(&self, engine: &str, here: Option<usize>) -> Option<usize> {
+        let is_it = |mount: &usize| self.mounts.get(*mount).is_some_and(|mount| mount.engine == engine);
+        here.filter(is_it).or_else(|| (0..self.mounts.len()).find(is_it))
+    }
+
+    /// The whole name of a route. Inside of an engine, `products` is one of its own (`shop.products`)
+    /// before it's one of the application, for which `main_app.products` stands.
+    fn whole_name<'a>(&self, name: &'a str, mount: Option<usize>) -> Cow<'a, str> {
+        if let Some(name) = name.strip_prefix(MAIN_APP).and_then(|rest| rest.strip_prefix('.')) {
+            return name.into();
+        }
+        let own = mount.and_then(|mount| self.mounts.get(mount)).map(|mount| format!("{}.{name}", mount.name));
+        let is_known = |name: &String| self.by_name.contains_key(name) || self.direct.contains_key(name);
+        own.filter(is_known).map_or(name.into(), Cow::from)
     }
 
     /// The names of all path helpers.
@@ -147,12 +185,20 @@ impl RouteTable {
         self.build_path(name, &PathArgs { positional: args.to_vec(), ..Default::default() })
     }
 
-    /// `post_path(1, format="pdf", page=2)`: `/posts/1.pdf?page=2`.
+    /// `post_path(1, format="pdf", page=2)`: `/posts/1.pdf?page=2`. The names of routes in engines
+    /// begin with that of the engine: `shop.product`.
     pub fn build_path(&self, name: &str, args: &PathArgs) -> Result<String> {
+        self.build_path_in(None, name, args)
+    }
+
+    /// The same for something that is in an engine.
+    pub(crate) fn build_path_in(&self, mount: Option<usize>, name: &str, args: &PathArgs) -> Result<String> {
+        let whole = self.whole_name(name, mount);
+        let name = whole.as_ref();
         if let Some(direct) = self.direct.get(name) {
             return Ok(with_query(&direct(&args.positional), &args.named));
         }
-        let route = self.get(name).ok_or_else(|| Error::msg(format!("undefined route helper `{name}_path`")))?;
+        let route = self.get(name).ok_or_else(|| self.undefined(name))?;
         let (values, mut format) = route.assign(name, args)?;
         let value = |param: &str| values.iter().find(|(known, _)| known == param).map(|(_, value)| value.clone());
         let mut path = route.pattern.build(&value).map_err(|missing| Error::msg(format!("{name}_path: `{missing}` is missing")))?;
@@ -175,6 +221,13 @@ impl RouteTable {
             path.push_str(&format!("#{}", encode_segment(anchor)));
         }
         Ok(path)
+    }
+
+    fn undefined(&self, name: &str) -> Error {
+        let in_engines = self.mounts.iter().map(|mount| format!("{}.{name}", mount.name));
+        let known = in_engines.into_iter().find(|name| self.get(name).is_some() || self.direct.contains_key(name));
+        let hint = known.map(|name| format!("; that of the engine is `{name}_path`")).unwrap_or_default();
+        Error::msg(format!("undefined route helper `{name}_path`{hint}"))
     }
 
     /// A human-readable table like `rails routes`.
@@ -222,10 +275,11 @@ impl Route {
 
         // With fewer arguments than segments, optional ones and those with a default go without.
         let count = args.positional.len();
-        let needed = open.iter().filter(|param| required.contains(param)).count();
+        let is_needed = |param: &&str| required.contains(param) && !given(&args.defaults, param);
+        let needed = open.iter().filter(|param| is_needed(param)).count();
         let mut spare = count.saturating_sub(needed);
         let takes_argument = |param: &&&str| {
-            if count >= open.len() || required.contains(*param) {
+            if count >= open.len() || is_needed(param) {
                 return true;
             }
             let takes = spare > 0 && !given(&args.defaults, param);

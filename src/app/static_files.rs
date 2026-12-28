@@ -1,8 +1,10 @@
 //! Files in `public/` and assets (`ActionDispatch::Static`).
 
 use super::App;
-use super::assets::{Content, requested_file};
+use super::assets::requested_file;
+use super::files::Content;
 use crate::http::{Request, Response, file, mime_for_path};
+use crate::security::sha256_hex;
 use std::path::{Path, PathBuf};
 
 /// The answer to a request, and for how long it stays the same.
@@ -22,8 +24,8 @@ impl App {
         let path = match content {
             Content::File(path) => path,
             Content::BuiltIn(content) => {
-                let response = Response::new(200).with_header("cache-control", cache_control);
-                return Some(response.with_content_type(mime_for_path(&request.path)).with_body(content));
+                let response = file::send_built_in(request, content, &sha256_hex(content)[..16]);
+                return Some(response.with_header("cache-control", cache_control));
             }
         };
         let (encoded, encoding) = compressed(request, &path).unwrap_or((path.clone(), None));

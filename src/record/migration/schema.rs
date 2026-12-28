@@ -286,6 +286,8 @@ pub struct Schema {
     pub(super) ops: Vec<Op>,
     /// Only in the file with the schema.
     pub(super) version: Option<(String, Dialect)>,
+    /// The versions of engines: `shop.20260101120000`.
+    pub(super) engines: Vec<String>,
 }
 
 /// Push an operation and return the options of its definition.
@@ -309,6 +311,12 @@ impl Schema {
     /// (`ActiveRecord::Schema.define(version: ...)`).
     pub fn version(&mut self, version: &str, dialect: Dialect) {
         self.version = Some((version.to_string(), dialect));
+    }
+
+    /// The version of the last migration of an [engine](crate::app::engine) that is in the file
+    /// `src/db/schema.rs`: `s.engine("shop", "20260101120000")`. Newer ones run after that.
+    pub fn engine(&mut self, name: &str, version: &str) {
+        self.engines.push(format!("{name}.{version}"));
     }
 
     /// The names of the tables that are made here.

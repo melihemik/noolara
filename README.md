@@ -76,6 +76,7 @@ tells where to find what.
 | Active Storage | Files of records on disk or in S3, mirrors, smaller versions of images, previews of PDFs and videos, direct uploads | `storage` |
 | Action Text | Texts with formatting, pictures, files and mentions, written in the editor Trix | `rich_text` |
 | `Rails.cache`, Solid Cache | In memory, in files or in the database, with `fetch` and expiry | `cache` |
+| Engines | Parts of an application from other crates, with their routes, models, migrations, templates, styles, scripts, translations and jobs | `app::engine` |
 | Active Support | Inflections, durations, time zones, current attributes, events (`ActiveSupport::Notifications`), an error reporter | `support`, `monitoring` |
 | I18n | Translations, plurals, dates and numbers of a language; English and Turkish are built in | `i18n` |
 | Security | Protection against forged requests, content security policy, allowed hosts, signed and encrypted messages, passwords with Argon2 | `security` |
@@ -92,7 +93,7 @@ If you know Rails, this is different:
 - Templates are written in the language of [Jinja](https://docs.rs/minijinja).
 - There is no console, since Rust has none. `noolara dbconsole` opens the database, and
   `noolara generate task` writes commands of your own.
-- Not there, or not yet: engines.
+- Not there, or not yet: models with composite primary keys.
 
 ## A tour
 

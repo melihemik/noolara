@@ -2,15 +2,21 @@
 
 use super::column::{ColumnDef, ColumnDefault, ColumnType, OnDelete, Reference};
 use super::index::{IndexDef, index_name};
+use super::migrator::engine_of;
 use super::schema::Op;
 use super::table::{CheckDef, ForeignKeyDef, TableBuilder};
 use crate::error::{Error, Result};
 use crate::record::db::Dialect;
 use crate::record::value::Value;
 
-/// The file: a function that makes these changes.
-pub(super) fn file(version: &str, dialect: Dialect, ops: &[Op], missing: &[String]) -> Result<String> {
-    let mut body = format!("    s.version({}, Dialect::{dialect:?});\n", text(version));
+/// The file: a function that makes these changes. The versions are the last ones of the application
+/// and of its engines.
+pub(super) fn file(versions: &[&str], dialect: Dialect, ops: &[Op], missing: &[String]) -> Result<String> {
+    let own = versions.iter().find(|version| engine_of(version).is_none()).unwrap_or(&"0");
+    let mut body = format!("    s.version({}, Dialect::{dialect:?});\n", text(own));
+    for (engine, version) in versions.iter().filter_map(|version| version.rsplit_once('.')) {
+        body.push_str(&format!("    s.engine({}, {});\n", text(engine), text(version)));
+    }
     for missing in missing {
         body.push_str(&format!("    // Not described here: {}\n", missing.replace(['\n', '\r'], " ")));
     }

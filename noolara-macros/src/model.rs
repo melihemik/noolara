@@ -14,6 +14,8 @@ pub struct Model {
     pub name: String,
     /// What it's called in the database, if not by its name.
     pub alias: Option<String>,
+    /// What the names of its table, partials and translations begin with: `shop`.
+    pub namespace: Option<String>,
     pub table: Option<String>,
     pub param_key: Option<String>,
     /// The type column and this model's name in it.
@@ -178,6 +180,13 @@ impl Field {
     }
 }
 
+/// `help_desk` is `HelpDesk`, and `shop/admin` is `Shop::Admin`.
+fn module_name(namespace: &str) -> String {
+    let capitalized = |word: &str| word[..1].to_uppercase() + &word[1..];
+    let camelize = |part: &str| part.split('_').filter(|word| !word.is_empty()).map(capitalized).collect::<String>();
+    namespace.split('/').map(camelize).collect::<Vec<_>>().join("::")
+}
+
 impl Model {
     pub fn parse(input: &DeriveInput) -> Result<Model> {
         if !input.generics.params.is_empty() {
@@ -187,16 +196,17 @@ impl Model {
             Data::Struct(syn::DataStruct { fields: Fields::Named(fields), .. }) => &fields.named,
             _ => return attr::error(input.ident.span(), "a model must be a struct with named fields"),
         };
-        let (mut alias, mut table, mut param_key, mut sti, mut type_column) = (None, None, None, None, None);
+        let (mut alias, mut namespace, mut table, mut param_key, mut sti, mut type_column) = (None, None, None, None, None, None);
         for attribute in input.attrs.iter().filter(|a| a.path().is_ident("model")) {
             attribute.parse_nested_meta(|meta| {
                 match attr::name(&meta).as_str() {
                     "name" => alias = Some(attr::string(&meta)?),
+                    "namespace" => namespace = Some(Self::namespace(&meta)?),
                     "table" | "table_name" => table = Some(attr::string(&meta)?),
                     "param_key" => param_key = Some(attr::string(&meta)?),
                     "sti" => sti = Some((attr::string(&meta)?, meta.path.span())),
                     "type_column" => type_column = Some(attr::string(&meta)?),
-                    _ => return Err(attr::unknown(&meta, "name, table, param_key, sti or type_column")),
+                    _ => return Err(attr::unknown(&meta, "name, namespace, table, param_key, sti or type_column")),
                 }
                 Ok(())
             })?;
@@ -231,9 +241,22 @@ impl Model {
             None => None,
         };
         let name = input.ident.to_string();
-        let model = Model { ident: input.ident.clone(), name, alias, table, param_key, inheritance, key, fields: others };
+        let alias = alias.or_else(|| Some(format!("{}::{name}", module_name(namespace.as_ref()?))));
+        let model = Model { ident: input.ident.clone(), name, alias, namespace, table, param_key, inheritance, key, fields: others };
         model.check()?;
         Ok(model)
+    }
+
+    fn namespace(meta: &syn::meta::ParseNestedMeta) -> Result<String> {
+        let namespace = attr::string(meta)?;
+        let is_name = |part: &str| {
+            let is_allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+            part.starts_with(|c: char| c.is_ascii_lowercase()) && part.chars().all(is_allowed)
+        };
+        match namespace.split('/').all(is_name) {
+            true => Ok(namespace),
+            false => Err(meta.error("a namespace is written like `shop` or `help_desk`")),
+        }
     }
 
     fn type_column(fields: &[Field], column: Option<String>, span: Span) -> Result<String> {

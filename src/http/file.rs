@@ -41,6 +41,16 @@ pub(crate) async fn send(request: &Request, path: &Path) -> Result<Response> {
     Ok(response)
 }
 
+/// Answer with a file that is in the program itself, and changes with this version.
+pub(crate) fn send_built_in(request: &Request, content: &'static [u8], version: &str) -> Response {
+    let (mut response, wanted) = wanted(request, content.len() as u64, &format!("\"{version}\""), None);
+    if let Wanted::Bytes(range) = wanted {
+        response.set_header("content-type", mime_for_path(&request.path));
+        response.body = content[range.start as usize..range.end as usize].into();
+    }
+    response
+}
+
 /// What a request for a file wants of its content.
 pub(crate) enum Wanted {
     Bytes(Range<u64>),
@@ -166,5 +176,17 @@ mod tests {
         assert_eq!((known.status, known.body.is_empty()), (304, true));
         assert_eq!(send(&request, dir.path()).await.unwrap_err().status(), 404);
         assert_eq!(send(&request, &dir.path().join("none")).await.unwrap_err().status(), 404);
+    }
+
+    #[test]
+    fn files_in_the_program() {
+        let request = Request::new("GET", "/assets/logo.svg");
+        let all = send_built_in(&request, b"0123456789", "a1");
+        assert_eq!((all.status, all.content_type(), all.header("etag")), (200, Some("image/svg+xml"), Some("\"a1\"")));
+        assert_eq!(all.body.as_bytes(), Some(&b"0123456789"[..]));
+        let part = send_built_in(&request.clone().with_header("range", "bytes=2-4"), b"0123456789", "a1");
+        assert_eq!((part.status, part.body.as_bytes()), (206, Some(&b"234"[..])));
+        let known = send_built_in(&request.with_header("if-none-match", "\"a1\""), b"0123456789", "a1");
+        assert_eq!((known.status, known.body.is_empty()), (304, true));
     }
 }

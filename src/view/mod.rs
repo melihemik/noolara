@@ -83,9 +83,10 @@ mod tests {
         config.assets.paths = vec!["assets".into()];
         let services = Services {
             routes: Arc::new(r.build().unwrap()),
+            engines: Vec::new(),
             translations: Arc::new(Translations::new(&config, Vec::new()).unwrap()),
-            assets: Arc::new(crate::app::Assets::new(&config)),
-            import_map: crate::app::ImportMap::new(&config).unwrap(),
+            assets: Arc::new(crate::app::Assets::new(&config, &[])),
+            import_map: crate::app::ImportMap::new(&config, &[]).unwrap(),
             fragments: Some(Arc::default()),
             stream_signer: crate::security::MessageVerifier::new("secret"),
             cable_path: "/cable".into(),

@@ -52,8 +52,9 @@ use std::sync::Arc;
 ///   `from_now(weeks=1)`, `id(label)` and `uuid(label)`.
 /// * YAML knows how to repeat things: a record `DEFAULTS: &DEFAULTS` is left out, and others can take
 ///   what it has with `<<: *DEFAULTS`.
-/// * `tests/fixtures/admin/users.yml` is for the table `admin_users`. Files in
-///   `tests/fixtures/files` are your own.
+/// * `tests/fixtures/admin/users.yml` is for the table `admin_users`, and
+///   `tests/fixtures/shop/products.yml` for `shop_products`, a table of the
+///   [engine](crate::app::engine) `shop`. Files in `tests/fixtures/files` are your own.
 /// * If there is [another database](crate::record::db#several-databases) called `animals`,
 ///   `tests/fixtures/animals/dogs.yml` is for its table `dogs`.
 #[derive(Debug, Clone, Default)]
@@ -367,17 +368,25 @@ async fn typed_columns(db: &Db, table: &str) -> Result<Vec<(ColumnInfo, ColumnTy
 }
 
 impl Link {
-    /// `posts_tags`, for the field `tags` of posts.
+    /// `posts_tags`, for the field `tags` of posts. For the field `categories` in a table of an
+    /// engine, `shop_products`, that is `shop_categories_shop_products`.
     async fn find(db: &Db, table: &str, field: &str) -> Result<Option<Link>> {
-        let mut names = [table, field];
-        names.sort();
-        let name = names.join("_");
-        let types = typed_columns(db, &name).await?;
-        let column = |table: &str| {
-            let name = format!("{}_id", singularize(table));
-            types.iter().find(|(column, _)| column.name == name).map(|(column, ty)| (column.name.clone(), ty.clone()))
-        };
-        Ok(column(table).zip(column(field)).map(|(own, other)| Link { table: name, columns: [own, other], other: field.to_string() }))
+        let prefixes = table.match_indices('_').map(|(end, _)| &table[..=end]);
+        for prefix in [""].into_iter().chain(prefixes) {
+            let other = format!("{prefix}{field}");
+            let mut names = [table, &other];
+            names.sort();
+            let name = names.join("_");
+            let types = typed_columns(db, &name).await?;
+            let column = |table: &str| {
+                let name = format!("{}_id", singularize(&table[prefix.len()..]));
+                types.iter().find(|(column, _)| column.name == name).map(|(column, ty)| (column.name.clone(), ty.clone()))
+            };
+            if let Some(columns) = column(table).zip(column(&other)) {
+                return Ok(Some(Link { table: name, columns: columns.into(), other }));
+            }
+        }
+        Ok(None)
     }
 }
 

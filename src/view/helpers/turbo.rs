@@ -66,7 +66,7 @@ fn turbo_frame_tag(state: &State, args: Rest<Value>) -> Result<Value, Error> {
     let (parts, kwargs): (&[Value], Kwargs) = from_args(&args)?;
     let mut frame = Attributes::new([("id", id_for(parts, "_")?)]).with(&kwargs, &["src"])?;
     if let Some(src) = kwargs.get::<Option<Value>>("src")? {
-        frame.set("src", &super::urls::url_of(&*RenderState::of(state)?, &src)?.into())?;
+        frame.set("src", &super::urls::url_of(state, &src)?.into())?;
     }
     Ok(safe(element("turbo-frame", &frame, &block(state, &kwargs, &[])?.unwrap_or_default())))
 }

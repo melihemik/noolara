@@ -17,6 +17,7 @@
 
 mod translations;
 
+use crate::app::Root;
 use crate::error::{Error, Result};
 use crate::security::sha256_hex;
 use crate::support::{current, humanize};
@@ -112,22 +113,15 @@ impl I18n {
 
     /// Load every locale file in a directory (recursively).
     pub fn load_dir(&mut self, dir: &Path) -> Result<()> {
-        if !dir.exists() {
-            return Ok(());
-        }
-        let mut entries: Vec<_> = std::fs::read_dir(dir)?.filter_map(|e| e.ok()).map(|e| e.path()).collect();
-        entries.sort();
-        for path in entries {
-            if path.is_dir() {
-                self.load_dir(&path)?;
-                continue;
-            }
-            let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if !["yml", "yaml", "toml", "json"].contains(&extension) {
-                continue;
-            }
-            let mistake = |e: &dyn Display| Error::Config(format!("{}: {e}", path.display()));
-            let text = std::fs::read_to_string(&path).map_err(|e| mistake(&e))?;
+        self.load(&Root::Dir(dir.into()))
+    }
+
+    pub(crate) fn load(&mut self, root: &Root) -> Result<()> {
+        for name in root.list() {
+            let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
+            let Some(file) = root.find(&name).filter(|_| ["yml", "yaml", "toml", "json"].contains(&extension)) else { continue };
+            let mistake = |e: &dyn Display| Error::Config(format!("{}: {e}", file.place(&name)));
+            let text = file.read_text().map_err(|e| mistake(&e))?;
             self.add_document(match extension {
                 "toml" => serde_json::to_value(text.parse::<toml::Table>().map_err(|e| mistake(&e))?)?,
                 "json" => serde_json::from_str(&text).map_err(|e| mistake(&e))?,
@@ -202,7 +196,7 @@ impl I18n {
     /// (`errors.attributes.title.blank`) and in general (`errors.messages.blank`).
     pub fn error_message(&self, locale: &str, model: Option<&str>, attribute: &str, kind: &str, vars: &[(&str, &str)]) -> String {
         let mut keys = Vec::with_capacity(5);
-        if let Some(model) = model {
+        for model in model.into_iter().flat_map(names_of) {
             keys.push(format!("activerecord.errors.models.{model}.attributes.{attribute}.{kind}"));
             keys.push(format!("activerecord.errors.models.{model}.{kind}"));
         }
@@ -213,8 +207,12 @@ impl I18n {
     }
 
     /// The name of an attribute for people: `activerecord.attributes.post.title`, or "Title".
+    ///
+    /// Models with a namespace are called `shop/product`. If there is nothing under this name, it's
+    /// that of a `product`, here and for all the other texts about models.
     pub fn human_attribute_name(&self, locale: &str, model: Option<&str>, attribute: &str) -> String {
-        let mut keys: Vec<String> = model.map(|model| format!("activerecord.attributes.{model}.{attribute}")).into_iter().collect();
+        let models = model.into_iter().flat_map(names_of);
+        let mut keys: Vec<String> = models.map(|model| format!("activerecord.attributes.{model}.{attribute}")).collect();
         keys.push(format!("attributes.{attribute}"));
         self.first_of(locale, &keys, &[]).unwrap_or_else(|| humanize(&attribute.replace('.', "_")))
     }
@@ -223,7 +221,9 @@ impl I18n {
     /// "Post".
     pub fn human_model_name(&self, locale: &str, model: &str, count: i64) -> String {
         let count = count.to_string();
-        self.first_of(locale, &[format!("activerecord.models.{model}")], &[("count", &count)]).unwrap_or_else(|| humanize(model))
+        let keys: Vec<String> = names_of(model).map(|model| format!("activerecord.models.{model}")).collect();
+        let own = names_of(model).last().unwrap_or_default();
+        self.first_of(locale, &keys, &[("count", &count)]).unwrap_or_else(|| humanize(own))
     }
 
     /// `I18n.t(key, **vars)` – a "translation missing" marker when not found.
@@ -377,6 +377,11 @@ pub fn in_locale<T>(locale: &str, work: impl FnOnce() -> T) -> T {
 pub(crate) fn error_message(kind: &str, vars: &[(&str, &str)]) -> String {
     let (i18n, locale) = current::translations();
     i18n.error_message(&locale, None, "base", kind, vars)
+}
+
+/// What translations can call a model: `shop/product`, and then `product`.
+pub(crate) fn names_of(model: &str) -> impl Iterator<Item = &str> {
+    std::iter::once(model).chain(model.rsplit_once('/').map(|(_, name)| name))
 }
 
 /// Replace `%{name}` placeholders.

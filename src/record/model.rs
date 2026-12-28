@@ -53,6 +53,10 @@ pub trait ModelSchema: Sized + Send + Sync + Unpin + Clone + 'static {
     fn inheritance() -> Option<(&'static str, &'static str)> {
         None
     }
+    /// `"shop"` for a model with `#[model(namespace = "shop")]`.
+    fn namespace() -> Option<&'static str> {
+        None
+    }
     /// The name used by forms (`post[title]`) and translations.
     fn param_key() -> String {
         crate::support::underscore(Self::model_name())

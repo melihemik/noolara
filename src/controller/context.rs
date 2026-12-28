@@ -92,6 +92,8 @@ pub struct Context {
     target: Arc<Target>,
     formats: Arc<Vec<Format>>,
     request_id: Arc<str>,
+    /// Which of the mounted engines this belongs to, if any.
+    mount: Option<usize>,
 }
 
 impl Context {
@@ -120,7 +122,26 @@ impl Context {
             formats: Arc::new(formats),
             request_id: current::id().unwrap_or_else(|| request_id(&request).into()),
             request,
+            mount: None,
         }
+    }
+
+    /// From here on it's about one of the mounted engines. What surrounds it has a context of its
+    /// own, and stays outside.
+    pub(crate) fn enter(&mut self, mount: usize) {
+        self.mount = Some(mount);
+        // `/:tenant/shop`: links in the engine stay with the same tenant.
+        let params = self.app.routes().mounts().get(mount).map(|mount| mount.params.clone()).unwrap_or_default();
+        let known = self.path_defaults();
+        for name in params.iter().filter(|name| known.iter().all(|(known, _)| known != *name)) {
+            if let Some(value) = self.param(name) {
+                self.default_path_param(name, value);
+            }
+        }
+    }
+
+    pub(crate) fn mount(&self) -> Option<usize> {
+        self.mount
     }
 
     pub(crate) fn state(&self) -> MutexGuard<'_, RequestState> {
@@ -606,10 +627,17 @@ impl Context {
     // ----- URLs -----------------------------------------------------------
 
     /// Named route path: `c.path_for("post", &[&post.id.unwrap()])`.
+    ///
+    /// The routes of an [engine](crate::app::engine) have its name in front: `shop.products`. In its
+    /// own actions that isn't necessary, and `main_app.root` is the root of the application there.
     pub fn path_for(&self, name: &str, args: &[&dyn std::fmt::Display]) -> Result<String> {
-        let args =
-            PathArgs { positional: args.iter().map(|a| a.to_string()).collect(), defaults: self.path_defaults(), ..Default::default() };
-        self.app.routes().build_path(name, &args)
+        let positional = args.iter().map(|a| a.to_string()).collect();
+        self.path_in(self.mount, name, positional)
+    }
+
+    fn path_in(&self, mount: Option<usize>, name: &str, positional: Vec<String>) -> Result<String> {
+        let args = PathArgs { positional, defaults: self.path_defaults(), ..Default::default() };
+        self.app.routes().build_path_in(mount, name, &args)
     }
 
     /// The path of a record: `/posts/1` for a post, as long as its route is called `post`.
@@ -623,8 +651,11 @@ impl Context {
     ///     Ok(c.redirect_to(c.path_to(&post)?).notice("Post was created."))
     /// }
     /// ```
+    ///
+    /// Records of an [engine](crate::app::engine) are found where that is mounted.
     pub fn path_to<M: Model>(&self, record: &M) -> Result<String> {
-        self.path_for(&M::param_key(), &[&record.to_param()])
+        let of_engine = M::namespace().and_then(|engine| self.app.routes().mount_of(engine, self.mount));
+        self.path_in(of_engine.or(self.mount), &M::param_key(), vec![record.to_param()])
     }
 
     /// Absolute URL for a named route.

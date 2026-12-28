@@ -55,10 +55,12 @@ pub trait Embeddable: Model + Serialize {
     /// What stands for it where there is no formatting: `@ada`
     fn plain_text(&self) -> String;
 
-    /// The partial that shows it: `users/user`, unless there is a special one for texts.
+    /// The partial that shows it: `users/user`, unless there is a special one for texts. Those of
+    /// models with a namespace are in a directory of this name: `shop/products/product`.
     fn partial() -> String {
         let name = Self::param_key();
-        format!("{}/{name}", pluralize(&name))
+        let partial = format!("{}/{name}", pluralize(&name));
+        Self::namespace().map_or(partial.clone(), |namespace| format!("{namespace}/{partial}"))
     }
 
     /// The query for the records of texts. It can add what the partial needs:

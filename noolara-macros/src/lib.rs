@@ -1,9 +1,10 @@
-//! Derive macros for the noolara web framework.
+//! Derive macros for the noolara web framework, and `files!`.
 
 mod associations;
 mod attachments;
 mod attributes;
 mod expand;
+mod files;
 mod model;
 mod polymorphic;
 mod rich_texts;
@@ -49,6 +50,9 @@ use syn::{DeriveInput, parse_macro_input};
 ///   which one it is, as polymorphic associations, attached files and global ids do. By default
 ///   it's the name of the struct. Needed if there are two of the same name, or if a struct gets
 ///   another one.
+/// * `namespace = "shop"`: the model belongs to an engine or another part of the application. It
+///   is called `Shop::Product`, its table is `shop_products`, its partial is
+///   `shop/products/_product.html`, and it can have translations as `shop/product`.
 /// * `param_key = "post"`: the name used by forms and translations. Templates only see what is
 ///   serialized, so add `#[serde(rename = "Post")]` for them.
 /// * `sti = "Car"`: the table is shared by several models, and rows of this one have `Car` in
@@ -192,4 +196,34 @@ pub fn derive_model(input: TokenStream) -> TokenStream {
 pub fn derive_polymorphic(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     polymorphic::expand(&input).unwrap_or_else(|e| e.to_compile_error()).into()
+}
+
+/// The files that an engine needs while the program runs, for `Engine::files`: those in `app/views`,
+/// `app/assets`, `app/javascript`, `vendor/assets`, `vendor/javascript` and `config/locales`, and
+/// `config/importmap.toml`.
+///
+/// ```ignore
+/// pub fn engine() -> Engine {
+///     Engine::new("shop").files(noolara::files!()).routes(routes::draw)
+/// }
+/// ```
+///
+/// A program that is built with `--release` contains them, so nothing else has to be on the server.
+/// Others read them from the directory of the crate, and whatever you change is there at once.
+///
+/// Cargo doesn't know which files these are. It notices new ones with a `build.rs`, which the
+/// generator of engines writes:
+///
+/// ```ignore
+/// fn main() {
+///     println!("cargo::rerun-if-changed=app");
+///     println!("cargo::rerun-if-changed=config");
+/// }
+/// ```
+#[proc_macro]
+pub fn files(input: TokenStream) -> TokenStream {
+    if !input.is_empty() {
+        return syn::Error::new(proc_macro2::Span::call_site(), "files!() takes no arguments").to_compile_error().into();
+    }
+    files::expand().unwrap_or_else(|e| e.to_compile_error()).into()
 }

@@ -12,7 +12,7 @@ pub(super) struct Globals {
     c: Context,
 }
 
-const NAMES: [&str; 14] = [
+pub(super) const NAMES: [&str; 14] = [
     "flash",
     "notice",
     "alert",

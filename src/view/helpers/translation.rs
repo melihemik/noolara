@@ -12,11 +12,11 @@ pub(super) fn register(env: &mut Environment<'static>) {
     env.add_filter("t", translate);
     env.add_function("human_model_name", |state: &State, model: String, count: Option<i64>| -> Result<String, Error> {
         let page = RenderState::of(state)?;
-        Ok(page.i18n().human_model_name(&page.locale, &model, count.unwrap_or(1)))
+        Ok(page.i18n().human_model_name(&page.locale, &page.model_name(state.name(), &model), count.unwrap_or(1)))
     });
     env.add_function("human_attribute_name", |state: &State, model: String, attribute: String| -> Result<String, Error> {
         let page = RenderState::of(state)?;
-        Ok(page.i18n().human_attribute_name(&page.locale, Some(&model), &attribute))
+        Ok(page.i18n().human_attribute_name(&page.locale, Some(&page.model_name(state.name(), &model)), &attribute))
     });
 }
 

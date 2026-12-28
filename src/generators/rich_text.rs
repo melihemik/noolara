@@ -20,7 +20,7 @@ pub(super) fn rich_text(run: &Run) -> Result<()> {
     run.create("app/assets/stylesheets/rich_text.css", "rich_text/rich_text.css", context! {})?;
     // Those that are most likely to be changed. The framework has them all.
     for (name, content) in TEMPLATES.iter().filter(|(name, _)| ["rich_text/_text.html", "rich_text/_file.html"].contains(name)) {
-        run.files.create(&format!("app/views/{name}"), content)?;
+        run.files.create(&format!("app/views/{name}"), &String::from_utf8_lossy(content))?;
     }
     Ok(())
 }

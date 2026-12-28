@@ -60,13 +60,32 @@ fn identity(model: &Model) -> TokenStream {
     let (key, key_type, key_column) = (&model.key.ident, &model.key.ty, &model.key.column);
     let field = quote!(<#key_type as ::noolara::record::KeyField>);
     let columns = model.columns().map(|f| &f.column);
-    let table = match &model.table {
-        Some(table) => quote!(#table),
-        None => quote!({
-            static TABLE: ::std::sync::OnceLock<::std::string::String> = ::std::sync::OnceLock::new();
-            TABLE.get_or_init(|| ::noolara::support::inflector::tableize(#name))
-        }),
+    let once = |value: TokenStream| {
+        quote!({
+            static ONCE: ::std::sync::OnceLock<::std::string::String> = ::std::sync::OnceLock::new();
+            ONCE.get_or_init(|| #value)
+        })
     };
+    let table = match (&model.table, &model.namespace) {
+        (Some(table), _) => quote!(#table),
+        (None, None) => once(quote!(::noolara::support::inflector::tableize(#name))),
+        (None, Some(namespace)) => {
+            let prefix = namespace.replace('/', "_") + "_";
+            once(quote!(::std::string::String::from(#prefix) + &::noolara::support::inflector::tableize(#name)))
+        }
+    };
+    let namespace = match (&model.namespace, stored_name.rsplit_once("::")) {
+        (Some(namespace), _) => Some(quote!(#namespace)),
+        (None, Some((module, _))) => Some(once(quote!(::noolara::support::underscore(#module)))),
+        (None, None) => None,
+    };
+    let namespace = namespace.map(|namespace| {
+        quote! {
+            fn namespace() -> ::core::option::Option<&'static str> {
+                ::core::option::Option::Some(#namespace)
+            }
+        }
+    });
     let param_key = match (&model.param_key, &model.alias) {
         (Some(param_key), _) => Some(quote!(::std::string::String::from(#param_key))),
         (None, Some(_)) => Some(quote!(::noolara::support::underscore(#name))),
@@ -98,6 +117,7 @@ fn identity(model: &Model) -> TokenStream {
         fn table_name() -> &'static str { #table }
         fn primary_key() -> &'static str { #key_column }
         fn column_names() -> &'static [&'static str] { &[#key_column, #(#columns),*] }
+        #namespace
         #param_key
         #inheritance
         #readonly

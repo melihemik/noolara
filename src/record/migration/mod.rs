@@ -136,13 +136,21 @@ pub use table::{CheckDef, ForeignKeyDef, TableBuilder};
 /// ```
 pub trait Migration: Send + Sync {
     /// Says in which order migrations run: `"20260101120000"` for one in a module such as
-    /// `m20260101120000_create_posts`.
-    fn version(&self) -> &'static str {
+    /// `m20260101120000_create_posts`. In an application, those of an engine have its name in front:
+    /// `"shop.20260101120000"`.
+    fn version(&self) -> &str {
         version_in(std::any::type_name::<Self>())
     }
 
+    /// The version of the application after which this comes, see
+    /// [`Engine::migrate_after`](crate::app::Engine::migrate_after).
+    #[doc(hidden)]
+    fn after(&self) -> Option<&str> {
+        None
+    }
+
     /// The name of the type.
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         name_in(std::any::type_name::<Self>())
     }
 

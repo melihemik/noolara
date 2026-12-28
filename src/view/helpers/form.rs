@@ -23,6 +23,7 @@ use super::super::value::{Struct, Unloaded};
 use super::dates::Moment;
 use super::options::{self, Choices, collection, pluck};
 use super::urls::{direct_uploads_url, file_url_template, url_of};
+use crate::i18n::names_of;
 use crate::record::Errors;
 use crate::rich_text::TextValue;
 use crate::storage::FileValue;
@@ -64,13 +65,12 @@ pub(super) fn register(env: &mut Environment<'static>) {
         let (scope, object, kwargs): (String, Option<Value>, Kwargs) = from_args(&args)?;
         let object = object.unwrap_or_default();
         let errors = errors_of(state, &kwargs, &object)?;
-        let builder = FormBuilder { scope, model: model_of(&object), object, errors, ..FormBuilder::empty(Form::default()) };
-        builder.show(state, &kwargs)
+        let model = translated(state, &object, model_of(&object))?;
+        FormBuilder { scope, model, object, errors, ..FormBuilder::empty(Form::default()) }.show(state, &kwargs)
     });
     env.add_function("form_tag", |state: &State, args: Rest<Value>| -> Result<Value, Error> {
         let (url, kwargs): (Option<Value>, Kwargs) = from_args(&args)?;
-        let page = RenderState::of(state)?;
-        let form = Form::new(&page, url, "post", &kwargs)?;
+        let form = Form::new(state, url, "post", &kwargs)?;
         match block(state, &kwargs, &[])? {
             Some(content) => Ok(safe(form.write(&content))),
             None => Ok(safe(form.start())),
@@ -137,6 +137,12 @@ fn model_of(object: &Value) -> String {
     Struct::of(object).map(|record| record.model()).unwrap_or_default()
 }
 
+/// What translations call the model: `shop/blog_post` if it's one of an engine.
+fn translated(state: &State, object: &Value, model: String) -> Result<String, Error> {
+    let namespace = Struct::of(object).and_then(|record| record.namespace);
+    namespace.map_or_else(|| Ok(RenderState::of(state)?.model_name(state.name(), &model)), |namespace| Ok(format!("{namespace}/{model}")))
+}
+
 /// Whether an object is in the database.
 fn is_saved(object: &Value) -> bool {
     match Struct::of(object) {
@@ -152,7 +158,6 @@ fn is_saved(object: &Value) -> bool {
 /// builder, and `{{ f.start() }}` and `{{ f.end() }}` write the tags.
 fn form_with(state: &State, args: Rest<Value>) -> Result<Value, Error> {
     let (kwargs,): (Kwargs,) = from_args(&args)?;
-    let page = RenderState::of(state)?;
     let model: Value = kwargs.get::<Option<Value>>("model")?.unwrap_or_default();
     // Of `["admin", post]` the last one is meant.
     let object = match model.kind() {
@@ -161,14 +166,14 @@ fn form_with(state: &State, args: Rest<Value>) -> Result<Value, Error> {
     };
     let mut url = kwargs.get::<Option<Value>>("url")?;
     if url.is_none() && Struct::of(&object).is_some() {
-        url = Some(url_of(&page, &model)?.into());
+        url = Some(url_of(state, &model)?.into());
     }
     let method = if is_saved(&object) { "patch" } else { "post" };
-    let form = Form::new(&page, url, method, &kwargs)?;
+    let form = Form::new(state, url, method, &kwargs)?;
 
     let model = kwargs.get::<Option<String>>("model_name")?.unwrap_or_else(|| model_of(&object));
     let scope = kwargs.get::<Option<String>>("scope")?.unwrap_or_else(|| model.clone());
-    let model = if model.is_empty() { scope.clone() } else { model };
+    let model = translated(state, &object, if model.is_empty() { scope.clone() } else { model })?;
     let errors = errors_of(state, &kwargs, &object)?;
     let builder = FormBuilder { scope, model, object, errors, ..FormBuilder::empty(form) };
     if kwargs.get::<Option<Value>>("caller")?.is_none() {
@@ -185,6 +190,7 @@ fn fields(state: &State, args: Rest<Value>) -> Result<Value, Error> {
     let object = kwargs.get::<Option<Value>>("model")?.unwrap_or_default();
     let model = model_of(&object);
     let scope = kwargs.get::<Option<String>>("scope")?.unwrap_or_else(|| model.clone());
+    let model = translated(state, &object, model)?;
     let errors = errors_of(state, &kwargs, &object)?;
     FormBuilder { scope, model, object, errors, ..FormBuilder::empty(Form::default()) }.show(state, &kwargs)
 }
@@ -198,12 +204,12 @@ fn errors_of(state: &State, kwargs: &Kwargs, object: &Value) -> Result<Arc<Error
     let candidates = [given, state.lookup("errors"), object.get_attr("errors").ok()];
     for value in candidates.into_iter().flatten().filter(|value| !is_nothing(value)) {
         if let Some(errors) = value.downcast_object::<Errors>() {
-            if is_given || model.is_empty() || errors.model().is_none_or(|about| about == model) {
+            if is_given || model.is_empty() || errors.model().is_none_or(|about| names_of(about).any(|name| name == model)) {
                 return Ok(errors);
             }
         } else if value.kind() == ValueKind::Map {
             // Messages without validations: {"title": ["is too funny"]}.
-            let mut errors = Errors::of_model(model, "");
+            let mut errors = Errors::of_model(translated(state, object, model)?, "");
             for attribute in value.try_iter()? {
                 let messages = value.get_item(&attribute)?;
                 let messages = if messages.as_str().is_some() { vec![messages] } else { messages.try_iter()?.collect() };
@@ -245,13 +251,14 @@ const FORM_OPTIONS: [&str; 12] = [
 ];
 
 impl Form {
-    fn new(page: &RenderState, url: Option<Value>, method: &str, kwargs: &Kwargs) -> Result<Self, Error> {
+    fn new(state: &State, url: Option<Value>, method: &str, kwargs: &Kwargs) -> Result<Self, Error> {
+        let page = RenderState::of(state)?;
         let method = kwargs.get::<Option<String>>("method")?.unwrap_or_else(|| method.to_string()).to_ascii_lowercase();
         let mut attributes = Attributes::default();
         match url {
             // `url=false` leaves it out.
             Some(url) if url.kind() == ValueKind::Bool => {}
-            Some(url) => attributes.set_text("action", &url_of(page, &url)?.into()),
+            Some(url) => attributes.set_text("action", &url_of(state, &url)?.into()),
             // The form is sent to the page that it is on.
             None => {
                 let here = page.request.as_ref().map(|c| c.request().fullpath()).unwrap_or_default();
@@ -303,7 +310,7 @@ struct FormBuilder {
     form: Arc<Form>,
     /// The record, or undefined for a form without one.
     object: Value,
-    /// The name of its model, for translations: `blog_post`.
+    /// The name of its model, for translations: `blog_post`, or `shop/product`.
     model: String,
     /// In front of the names of all fields: `post`, or `post[comments_attributes][0]`.
     scope: String,
@@ -403,8 +410,13 @@ impl FormBuilder {
     fn text_for(&self, page: &RenderState, kind: &str, attribute: &str) -> String {
         let (i18n, locale) = (page.i18n(), &page.locale);
         let model = (!self.model.is_empty()).then_some(self.model.as_str());
-        let keys: Vec<String> = model.iter().map(|model| format!("helpers.{kind}.{model}.{attribute}")).collect();
+        let keys: Vec<String> = self.keys(|model| format!("helpers.{kind}.{model}.{attribute}")).collect();
         i18n.first_of(locale, &keys, &[]).unwrap_or_else(|| i18n.human_attribute_name(locale, model, attribute))
+    }
+
+    /// Where translations have something for this model.
+    fn keys(&self, key: impl Fn(&str) -> String) -> impl Iterator<Item = String> {
+        names_of(&self.model).filter(|model| !model.is_empty()).map(key)
     }
 
     fn label(&self, state: &State, page: &RenderState, args: &[Value]) -> Result<Value, Error> {
@@ -426,7 +438,9 @@ impl FormBuilder {
 
     /// The name of one value: `activerecord.attributes.post.status.draft`, or "Draft".
     fn text_for_value(&self, page: &RenderState, attribute: &str, value: &Value) -> String {
-        let keys = ["helpers.label", "activerecord.attributes"].map(|scope| format!("{scope}.{}.{attribute}.{value}", self.model));
+        let keys = ["helpers.label", "activerecord.attributes"];
+        let keys: Vec<String> =
+            keys.iter().flat_map(|scope| self.keys(move |model| format!("{scope}.{model}.{attribute}.{value}"))).collect();
         page.i18n().first_of(&page.locale, &keys, &[]).unwrap_or_else(|| humanize(&value.to_string()))
     }
 
@@ -561,7 +575,8 @@ impl FormBuilder {
             _ => "create",
         };
         let model = i18n.human_model_name(locale, &self.model, 1);
-        let keys = [format!("helpers.submit.{}.{action}", self.model), format!("helpers.submit.{action}")];
+        let of_model = self.keys(|model| format!("helpers.submit.{model}.{action}"));
+        let keys: Vec<String> = of_model.chain([format!("helpers.submit.{action}")]).collect();
         i18n.first_of(locale, &keys, &[("model", &model)]).unwrap_or_default().trim().to_string()
     }
 
@@ -601,12 +616,13 @@ impl FormBuilder {
             if let Some(index) = &index {
                 scope.push_str(&format!("[{index}]"));
             }
+            let model = translated(state, &object, model)?;
             let key = Struct::of(&object).and_then(|record| record.id().map(|id| id.to_string()));
             let is_destroyed = unsaved.is_some_and(|keys| match position {
                 Some(_) => key.is_some_and(|key| keys.contains(&key)),
                 None => true,
             });
-            Value::from_object(FormBuilder {
+            Ok(Value::from_object(FormBuilder {
                 form: self.form.clone(),
                 errors: Arc::new(self.errors.of_child(&association, position, Some(model.clone()))),
                 object,
@@ -615,7 +631,7 @@ impl FormBuilder {
                 index,
                 is_destroyed,
                 has_id: AtomicBool::default(),
-            })
+            }))
         };
         Unloaded::check(&object)?;
         let builders: Vec<Value> = match object.kind() {
@@ -625,11 +641,11 @@ impl FormBuilder {
                     let index = index.as_ref().map_or_else(|| position.into(), |index| index.clone());
                     nested(object, Some(index), Some(position))
                 };
-                all.map(numbered).collect()
+                all.map(numbered).collect::<Result<_, Error>>()?
             }
             // There is no such record.
             ValueKind::None if !is_given => Vec::new(),
-            _ => vec![nested(object, index, None)],
+            _ => vec![nested(object, index, None)?],
         };
         if kwargs.get::<Option<Value>>("caller")?.is_none() {
             return Ok(builders.into());
@@ -683,7 +699,8 @@ impl FormBuilder {
             model = model.to_lowercase();
         }
         let count = self.errors.len().to_string();
-        let keys = [format!("errors.template.header.{}", self.model), "errors.template.header".to_string()];
+        let of_model = self.keys(|model| format!("errors.template.header.{model}"));
+        let keys: Vec<String> = of_model.chain(["errors.template.header".to_string()]).collect();
         let header = i18n.first_of(locale, &keys, &[("count", &count), ("model", &model)]).unwrap_or_default();
         let items: String = self.errors.full_messages().iter().map(|message| format!("<li>{}</li>", escape_html(message))).collect();
         let attributes = Attributes::new([("id", "error_explanation")]).with(kwargs, &[])?;
@@ -725,7 +742,7 @@ impl Object for FormBuilder {
                 let kwargs = self.with_placeholder(page, &attribute, kwargs)?;
                 let (id, value) = (self.id(&attribute), self.attribute(&attribute)?);
                 let record = Struct::of(&self.object).and_then(|record| record.id().map(|id| format!("_{id}"))).unwrap_or_default();
-                let input = format!("{id}_trix_input_{}{record}", self.model);
+                let input = format!("{id}_trix_input_{}{record}", names_of(&self.model).last().unwrap_or_default());
                 let html = rich_text_area(page, &self.name(&attribute), &id, input.trim_end_matches('_'), &value, &kwargs)?;
                 Ok(self.mark(page, &attribute, html))
             }

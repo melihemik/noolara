@@ -2,6 +2,7 @@
 
 use super::App;
 use super::dispatch::{MIGRATE_PATH, filtered_path};
+use super::files::Content;
 use crate::controller::Context;
 use crate::error::Error;
 use crate::http::{Format, Response, status_text};
@@ -124,22 +125,22 @@ impl App {
 
     /// The lines around the one where it happened, if that is known.
     fn excerpt(&self, error: &Error) -> Option<Excerpt> {
-        let (path, name, line) = match error {
+        let (file, name, line) = match error {
             Error::Template(message) => {
                 // `undefined value (in posts/show.html:3)`, where the last one is the cause.
                 let (_, place) = message.rsplit_once("(in ")?;
                 let (name, line) = place.split(')').next()?.rsplit_once(':')?;
-                (self.views().views_dir().join(name), name.to_string(), line.parse().ok()?)
+                (self.views().source(name)?, name.to_string(), line.parse().ok()?)
             }
             Error::Panicked(_) => {
                 let (file, line) = current::panic_location()?;
                 // Relative to the workspace, which the app may be only a part of.
                 let path = self.config().root.ancestors().chain([Path::new(".")]).map(|dir| dir.join(&file)).find(|path| path.is_file())?;
-                (path, file, line)
+                (Content::File(path), file, line)
             }
             _ => return None,
         };
-        Excerpt::read(&path, name, line)
+        Excerpt::read(&file, name, line)
     }
 }
 
@@ -205,9 +206,9 @@ struct Line {
 }
 
 impl Excerpt {
-    fn read(path: &Path, name: String, line: usize) -> Option<Excerpt> {
+    fn read(file: &Content, name: String, line: usize) -> Option<Excerpt> {
         const AROUND: usize = 4;
-        let text = std::fs::read_to_string(path).ok()?;
+        let text = file.read_text().ok()?;
         let first = line.saturating_sub(AROUND).max(1);
         let lines = text.lines().enumerate().skip(first - 1).take(line + AROUND + 1 - first);
         let lines: Vec<Line> =
@@ -239,12 +240,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.html");
         std::fs::write(&path, (1..=20).map(|n| format!("line {n}\n")).collect::<String>()).unwrap();
-        let numbers = |line| Excerpt::read(&path, "a".into(), line).map(|e| e.lines.iter().map(|l| l.number).collect::<Vec<_>>());
+        let file = Content::File(path);
+        let numbers = |line| Excerpt::read(&file, "a".into(), line).map(|e| e.lines.iter().map(|l| l.number).collect::<Vec<_>>());
         assert_eq!(numbers(2), Some(vec![1, 2, 3, 4, 5, 6]));
         assert_eq!(numbers(10), Some((6..=14).collect()));
         assert_eq!(numbers(20), Some((16..=20).collect()));
         assert_eq!(numbers(99), None);
-        let excerpt = Excerpt::read(&path, "a".into(), 10).unwrap();
+        let excerpt = Excerpt::read(&file, "a".into(), 10).unwrap();
         assert_eq!(excerpt.lines.iter().find(|line| line.is_cause).unwrap().text, "line 10");
     }
 }

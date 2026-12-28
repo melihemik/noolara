@@ -16,7 +16,6 @@ use super::tags::Tag;
 use super::value::Unloaded;
 use minijinja::Environment;
 use minijinja::value::Value;
-use std::sync::Arc;
 
 /// Add a function that can also be used as a filter: `truncate(title)` and `title | truncate`.
 macro_rules! functions_and_filters {
@@ -27,7 +26,7 @@ macro_rules! functions_and_filters {
 }
 use functions_and_filters;
 
-pub(super) fn register(env: &mut Environment<'static>, services: &Arc<Services>) {
+pub(super) fn register(env: &mut Environment<'static>) {
     env.add_global("tag", Value::from_object(Tag));
     env.add_global("content_tag", Value::from_object(Tag));
     for name in ["length", "count"] {
@@ -44,6 +43,10 @@ pub(super) fn register(env: &mut Environment<'static>, services: &Arc<Services>)
     text::register(env);
     translation::register(env);
     turbo::register(env);
-    // The names of routes belong to the app.
-    urls::register(env, services);
+    urls::register(env);
+}
+
+/// Those for the routes of an app: `post_path(post)`.
+pub(super) fn register_routes(env: &mut Environment<'static>, services: &Services) {
+    urls::register_routes(env, services);
 }

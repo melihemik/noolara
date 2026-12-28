@@ -2,7 +2,7 @@
 
 use super::databases::{AllMigrations, Databases, PRIMARY, migrator};
 use super::hosts::AllowedHosts;
-use super::{App, AppInner, Assets, ImportMap, Middleware, Next, SeedFn};
+use super::{App, AppInner, Assets, Engine, ImportMap, Installed, Middleware, Next, Root, SeedFn};
 use crate::cache::{Cache, CacheStore};
 use crate::config::Config;
 use crate::controller::Context;
@@ -13,7 +13,7 @@ use crate::i18n::{self, I18n, Translations};
 use crate::mailer::Mail;
 use crate::monitoring::{self, ErrorReport, Event, Watchers};
 use crate::record::{Db, Migration, Migrator, Schema};
-use crate::routing::Router;
+use crate::routing::{Router, is_engine_name};
 use crate::security::{KeyGenerator, MessageEncryptor, MessageVerifier};
 use crate::support::Sanitizer;
 use crate::support::time::Clock;
@@ -21,6 +21,7 @@ use crate::view::{Extension, Services, ViewEngine};
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::future::Future;
+use std::panic::Location;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use tokio::sync::watch;
@@ -29,13 +30,16 @@ use tokio::sync::watch;
 pub struct Application {
     config: Box<Config>,
     router: Router,
+    /// Those that others need come before them. What comes later has the last word, and the
+    /// application comes after all engines.
+    engines: Vec<(Installed, Additions)>,
+    /// Where each of them was made, by its name.
+    origins: HashMap<String, &'static Location<'static>>,
+    additions: Additions,
     migrations: AllMigrations,
     seeds: Option<SeedFn>,
     middleware: Vec<Middleware>,
-    extensions: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
     initializers: Vec<Box<dyn FnOnce(&App) + Send>>,
-    i18n_setup: Vec<i18n::Setup>,
-    helpers: Vec<Extension>,
     jobs: crate::jobs::JobRegistry,
     recurring: Vec<crate::jobs::Recurring>,
     /// What can't work. [`Application::build`] tells.
@@ -49,6 +53,14 @@ pub struct Application {
     tasks: Vec<Task>,
     databases: Databases,
     watchers: Watchers,
+}
+
+/// Where the application can say something else than an engine.
+#[derive(Default)]
+struct Additions {
+    i18n: Vec<i18n::Setup>,
+    helpers: Vec<Extension>,
+    state: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
 }
 
 /// A command of the application's own, see [`Application::task`].
@@ -69,13 +81,13 @@ impl Application {
         Application {
             config: config.into(),
             router: Router::new(),
+            engines: Vec::new(),
+            origins: HashMap::new(),
+            additions: Additions::default(),
             migrations: AllMigrations::new(),
             seeds: None,
             middleware: Vec::new(),
-            extensions: HashMap::new(),
             initializers: Vec::new(),
-            i18n_setup: Vec::new(),
-            helpers: Vec::new(),
             jobs: crate::jobs::JobRegistry::new(),
             recurring: Vec::new(),
             problems: Vec::new(),
@@ -101,9 +113,44 @@ impl Application {
         self
     }
 
-    /// Draw routes (`config/routes.rb`).
+    /// Draw routes (`config/routes.rb`). The [engines](super::engine) that are
+    /// [mounted](Router::mount) there become a part of the application.
     pub fn routes(mut self, f: impl FnOnce(&mut Router)) -> Self {
         self.router.draw(f);
+        self.router.take_engines().into_iter().fold(self, Self::install)
+    }
+
+    /// Add an [engine](super::engine) that has no routes. Others need a place where they begin, see
+    /// [`Router::mount`].
+    pub fn engine(mut self, engine: Engine) -> Self {
+        if engine.has_routes() {
+            let name = engine.name();
+            let message = format!("the engine {name} has routes: say where they begin with r.mount(\"/{name}\", {name}::engine())");
+            self.problems.push(Error::Config(message));
+        }
+        self.install(engine)
+    }
+
+    fn install(mut self, engine: Engine) -> Self {
+        let (engine, migrations, parts) = engine.install();
+        let (name, origin) = (&engine.name, engine.origin);
+        match self.origins.insert(name.clone(), origin) {
+            // It's mounted twice.
+            Some(known) if known == origin => return self,
+            Some(known) => {
+                self.problems.push(Error::Config(format!("there are two engines with the name {name}: from {known} and {origin}")));
+            }
+            None if !is_engine_name(name) => {
+                self.problems.push(Error::Config(format!("an engine can't be called `{name}`: its name has to be like `help_desk`")));
+            }
+            None => {}
+        }
+        self.migrations.entry(PRIMARY.into()).or_default().all.extend(migrations);
+        // What the application says itself counts more, whether it's said before or after this.
+        let own = std::mem::take(&mut self.additions);
+        self = parts.into_iter().fold(self, |app, part| part(app));
+        let additions = std::mem::replace(&mut self.additions, own);
+        self.engines.push((engine, additions));
         self
     }
 
@@ -166,7 +213,7 @@ impl Application {
 
     /// Share a value with every request (`c.app().state::<T>()`).
     pub fn manage<T: Any + Send + Sync>(mut self, value: T) -> Self {
-        self.extensions.insert(TypeId::of::<T>(), Arc::new(value));
+        self.additions.state.insert(TypeId::of::<T>(), Arc::new(value));
         self
     }
 
@@ -179,7 +226,7 @@ impl Application {
     /// Add translations in code. The closure runs again when a file in `config/locales` has changed
     /// and `views.reload` is on, as it is in development.
     pub fn i18n(mut self, f: impl Fn(&mut I18n) + Send + Sync + 'static) -> Self {
-        self.i18n_setup.push(Box::new(f));
+        self.additions.i18n.push(Box::new(f));
         self
     }
 
@@ -201,7 +248,7 @@ impl Application {
     ///
     /// The closure runs again whenever templates are reloaded.
     pub fn helpers(mut self, f: impl Fn(&mut minijinja::Environment<'static>) + Send + Sync + 'static) -> Self {
-        self.helpers.push(Arc::new(f));
+        self.additions.helpers.push(Arc::new(f));
         self
     }
 
@@ -524,8 +571,17 @@ impl Application {
             return Err(Error::Config("cable.adapter = \"database\" needs a database: set database.url".into()));
         }
 
-        let translations = Arc::new(Translations::new(&config, self.i18n_setup)?);
-        let assets = Arc::new(Assets::new(&config));
+        let (engines, of_engines): (Vec<Installed>, Vec<Additions>) = self.engines.into_iter().unzip();
+        let (mut texts, mut helpers, mut state) = (Vec::new(), Vec::new(), HashMap::new());
+        let locales = engines.iter().map(|engine| engine.files.root("config/locales"));
+        let locales = locales.chain([Root::Dir(config.path("config/locales"))]);
+        for (files, added) in locales.zip(of_engines.into_iter().chain([self.additions])) {
+            texts.push((files, added.i18n));
+            helpers.extend(added.helpers);
+            state.extend(added.state);
+        }
+        let translations = Arc::new(Translations::new(&config, texts)?);
+        let assets = Arc::new(Assets::new(&config, &engines));
         let cache = Cache::configured(&config, databases.get(config.cache.database.as_deref()).ok(), &self.caches)?;
         let kept = cache.or_memory();
         let sessions = super::session::open_store(config.session.store, &kept, databases.primary())?;
@@ -535,14 +591,15 @@ impl Application {
             routes: routes.clone(),
             translations: translations.clone(),
             assets: assets.clone(),
-            import_map: ImportMap::new(&config)?,
+            import_map: ImportMap::new(&config, &engines)?,
+            engines: engines.clone(),
             fragments: cache.fragments(),
             stream_signer: MessageVerifier::new(keys.generate_key("turbo-stream")),
             cable_path: config.cable.path.clone(),
             mark_errors: config.views.field_with_errors,
             strict_loading: config.views.strict_loading,
             rich_text: rich_text.clone(),
-            extensions: self.helpers,
+            extensions: helpers,
         };
 
         let mailer = crate::mailer::Mailer::new(&config, self.mail)?;
@@ -558,6 +615,7 @@ impl Application {
             recurring.push(crate::jobs::Recurring::new("every day at 4:40am", &crate::mailbox::IncinerationJob {})?);
         }
         let views = ViewEngine::new(&config, services);
+        views.check_mounts(&routes)?;
 
         // The parts that need the whole app get to know it before it's complete.
         let app = App(Arc::new_cyclic(|app| AppInner {
@@ -574,9 +632,9 @@ impl Application {
             trusted_proxies,
             migrations: self.migrations,
             migrated: AtomicBool::new(false),
-            seeds: self.seeds,
+            seeds: engines.into_iter().flat_map(|engine| engine.seeds).chain(self.seeds).collect(),
             middleware: self.middleware,
-            extensions: self.extensions,
+            extensions: state,
             jobs: crate::jobs::JobSystem::new(&config, self.jobs, recurring, app.clone()),
             mailer: mailer.of_app(app.clone()),
             cable: crate::cable::Cable::new(&config, self.cable, app.clone()),

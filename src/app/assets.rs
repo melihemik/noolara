@@ -1,38 +1,35 @@
 //! Stylesheets, scripts and images (Propshaft's role).
 
-use crate::config::Config;
+use super::engine::Installed;
+use super::files::{Content, Root, relative};
+use crate::config::{AssetsConfig, Config};
 use crate::security::sha256_hex;
 use crate::support::lock;
 use percent_encoding::percent_decode_str;
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
 /// What comes with the framework: Turbo, Stimulus, Action Cable, Active Storage, and Trix with
 /// Action Text. A file of the app with the same name is used instead.
-const BUILT_IN: [(&str, &str); 8] = [
-    ("turbo.js", include_str!("../assets/turbo.js")),
-    ("stimulus.js", include_str!("../assets/stimulus.js")),
-    ("actioncable.js", include_str!("../assets/actioncable.js")),
-    ("activestorage.js", include_str!("../assets/activestorage.js")),
-    ("stimulus-loading.js", include_str!("../assets/stimulus-loading.js")),
-    ("trix.js", include_str!("../assets/trix.js")),
-    ("trix.css", include_str!("../assets/trix.css")),
-    ("actiontext.js", include_str!("../assets/actiontext.js")),
+const BUILT_IN: &[(&str, &[u8])] = &[
+    ("turbo.js", include_bytes!("../assets/turbo.js")),
+    ("stimulus.js", include_bytes!("../assets/stimulus.js")),
+    ("actioncable.js", include_bytes!("../assets/actioncable.js")),
+    ("activestorage.js", include_bytes!("../assets/activestorage.js")),
+    ("stimulus-loading.js", include_bytes!("../assets/stimulus-loading.js")),
+    ("trix.js", include_bytes!("../assets/trix.js")),
+    ("trix.css", include_bytes!("../assets/trix.css")),
+    ("actiontext.js", include_bytes!("../assets/actiontext.js")),
 ];
 
-/// What an asset is made of.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Content {
-    File(PathBuf),
-    BuiltIn(&'static str),
-}
-
 /// The files that `/assets/...` stands for. They are looked up in the directories of
-/// `assets.paths`, and their URLs change with their content, so that browsers can keep them.
+/// `assets.paths` and in those of [engines](crate::app::engine), and their URLs change with their
+/// content, so that browsers can keep them.
 pub struct Assets {
-    dirs: Vec<PathBuf>,
+    /// Those of the app come first, and those of the framework last.
+    roots: Vec<Root>,
     host: String,
     /// Whether files may change while the app runs.
     reload: bool,
@@ -40,40 +37,46 @@ pub struct Assets {
 }
 
 impl Assets {
-    pub(crate) fn new(config: &Config) -> Self {
+    pub(crate) fn new(config: &Config, engines: &[Installed]) -> Self {
+        let own = config.assets.paths.iter().map(|dir| Root::Dir(config.path(dir)));
+        let usual = AssetsConfig::default().paths;
+        let of_engines = engines.iter().rev().flat_map(|engine| usual.iter().map(|dir| engine.files.root(dir)));
         Assets {
-            dirs: config.assets.paths.iter().map(|dir| config.path(dir)).collect(),
+            roots: own.chain(of_engines).chain([Root::Program(BUILT_IN, String::new())]).collect(),
             host: config.assets.host.trim_end_matches('/').to_string(),
             reload: config.views.reload,
             digests: Mutex::default(),
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn in_dir(dir: PathBuf) -> Self {
-        Assets { dirs: vec![dir], host: String::new(), reload: true, digests: Mutex::default() }
-    }
-
-    /// The file of an asset: `find("application.css")`.
+    /// The file of an asset: `find("application.css")`. Some are in the program itself, and not in a
+    /// file: those of the framework, and in release builds those of engines.
     pub fn find(&self, name: &str) -> Option<PathBuf> {
-        let name = relative(name)?;
-        self.dirs.iter().map(|dir| dir.join(name)).find(|path| path.is_file())
+        match self.content(name)? {
+            Content::File(path) => Some(path),
+            Content::BuiltIn(_) => None,
+        }
     }
 
     pub(crate) fn content(&self, name: &str) -> Option<Content> {
-        let built_in = || BUILT_IN.iter().find(|(known, _)| *known == name).map(|(_, content)| Content::BuiltIn(content));
-        self.find(name).map(Content::File).or_else(built_in)
+        self.roots.iter().find_map(|root| root.find(name))
     }
 
     /// `asset_path("application.css")`: `/assets/application.css?v=1a2b3c4d`. Paths from the root
     /// (`/logo.png` in `public/`) and URLs stay as they are, and so do files in mails
     /// (`cid:logo.png`).
     pub fn path(&self, name: &str) -> String {
-        if name.starts_with('/') || name.contains("://") || name.starts_with("data:") || name.starts_with("cid:") {
+        if !is_asset(name) {
             return name.to_string();
         }
         let version = self.digest(name).map(|digest| format!("?v={digest}")).unwrap_or_default();
         format!("{}/assets/{name}{version}", self.host)
+    }
+
+    /// The same in an engine, whose own files come first: its `logo.png` is `shop/logo.png`.
+    pub(crate) fn path_in(&self, engine: Option<&str>, name: &str) -> String {
+        let own = engine.filter(|_| is_asset(name)).map(|engine| format!("{engine}/{name}"));
+        self.path(own.filter(|own| self.content(own).is_some()).as_deref().unwrap_or(name))
     }
 
     /// The version of an asset, which changes with its content. None if there is no such file.
@@ -83,30 +86,21 @@ impl Assets {
             return Some(digest.clone());
         }
         let content = self.content(name)?;
-        let modified = match &content {
-            Content::File(path) => path.metadata().ok()?.modified().ok(),
-            Content::BuiltIn(_) => None,
-        };
+        let modified = content.modified();
         if let Some((time, digest)) = known
             && time == modified
         {
             return Some(digest);
         }
-        let digest = match content {
-            Content::File(path) => sha256_hex(std::fs::read(path).ok()?),
-            Content::BuiltIn(content) => sha256_hex(content),
-        };
-        let digest = digest[..8].to_string();
+        let digest = sha256_hex(content.read().ok()?)[..8].to_string();
         lock(&self.digests).insert(name.to_string(), (modified, digest.clone()));
         Some(digest)
     }
 }
 
-/// A path below a directory, if it doesn't lead out of it.
-fn relative(path: &str) -> Option<&Path> {
-    let path = Path::new(path);
-    let is_inside = path.components().all(|part| matches!(part, Component::Normal(_)));
-    (is_inside && !path.as_os_str().is_empty() && !path.to_string_lossy().contains('\0')).then_some(path)
+/// Whether this is the name of an asset, and not an address already.
+fn is_asset(name: &str) -> bool {
+    !(name.starts_with('/') || name.contains("://") || name.starts_with("data:") || name.starts_with("cid:"))
 }
 
 /// The path of a request, decoded, without the slashes around it. None if it leads out of the
@@ -120,6 +114,15 @@ pub(super) fn requested_file(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::Files;
+    use crate::config::Environment;
+    use std::path::Path;
+
+    fn assets_in(dir: &Path, engines: &[Installed]) -> Assets {
+        let mut config = Config::defaults(Environment::Development);
+        config.assets.paths = vec![dir.display().to_string()];
+        Assets::new(&config, engines)
+    }
 
     #[test]
     fn assets() {
@@ -127,7 +130,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("icons")).unwrap();
         std::fs::write(dir.path().join("icons/a.svg"), "one").unwrap();
         std::fs::write(dir.path().join("../outside.txt"), "x").ok();
-        let assets = Assets::in_dir(dir.path().to_path_buf());
+        let assets = assets_in(dir.path(), &[]);
         let version = format!("/assets/icons/a.svg?v={}", &sha256_hex("one")[..8]);
         assert_eq!(assets.path("icons/a.svg"), version);
         assert_eq!(assets.path("missing.css"), "/assets/missing.css");
@@ -146,13 +149,38 @@ mod tests {
     #[test]
     fn built_in_scripts() {
         let dir = tempfile::tempdir().unwrap();
-        let assets = Assets::in_dir(dir.path().to_path_buf());
+        let assets = assets_in(dir.path(), &[]);
         for (name, _) in BUILT_IN {
             assert!(assets.path(name).contains("?v=") && matches!(assets.content(name), Some(Content::BuiltIn(_))), "{name}");
+            assert_eq!(assets.find(name), None);
         }
         std::fs::write(dir.path().join("turbo.js"), "mine").unwrap();
         assert_eq!(assets.path("turbo.js"), format!("/assets/turbo.js?v={}", &sha256_hex("mine")[..8]));
         assert_eq!(assets.content("other.js"), None);
+    }
+
+    #[test]
+    fn those_of_engines() {
+        let files = Files::embedded(&[
+            ("app/assets/stylesheets/shop/application.css", b"shop"),
+            ("app/assets/images/shop/logo.svg", b"logo"),
+            ("app/javascript/shop/application.js", b"js"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("shop")).unwrap();
+        std::fs::write(dir.path().join("application.css"), "app").unwrap();
+        std::fs::write(dir.path().join("shop/logo.svg"), "another logo").unwrap();
+        let assets = assets_in(dir.path(), &[Installed::new("shop", files)]);
+        let path = |file: &str, content: &str| format!("/assets/{file}?v={}", &sha256_hex(content)[..8]);
+        assert_eq!(assets.path("shop/application.css"), path("shop/application.css", "shop"));
+        assert_eq!(assets.path("shop/logo.svg"), path("shop/logo.svg", "another logo"), "the app has its own");
+        // In templates of the engine.
+        assert_eq!(assets.path_in(Some("shop"), "application.css"), path("shop/application.css", "shop"));
+        assert_eq!(assets.path_in(Some("shop"), "application.js"), path("shop/application.js", "js"));
+        assert_eq!(assets.path_in(Some("shop"), "shop/logo.svg"), path("shop/logo.svg", "another logo"));
+        assert_eq!(assets.path_in(Some("shop"), "/logo.svg"), "/logo.svg");
+        assert_eq!(assets.path_in(Some("blog"), "application.css"), path("application.css", "app"));
+        assert_eq!(assets.path_in(None, "application.css"), path("application.css", "app"));
     }
 
     #[test]

@@ -28,6 +28,7 @@
 //! |---|---|
 //! | Put an application together, and know what happens to a request | [`app`] |
 //! | Say which address leads where | [`routing`] |
+//! | Share a part of an application with others, or take one of theirs | [`app::engine`] |
 //! | Answer requests: parameters, sessions, cookies, filters, redirects, streams | [`controller`] |
 //! | Write pages and forms, with Turbo and Stimulus | [`view`] |
 //! | Describe models, and find, check and save records | [`record`] |
@@ -88,7 +89,7 @@ pub mod view;
 
 pub use cli::main as run;
 pub use error::{Error, Result};
-pub use noolara_macros::{Model, Polymorphic};
+pub use noolara_macros::{Model, Polymorphic, files};
 
 /// The template engine, for [helpers of your own](app::Application::helpers).
 pub use minijinja;

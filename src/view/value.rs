@@ -171,6 +171,8 @@ impl Object for Unloaded {
 struct Key {
     /// What `to_param` returned when the record was loaded or saved, if that isn't just its key.
     param: Option<Arc<str>>,
+    /// The namespace of the model, which is known once the record was loaded or saved.
+    namespace: Option<&'static str>,
     /// Parameters that don't fit their attributes.
     refused: Vec<Refused>,
 }
@@ -181,9 +183,9 @@ fn is_for_templates<S>() -> bool {
 }
 
 /// Called by the primary key of a record, so that templates know which field it is.
-pub(crate) fn report_key<S: Serializer>(param: Option<&Arc<str>>, refused: &[Refused]) {
+pub(crate) fn report_key<S: Serializer>(param: Option<&Arc<str>>, namespace: Option<&'static str>, refused: &[Refused]) {
     if is_for_templates::<S>() {
-        KEY.set(Some(Key { param: param.cloned(), refused: refused.to_vec() }));
+        KEY.set(Some(Key { param: param.cloned(), namespace, refused: refused.to_vec() }));
     }
 }
 
@@ -228,6 +230,8 @@ pub(crate) struct Struct {
     /// The field with the primary key.
     key: &'static str,
     param: Option<Arc<str>>,
+    /// `"shop"`
+    pub namespace: Option<&'static str>,
     refused: Vec<Refused>,
     /// Associations and what is about to change.
     unsaved: Vec<(&'static str, Unsaved)>,
@@ -288,7 +292,7 @@ impl Struct {
 
     /// Changes whenever the record does: `blog_posts/7-20261222101530000000`.
     pub fn cache_key(&self) -> String {
-        let name = self.plural();
+        let name = self.namespace.map_or_else(|| self.plural(), |namespace| format!("{namespace}/{}", self.plural()));
         let Some(id) = self.id() else { return format!("{name}/new") };
         let changed = self.field("updated_at").map(|time| time.to_string().replace(|c: char| !c.is_ascii_digit(), ""));
         match changed.filter(|time| !time.is_empty()) {
@@ -557,6 +561,7 @@ macro_rules! fields {
                 if let Some(key) = KEY.take() {
                     self.fields.key = name;
                     self.fields.param = key.param;
+                    self.fields.namespace = key.namespace;
                     self.fields.refused = key.refused;
                 }
                 if let Some(changes) = UNSAVED.take() {

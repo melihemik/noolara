@@ -33,7 +33,9 @@ pub(crate) mod builder;
 mod cors;
 pub(crate) mod databases;
 mod dispatch;
+pub mod engine;
 mod errors;
+mod files;
 mod hosts;
 mod importmap;
 mod schema;
@@ -42,6 +44,10 @@ mod static_files;
 
 pub use assets::Assets;
 pub use builder::Application;
+pub use engine::Engine;
+pub(crate) use engine::Installed;
+pub use files::Files;
+pub(crate) use files::{Content, Root};
 pub(crate) use importmap::ImportMap;
 
 use crate::cache::Cache;
@@ -104,7 +110,8 @@ pub(crate) struct AppInner {
     migrations: AllMigrations,
     /// Whether all migrations are known to have run.
     migrated: AtomicBool,
-    seeds: Option<SeedFn>,
+    /// Those of engines come first.
+    seeds: Vec<SeedFn>,
     middleware: Vec<Middleware>,
     extensions: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
     jobs: crate::jobs::JobSystem,
@@ -276,15 +283,15 @@ impl App {
     }
 
     pub(crate) fn has_seeds(&self) -> bool {
-        self.0.seeds.is_some()
+        !self.0.seeds.is_empty()
     }
 
-    /// Run `db/seeds`.
+    /// Run `db/seeds`, after those of [engines](engine).
     pub async fn seed(&self) -> Result<()> {
-        match &self.0.seeds {
-            Some(f) => self.scope(f(self.clone())).await,
-            None => Ok(()),
+        for seeds in &self.0.seeds {
+            self.scope(seeds(self.clone())).await?;
         }
+        Ok(())
     }
 
     /// The app that the running request, job or seed belongs to. That way models can use it, for

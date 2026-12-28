@@ -209,8 +209,8 @@ impl Mailer {
         let locale = &region.locale;
         let (html_body, text_body) = (html_body?, text_body?);
         if html_body.is_none() && text_body.is_none() {
-            let dir = app.views().views_dir().display();
-            return Err(Error::MissingTemplate(format!("{template}.html or {template}.text in {dir}")));
+            let place = app.views().place_of(template);
+            return Err(Error::MissingTemplate(format!("{template}.html or {template}.text in {place}")));
         }
 
         let is_simple = |value: &minijinja::Value| matches!(value.kind(), ValueKind::String | ValueKind::Number);

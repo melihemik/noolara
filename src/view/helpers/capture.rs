@@ -1,6 +1,6 @@
 //! Pages out of pieces: partials, content for the layout, cached fragments.
 
-use super::super::engine::RenderState;
+use super::super::engine::{RenderState, own_name};
 use super::super::tags::{self, block, class_names, error, html_of, is_nothing, safe, text_of};
 use super::super::value::{Struct, Unloaded, merge};
 use crate::monitoring;
@@ -65,6 +65,7 @@ struct Partial {
 }
 
 /// `render("form")` in `posts/new.html` is `posts/_form.html`, or else `application/_form.html`.
+/// The partials of an engine are those that its templates mean first.
 fn find(state: &State, page: &RenderState, name: &str) -> Result<Partial, Error> {
     let (dir, base) = name.rsplit_once('/').unwrap_or(("", name));
     let base = base.trim_start_matches('_');
@@ -72,31 +73,42 @@ fn find(state: &State, page: &RenderState, name: &str) -> Result<Partial, Error>
     let here = current.rsplit_once('/').map_or("", |(dir, _)| dir);
     let namespace = here.rsplit_once('/').map_or("", |(namespace, _)| namespace);
     let within = |dir: &str, rest: &str| [dir, rest].iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join("/");
-    let dirs =
-        if name.contains('/') { vec![dir.to_string(), within(namespace, dir)] } else { vec![here.to_string(), "application".to_string()] };
+    let engine = page.engine_of(current);
+    let own = |dir: &str| engine.and_then(|engine| own_name(engine, &format!("{dir}/"))).map(|dir| dir.trim_end_matches('/').to_string());
+    let dirs: Vec<String> = match (name.contains('/'), engine) {
+        (true, None) => vec![dir.into(), within(namespace, dir)],
+        (true, Some(_)) => [within(namespace, dir)].into_iter().chain(own(dir)).chain([dir.into()]).collect(),
+        (false, _) => [here.into()].into_iter().chain(own("application")).chain(["application".into()]).collect(),
+    };
     // A Turbo Stream shows the same partials as the page.
     let extension = current.rsplit_once('.').map_or("html", |(_, extension)| extension);
-    let mut looked_for = Vec::new();
+    let mut looked_for: Vec<String> = Vec::new();
     for dir in dirs {
         for extension in [extension, "html"] {
             let partial = within(&dir, &format!("_{base}"));
             if let Some(file) = page.templates.file(&partial, extension, &page.locale, page.variant.as_deref()) {
                 return Ok(Partial { file, name: base.replace('-', "_") });
             }
-            looked_for.push(format!("{partial}.{extension}"));
+            let file = format!("{partial}.{extension}");
+            if !looked_for.contains(&file) {
+                looked_for.push(file);
+            }
         }
     }
-    looked_for.dedup();
     let message = format!("app/views/{} for render({name:?})", looked_for.join(" or "));
     Err(Error::new(ErrorKind::TemplateNotFound, message))
 }
 
-/// The partial of a record: `posts/_post.html`.
+/// The partial of a record: `posts/_post.html`. Those of an engine are in `shop/products`.
 fn find_for(state: &State, page: &RenderState, record: &Value) -> Result<Partial, Error> {
     let Some(model) = Struct::of(record) else {
         return Err(error(format!("render needs the name of a partial or a record, not {}", record.kind())));
     };
-    find(state, page, &format!("{}/{}", model.plural(), model.model()))
+    let name = format!("{}/{}", model.plural(), model.model());
+    match model.namespace.map(|namespace| find(state, page, &format!("{namespace}/{name}"))) {
+        Some(Ok(partial)) => Ok(partial),
+        missing => find(state, page, &name).map_err(|e| missing.and_then(Result::err).unwrap_or(e)),
+    }
 }
 
 const OPTIONS: [&str; 8] = ["caller", "collection", "object", "as", "spacer_template", "layout", "cached", "locals"];
@@ -216,6 +228,10 @@ fn fragment_key(page: &RenderState, template: &str, keys: &[Value]) -> Result<St
     if page.is_elsewhere {
         // It has URLs where others have paths.
         key.push_str(&format!("@{}", page.base_url));
+    }
+    if let Some(mount) = page.mount_of(template) {
+        // Links lead somewhere else if the engine is mounted twice.
+        key.push_str(&format!("/{}", page.services.routes.mounts()[mount].name));
     }
     for part in keys {
         key.push('/');

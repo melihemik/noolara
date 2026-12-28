@@ -17,12 +17,12 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 /// The partials of the framework. An app can have its own of the same names in `app/views`.
-pub(crate) const TEMPLATES: [(&str, &str); 5] = [
-    ("rich_text/_text.html", include_str!("templates/_text.html")),
-    ("rich_text/_file.html", include_str!("templates/_file.html")),
-    ("rich_text/_image.html", include_str!("templates/_image.html")),
-    ("rich_text/_content.html", include_str!("templates/_content.html")),
-    ("rich_text/_missing.html", include_str!("templates/_missing.html")),
+pub(crate) const TEMPLATES: &[(&str, &[u8])] = &[
+    ("rich_text/_text.html", include_bytes!("templates/_text.html")),
+    ("rich_text/_file.html", include_bytes!("templates/_file.html")),
+    ("rich_text/_image.html", include_bytes!("templates/_image.html")),
+    ("rich_text/_content.html", include_bytes!("templates/_content.html")),
+    ("rich_text/_missing.html", include_bytes!("templates/_missing.html")),
 ];
 
 pub(super) const FILE: &str = "rich_text/file";

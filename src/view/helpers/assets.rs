@@ -40,7 +40,7 @@ fn path_of(state: &State, file: &Value, extension: &str) -> Result<String, Error
     }
     if file.as_str().is_none() {
         // An attachment, for example.
-        return url_of(&*RenderState::of(state)?, file);
+        return url_of(state, file);
     }
     let mut name = text_of(file);
     let file_name = name.split(['?', '#']).next().unwrap_or_default();
@@ -48,7 +48,7 @@ fn path_of(state: &State, file: &Value, extension: &str) -> Result<String, Error
         name.push_str(extension);
     }
     let page = RenderState::of(state)?;
-    Ok(page.reachable(page.services.assets.path(&name)))
+    Ok(page.reachable(page.services.assets.path_in(page.engine_of(state.name()), &name)))
 }
 
 /// Attributes for a script or style: `nonce=true` is the nonce of the page.
@@ -98,7 +98,7 @@ fn javascript_tag(state: &State, args: Rest<Value>) -> Result<Value, Error> {
 }
 
 /// The modules of `app/javascript` and those of `config/importmap.toml`, and a script that
-/// starts with `application.js`.
+/// starts with `application.js`. In an engine that is its own `shop/application.js`.
 fn javascript_importmap_tags(state: &State, entry: Option<String>) -> Result<Value, Error> {
     let page = RenderState::of(state)?;
     let nonce = page.csp_nonce();
@@ -113,14 +113,22 @@ fn javascript_importmap_tags(state: &State, entry: Option<String>) -> Result<Val
     let mut map_attributes = script("importmap");
     map_attributes.set_default("data-turbo-track", "reload");
     let mut tags = vec![element("script", &map_attributes, &map)];
-    let mut preloaded: Vec<&str> = modules.iter().filter(|module| module.preload).map(|module| module.url.as_str()).collect();
+    let entry = entry.unwrap_or_else(|| "application".into());
+    let of = |name: &str| modules.iter().find(|module| module.name == name);
+    let own = page.engine_of(state.name()).and_then(|engine| of(&format!("{engine}/{entry}")));
+    let (entry, engine) = match own.or_else(|| of(&entry)) {
+        Some(module) => (module.name.clone(), module.engine.as_deref()),
+        None => (entry, None),
+    };
+    let mut preloaded: Vec<&str> =
+        modules.iter().filter(|module| module.is_preloaded_by(engine)).map(|module| module.url.as_str()).collect();
     preloaded.dedup();
     for url in preloaded {
         let mut link = Attributes::new([("rel", "modulepreload"), ("href", url)]);
         nonce.iter().for_each(|nonce| link.set_default("nonce", nonce));
         tags.push(void_element("link", &link));
     }
-    let entry = serde_json::Value::from(entry.unwrap_or_else(|| "application".into())).to_string().replace("</", "<\\/");
+    let entry = serde_json::Value::from(entry).to_string().replace("</", "<\\/");
     tags.push(element("script", &script("module"), &format!("import {entry}")));
     Ok(safe(tags.join("\n")))
 }
@@ -241,7 +249,7 @@ fn auto_discovery_link_tag(state: &State, kind: String, target: Value, kwargs: K
         ("rel", "alternate".to_string()),
         ("type", mime.to_string()),
         ("title", kind.to_uppercase()),
-        ("href", url_of(&*RenderState::of(state)?, &target)?),
+        ("href", url_of(state, &target)?),
     ]);
     Ok(safe(void_element("link", &link.with(&kwargs, &[])?)))
 }
