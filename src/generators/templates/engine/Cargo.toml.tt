@@ -1,0 +1,29 @@
+[package]
+name = "<%= app %>"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+# The database for working on the engine. An application has one already, and leaves this out with
+# `default-features = false`.
+default = ["<%= feature %>"]
+<%= feature %> = ["noolara/<%= feature %>"]
+
+[dependencies]
+noolara = <%= noolara %>
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+<% if not is_member %>
+
+# Passwords take long to check, and without optimization very long.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+# The engine is a workspace of its own, also inside of another one.
+[workspace]
+<% endif %>

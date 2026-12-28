@@ -37,7 +37,7 @@ impl Blueprint {
     /// The model with its table and fixtures.
     pub fn write(&self, run: &Run) -> Result<()> {
         let (file, class) = (self.name.one(), self.name.class());
-        let table = tableize(&class);
+        let table = run.scoped("_", &tableize(&class));
         if run.has("migration") {
             create_table(run, &table, &self.fields)?;
         }
@@ -72,8 +72,8 @@ impl Blueprint {
                 .into_iter()
                 .map(|label| context! { label, lines => self.fields.iter().flat_map(|field| field.fixture(label)).collect::<Vec<_>>() })
                 .collect();
-            let place = run.database().map(|name| format!("{name}/")).unwrap_or_default();
-            run.create(&format!("tests/fixtures/{place}{table}.yml"), "model/fixtures.yml", context! { class, table, fixtures })?;
+            let place = run.database().map(|name| format!("{name}/")).unwrap_or_default() + &tableize(&class);
+            run.create(&format!("tests/fixtures/{place}.yml"), "model/fixtures.yml", context! { class, table, fixtures })?;
         }
         for other in run.files.names_in("src/models").iter().filter_map(|name| name.strip_suffix(".rs")).filter(|other| **other != file) {
             let path = format!("src/models/{other}.rs");
@@ -219,12 +219,14 @@ pub(super) fn find_parents(run: &Run, fields: &mut [Field], class: Option<&str>)
         other => return Err(Error::msg(format!("--primary-key-type={other} is not possible, only uuid and bigint"))),
     };
     for field in fields.iter_mut().filter(|field| field.is_reference()) {
+        field.engine = run.engine().map(String::from);
         let mut keys = Vec::new();
         for parent in field.parents() {
             let (model, parent) = (run.files.read(&format!("src/models/{parent}.rs")), camelize(parent));
             keys.push(if model.is_empty() { has_uuids } else { model.contains("pub id: Id<Uuid>") });
             if model.is_empty() && Some(parent.as_str()) != class {
-                run.hint(format!("There is no model {parent} yet: generate model {parent}"));
+                let limit = if run.engine().is_some() { ". An engine doesn't know the models of its application" } else { "" };
+                run.hint(format!("There is no model {parent} yet: generate model {parent}{limit}"));
             }
         }
         field.key = match &keys[..] {

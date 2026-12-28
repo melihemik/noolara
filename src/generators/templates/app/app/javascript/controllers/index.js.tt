@@ -1,4 +1,4 @@
-// Finds app/javascript/controllers/*_controller.js.
-import { application } from "controllers/application"
+// Finds app/javascript/<%= prefix %>controllers/*_controller.js.
+import { application } from "<%= prefix %>controllers/application"
 import { eagerLoadControllersFrom } from "@hotwired/stimulus-loading"
-eagerLoadControllersFrom("controllers", application)
+eagerLoadControllersFrom("<%= prefix %>controllers", application)

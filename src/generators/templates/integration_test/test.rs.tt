@@ -3,5 +3,5 @@ use crate::support::client;
 #[tokio::test]
 async fn <%= name %>() {
     let client = client().await;
-    client.get("/").await.assert_ok();
+    client.get("<%= mount or "/" %>").await.assert_ok();
 }

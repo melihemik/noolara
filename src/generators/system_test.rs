@@ -14,10 +14,10 @@ test = false
 ";
 
 const WORKFLOW: &str = ".github/workflows/ci.yml";
-const TESTS: &str = "- run: cargo test";
+const TESTS: &str = "- run: cargo test --workspace";
 const ALL_TESTS: &str = "\
-- run: cargo test
-      - run: cargo test --test system
+- run: cargo test --workspace
+      - run: cargo test --workspace --test system
       - name: Keep pictures of the pages where something went wrong
         if: failure()
         uses: actions/upload-artifact@v4

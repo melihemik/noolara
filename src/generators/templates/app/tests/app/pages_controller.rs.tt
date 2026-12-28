@@ -2,7 +2,11 @@ use crate::support::client;
 
 #[tokio::test]
 async fn home() {
+<% if engine %>
+    client().await.get("<%= mount %>").await.assert_ok().assert_select("h1", "Hello world");
+<% else %>
     let client = client().await;
     client.get("/").await.assert_ok().assert_select("h1", "Hello world");
     client.get("/up").await.assert_ok();
+<% endif %>
 }

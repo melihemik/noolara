@@ -1,0 +1,8 @@
+<h1>{{ t("<%= engine %>.hello") }}</h1>
+
+<p>This is the engine <%= title %>, and it works. What you see is in <code>app/views/<%= engine %>/pages/home.html</code>.</p>
+
+<p>Next, for example:</p>
+
+<pre><code>cargo run -- generate scaffold Product name:string! description:text
+cargo run -- db:migrate</code></pre>

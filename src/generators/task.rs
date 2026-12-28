@@ -17,11 +17,12 @@ pub(super) fn task(run: &Run) -> Result<()> {
         return Err(Error::msg(format!("which tasks? For example: generate task {name} send clean")));
     }
     let named: Vec<_> = tasks.iter().map(|task| context! { name => task, function => identifier(task) }).collect();
-    run.create(&format!("src/tasks/{name}.rs"), "task/task.rs", context! { name, tasks => named })?;
+    let group = run.scoped(":", &name);
+    run.create(&format!("src/tasks/{name}.rs"), "task/task.rs", context! { name, group, tasks => named })?;
     run.files.declare("src/tasks/mod.rs", &[&format!("mod {};", identifier(&name))])?;
     for task in &tasks {
         let about = humanize(&format!("{task}_{name}"));
-        let registration = format!(".task(\"{name}:{task}\", \"{about}\", {}::{})", identifier(&name), identifier(task));
+        let registration = format!(".task(\"{group}:{task}\", \"{about}\", {}::{})", identifier(&name), identifier(task));
         run.files.insert("src/tasks/mod.rs", "// noolara:tasks", &registration)?;
     }
     Ok(())

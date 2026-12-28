@@ -1,0 +1,42 @@
+//! <%= title %>: an engine, which is a part of other applications. They take it with
+//! `r.mount("/<%= library %>", <%= library %>::engine());`.
+
+pub mod channels;
+pub mod controllers;
+pub mod db;
+pub mod jobs;
+pub mod mailers;
+pub mod models;
+pub mod routes;
+pub mod tasks;
+
+use noolara::app::Engine;
+use noolara::prelude::*;
+
+/// What applications mount. It has `<%= library %>` in front of the names of its tables, templates and
+/// translations, because an application has such things too.
+pub fn engine() -> Engine {
+    Engine::new("<%= library %>")
+        .files(noolara::files!())
+        .routes(routes::draw)
+        .migrations(db::migrate::all())
+        .seeds(db::seeds::run)
+        .include(jobs::register)
+        .include(mailers::register)
+        .include(channels::register)
+        .include(tasks::register)
+}
+
+/// A small application around it, for working on the engine: `cargo run` starts it, and tests use
+/// it too.
+#[doc(hidden)]
+pub fn application(config: Config) -> Application {
+    Application::with_config(config).routes(|r| {
+<% if is_api %>
+        r.health_check("/up");
+<% else %>
+        r.redirect_with_status("/", "/<%= library %>", 302);
+<% endif %>
+        r.mount("/<%= library %>", engine());
+    })
+}

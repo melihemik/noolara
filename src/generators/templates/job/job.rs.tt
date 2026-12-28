@@ -11,6 +11,13 @@ pub struct <%= class %> {
 }
 
 impl Job for <%= class %> {
+<% if engine %>
+    /// The application may have a <%= class %> as well.
+    fn job_name() -> String {
+        "<%= type_name %>".into()
+    }
+
+<% endif %>
 <% if queue %>
     fn queue() -> &'static str {
         "<%= queue %>"

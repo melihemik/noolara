@@ -1,3 +1,4 @@
+<% set url = mount ~ url %>
 use crate::support::client;
 use <%= library %>::models::<%= class %>;
 use noolara::prelude::*;

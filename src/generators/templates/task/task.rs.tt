@@ -1,7 +1,7 @@
 use noolara::prelude::*;
 <% for task in tasks %>
 
-/// `cargo run -- <%= name %>:<%= task.name %>`
+/// `cargo run -- <%= group %>:<%= task.name %>`
 pub async fn <%= task.function %>(_app: App, _args: Vec<String>) -> Result<()> {
     println!("Tell me what to do in src/tasks/<%= name %>.rs");
     Ok(())

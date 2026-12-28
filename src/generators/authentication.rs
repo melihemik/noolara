@@ -3,10 +3,16 @@
 use super::Run;
 use super::field::{Key, parse_all};
 use super::migration::create_table;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use minijinja::context;
 
 pub(super) fn authentication(run: &Run) -> Result<()> {
+    if let Some(engine) = run.engine() {
+        return Err(Error::msg(format!(
+            "{engine} is an engine, and people sign in to the application that it's in. The documentation of `noolara::app::engine` says \
+             how it gets to know them"
+        )));
+    }
     let has_uuids = run.option("primary-key-type") == "uuid";
     let values = context! {
         library => run.library(),

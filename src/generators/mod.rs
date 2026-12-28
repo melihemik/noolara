@@ -19,11 +19,16 @@
 //! And if the code itself should look different, `lib/templates` can have templates that take the
 //! place of the [built-in ones](https://github.com/melihemik/noolara/tree/main/src/generators/templates),
 //! such as `lib/templates/scaffold/index.html.tt`.
+//!
+//! `noolara new shop --engine` makes an [engine](crate::app::engine). What is generated there belongs
+//! to it, because its settings say `engine = "shop"`: the model `Product` has the table
+//! `shop_products`, for example, and its templates are in `app/views/shop/products`.
 
 mod app;
 mod authentication;
 mod channel;
 mod controller;
+mod engine;
 mod field;
 mod files;
 mod integration_test;
@@ -44,7 +49,7 @@ pub use app::new_app;
 
 use crate::app::databases::PRIMARY;
 use crate::error::{Error, Result};
-use crate::support::similar;
+use crate::support::{camelize, similar};
 use files::{Files, OnConflict};
 use minijinja::{Value, context};
 use name::Name;
@@ -310,6 +315,8 @@ const OPTIONS: &[Opt] = &[
     Opt { name: "test", usage: "--no-test", about: "Without tests", default: "true" },
     Opt { name: "system-test", usage: "--system-test", about: "With a test in a browser, too", default: "false" },
     Opt { name: "queue", usage: "--queue=NAME", about: "The queue for the job", default: "default" },
+    // Only in the settings.
+    Opt { name: "engine", usage: "--engine=NAME", about: "The engine that this is", default: "" },
 ];
 
 const GENERAL_OPTIONS: &str = "  -f, --force                  Overwrite files that exist already
@@ -343,6 +350,22 @@ impl Run {
         Some(self.option("database")).filter(|name| *name != PRIMARY)
     }
 
+    /// The name of the engine, if this isn't an application.
+    fn engine(&self) -> Option<&str> {
+        Some(self.option("engine")).filter(|name| !name.is_empty())
+    }
+
+    /// What others know something by. In an engine that begins with its name: `shop_products`,
+    /// `shop/user_mailer`, `shop:reports`.
+    fn scoped(&self, separator: &str, name: &str) -> String {
+        self.engine().map_or_else(|| name.to_string(), |engine| format!("{engine}{separator}{name}"))
+    }
+
+    /// The same for the name of a type: `CleanupJob`, or `Shop::CleanupJob`.
+    fn type_name(&self, class: &str) -> String {
+        self.engine().map_or_else(|| class.to_string(), |engine| format!("{}::{class}", camelize(engine)))
+    }
+
     /// The first argument.
     fn name(&self) -> Result<Name> {
         let name = self.arguments.first().ok_or_else(|| Error::msg("a name is missing; see --help"))?;
@@ -355,7 +378,7 @@ impl Run {
         if name.namespace.is_empty() {
             return Ok(name);
         }
-        let better = crate::support::camelize(&name.prefixed(&name.given));
+        let better = camelize(&name.prefixed(&name.given));
         Err(Error::msg(format!("this can't have a namespace; call it {better}")))
     }
 
@@ -373,6 +396,7 @@ impl Run {
     }
 
     fn render(&self, template: &str, values: Value) -> Result<String> {
+        let values = context! { ..templates::of_engine(self.engine()), ..values };
         templates::render(self.files.root(), template, values)
     }
 
@@ -518,13 +542,17 @@ fn parse(root: &Path, generator: &Generator, args: &[String], undoes: bool) -> R
             arg => arguments.push(arg.to_string()),
         }
     }
+    let engine = options.get("engine").filter(|name| !name.is_empty()).cloned();
+    if engine.is_some() && options.get("database").is_some_and(|name| name != PRIMARY) {
+        return Err(Error::msg("the tables of an engine are in the main database of the application that it's in"));
+    }
     let expected = generator.arguments.split_whitespace().count();
     if !generator.arguments.contains('[')
         && let Some(surplus) = arguments.get(expected)
     {
         return Err(Error::msg(format!("{} doesn't know what to do with {surplus}\n\n{}", generator.name, generator.help())));
     }
-    let files = Files::new(root, on_conflict).undoing(undoes).pretending(pretends);
+    let files = Files::new(root, on_conflict).of_engine(engine.as_deref()).undoing(undoes).pretending(pretends);
     Ok(Run { files, arguments, options, hints: RefCell::default() })
 }
 

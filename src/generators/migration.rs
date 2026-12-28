@@ -20,7 +20,11 @@ fn module_of(database: Option<&str>) -> String {
 const SCHEMA: &str = "src/db/schema.rs";
 
 pub(super) fn migration(run: &Run) -> Result<()> {
-    let name = run.plain_name()?.given;
+    let given = run.plain_name()?.given;
+    let table =
+        given.strip_prefix("create_").filter(|table| !table.starts_with("join_table")).map(|table| table_of(run, table)).transpose()?;
+    // `CreatePost` makes a table with the name `posts` as well.
+    let name = table.as_ref().map_or(given, |table| format!("create_{table}"));
     if run.files.is_undoing() {
         return write(run, &name, Vec::new());
     }
@@ -36,12 +40,12 @@ pub(super) fn migration(run: &Run) -> Result<()> {
         let [a, b] = &given[..] else {
             return Err(Error::msg("which two tables? For example: generate migration CreateJoinTablePostsTags posts tags"));
         };
-        return write(run, &name, vec![format!("s.create_join_table(\"{}\", \"{}\");", table_of(a)?, table_of(b)?)]);
+        return write(run, &name, join_table(run, a, b)?);
     }
     let mut fields = parse_all(run.rest())?;
     super::model::find_parents(run, &mut fields, None)?;
-    if let Some(table) = name.strip_prefix("create_") {
-        return create_table(run, &table_of(table)?, &fields);
+    if let Some(table) = table {
+        return create_table(run, &table, &fields);
     }
     for field in fields.iter().filter(|field| !field.has_column()) {
         let declaration = field.declaration().pop().unwrap_or_default();
@@ -49,10 +53,10 @@ pub(super) fn migration(run: &Run) -> Result<()> {
     }
     let columns = fields.iter().filter(|field| field.has_column());
     let lines = if let Some((_, table)) = name.strip_prefix("add_").and_then(|rest| rest.rsplit_once("_to_")) {
-        let table = table_of(table)?;
+        let table = table_of(run, table)?;
         columns.map(|field| add_column(&table, field)).collect()
     } else if let Some((_, table)) = name.strip_prefix("remove_").and_then(|rest| rest.rsplit_once("_from_")) {
-        let table = table_of(table)?;
+        let table = table_of(run, table)?;
         columns.map(|field| remove_column(&table, field)).collect()
     } else if !fields.is_empty() {
         return Err(Error::msg(format!(
@@ -65,9 +69,29 @@ pub(super) fn migration(run: &Run) -> Result<()> {
     write(run, &name, lines)
 }
 
-/// `Post` and `posts` are both about the table `posts`.
-fn table_of(name: &str) -> Result<String> {
-    Ok(pluralize(&singularize(&checked(name)?)))
+/// `Post` and `posts` are both about the table `posts`. In an engine it's `shop_posts`, which can
+/// be said as well.
+fn table_of(run: &Run, name: &str) -> Result<String> {
+    let table = pluralize(&singularize(&checked(name)?));
+    let has_prefix = run.engine().is_some_and(|engine| table.strip_prefix(engine).is_some_and(|rest| rest.starts_with('_')));
+    Ok(if has_prefix { table } else { run.scoped("_", &table) })
+}
+
+/// A table that says which records of two others belong together.
+fn join_table(run: &Run, a: &str, b: &str) -> Result<Vec<String>> {
+    let mut tables = [table_of(run, a)?, table_of(run, b)?];
+    let Some(engine) = run.engine() else {
+        let [a, b] = tables;
+        return Ok(vec![format!("s.create_join_table(\"{a}\", \"{b}\");")]);
+    };
+    // The keys have names without that of the engine: `category_id`, as models know them.
+    tables.sort();
+    let names = tables.each_ref().map(|table| singularize(&table[engine.len() + 1..]));
+    let mut lines = vec![format!("s.create_table(\"{}\", |t| {{", tables.join("_")), "t.without_id();".into()];
+    lines.extend(names.iter().zip(&tables).map(|(name, table)| format!("t.references(\"{name}\").foreign_key(\"{table}\").not_null();")));
+    lines.push(format!("t.index(&[\"{}_id\", \"{}_id\"], true);", names[0], names[1]));
+    lines.push("});".into());
+    Ok(lines)
 }
 
 fn add_column(table: &str, field: &Field) -> String {

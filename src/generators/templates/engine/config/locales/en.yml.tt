@@ -1,0 +1,5 @@
+# Texts by their names: {{ t("<%= engine %>.hello") }} in templates, c.t("<%= engine %>.hello") in actions. They are all
+# below the name of the engine, because an application has texts too.
+en:
+  <%= engine %>:
+    hello: "Hello world"

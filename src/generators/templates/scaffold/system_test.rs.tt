@@ -16,7 +16,7 @@ async fn <%= many %>() {
     <%= one %>.destroy(<%= test_db %>).await.unwrap();
 <% endif %>
     let page = client.browser().await;
-    page.visit("<%= url %>").await;
+    page.visit("<%= mount %><%= url %>").await;
     page.within("h1").assert_text("<%= humans %>").await;
 
     page.click_on("New <%= lower %>").await;

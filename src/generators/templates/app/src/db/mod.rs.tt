@@ -1,5 +1,7 @@
 //! The tables of the database, and what is in them from the start.
 
 pub mod migrate;
+<% if not engine %>
 pub mod schema;
+<% endif %>
 pub mod seeds;

@@ -80,6 +80,8 @@ pub(super) struct Field {
     models: Vec<String>,
     pub is_polymorphic: bool,
     pub key: Key,
+    /// The engine that the models belong to: `shop`.
+    pub engine: Option<String>,
 }
 
 impl Field {
@@ -100,6 +102,7 @@ impl Field {
             models: Vec::new(),
             is_polymorphic: false,
             key: Key::Number,
+            engine: None,
         };
         let mut words = parts.filter(|word| !word.is_empty()).peekable();
         // `email:uniq` is a string.
@@ -198,6 +201,11 @@ impl Field {
             [] => vec![&self.name],
             models => models.iter().map(String::as_str).collect(),
         }
+    }
+
+    /// What a model is called in the column with the type: `Post`, or `Shop::Post` in an engine.
+    fn stored(&self, model: &str) -> String {
+        self.engine.iter().map(String::as_str).chain([model]).map(camelize).collect::<Vec<_>>().join("::")
     }
 
     /// What a polymorphic association leads to, if the models are known: the enum `Commentable`.
@@ -323,10 +331,11 @@ pub password_confirmation: Option<String>,";
         let mut options = String::new();
         if self.is_polymorphic {
             options.push_str(".polymorphic()");
-        } else if let [parent] = &self.models[..]
-            && *parent != self.name
-        {
-            options.push_str(&format!(".foreign_key(\"{}\")", pluralize(parent)));
+        } else if let [parent] = self.parents()[..] {
+            let table = self.engine.iter().map(String::as_str).chain([&*pluralize(parent)]).collect::<Vec<_>>().join("_");
+            if table != pluralize(&self.name) {
+                options.push_str(&format!(".foreign_key(\"{table}\")"));
+            }
         }
         match self.key {
             _ if !self.is_reference() => {}
@@ -404,7 +413,7 @@ pub password_confirmation: Option<String>,";
                     (false, _) => None,
                     (true, None) => Some(input(&type_column, "text_field")),
                     (true, Some(_)) => {
-                        let names = self.models.iter().map(|model| format!("\"{}\"", camelize(model))).collect::<Vec<_>>().join(", ");
+                        let names = self.models.iter().map(|model| format!("\"{}\"", self.stored(model))).collect::<Vec<_>>().join(", ");
                         Some((type_column.clone(), format!("f.select(\"{type_column}\", [{names}])")))
                     }
                 };
@@ -463,7 +472,7 @@ pub password_confirmation: Option<String>,";
         match self.kind {
             Kind::References => match (&self.models[..], self.is_polymorphic) {
                 (_, false) => vec![format!("{name}: {label}")],
-                ([model, ..], true) => vec![format!("{name}: {label} ({})", camelize(model))],
+                ([model, ..], true) => vec![format!("{name}: {label} ({})", self.stored(model))],
                 ([], true) => {
                     let id = if self.key == Key::Uuid { "{{ uuid(\"one\") }}" } else { "1" };
                     vec![format!("{name}_type: {}", camelize(name)), format!("{name}_id: {id}")]

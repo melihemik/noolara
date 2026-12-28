@@ -20,6 +20,8 @@ pub(super) enum OnConflict {
 
 pub(super) struct Files {
     root: PathBuf,
+    /// The engine that this is, if it isn't an application.
+    engine: Option<String>,
     undoes: bool,
     /// Only say what would be done.
     pretends: bool,
@@ -28,7 +30,12 @@ pub(super) struct Files {
 
 impl Files {
     pub fn new(root: &Path, on_conflict: OnConflict) -> Files {
-        Files { root: root.to_path_buf(), undoes: false, pretends: false, on_conflict: Cell::new(on_conflict) }
+        Files { root: root.to_path_buf(), engine: None, undoes: false, pretends: false, on_conflict: Cell::new(on_conflict) }
+    }
+
+    /// Those of an engine, see [`Files::place`].
+    pub fn of_engine(self, engine: Option<&str>) -> Files {
+        Files { engine: engine.map(String::from), ..self }
     }
 
     pub fn undoing(self, undoes: bool) -> Files {
@@ -47,18 +54,33 @@ impl Files {
         self.undoes
     }
 
+    /// Where a file is. In an engine, `app/views/posts/show.html` is
+    /// `app/views/shop/posts/show.html`, because the application has one of this name too.
+    pub fn place(&self, path: &str) -> String {
+        const SHARED: [&str; 6] =
+            ["app/views/layouts", "app/views", "app/javascript", "app/assets/stylesheets", "app/assets/images", "tests/fixtures"];
+        let rest = |dir: &str| Some(path.strip_prefix(dir)?).filter(|rest| rest.is_empty() || rest.starts_with('/'));
+        let place =
+            self.engine.iter().find_map(|engine| SHARED.iter().find_map(|dir| rest(dir).map(|rest| format!("{dir}/{engine}{rest}"))));
+        place.unwrap_or_else(|| path.to_string())
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        self.root.join(self.place(path))
+    }
+
     pub fn exists(&self, path: &str) -> bool {
-        self.root.join(path).exists()
+        self.path(path).exists()
     }
 
     /// The content of a file, or nothing if there is none.
     pub fn read(&self, path: &str) -> String {
-        std::fs::read_to_string(self.root.join(path)).unwrap_or_default()
+        std::fs::read_to_string(self.path(path)).unwrap_or_default()
     }
 
     /// The names of the files in a directory.
     pub fn names_in(&self, dir: &str) -> Vec<String> {
-        let entries = std::fs::read_dir(self.root.join(dir)).into_iter().flatten().flatten();
+        let entries = std::fs::read_dir(self.path(dir)).into_iter().flatten().flatten();
         let mut names: Vec<String> = entries.map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         names
@@ -70,25 +92,35 @@ impl Files {
             return self.delete(path);
         }
         let content = self.formatted(path, content);
-        match std::fs::read(self.root.join(path)) {
+        match std::fs::read(self.path(path)) {
             Err(_) => {
-                say("create", path);
+                self.say("create", path);
                 self.write(path, &content)
             }
             Ok(existing) if existing == content.as_bytes() => {
-                say("identical", path);
+                self.say("identical", path);
                 Ok(())
             }
             Ok(_) => {
-                say("conflict", path);
+                self.say("conflict", path);
                 if !self.may_overwrite(path)? {
-                    say("skip", path);
+                    self.say("skip", path);
                     return Ok(());
                 }
-                say("force", path);
+                self.say("force", path);
                 self.write(path, &content)
             }
         }
+    }
+
+    /// One line about what was done to a file.
+    fn say(&self, status: &str, path: &str) {
+        say(status, &self.place(path));
+    }
+
+    fn by_hand(&self, path: &str, reason: &str, text: &str) {
+        self.say("warning", &format!("{path} {reason}. Please add this yourself:"));
+        println!("\n{}", indented(text, "    "));
     }
 
     fn may_overwrite(&self, path: &str) -> Result<bool> {
@@ -97,7 +129,7 @@ impl Files {
             return Ok(self.on_conflict.get() == OnConflict::Overwrite);
         }
         loop {
-            print!("      Overwrite {path}? [y]es, [n]o, [a]ll, [q]uit: ");
+            print!("      Overwrite {}? [y]es, [n]o, [a]ll, [q]uit: ", self.place(path));
             std::io::stdout().flush()?;
             let mut answer = String::new();
             if std::io::stdin().read_line(&mut answer)? == 0 {
@@ -120,7 +152,7 @@ impl Files {
         if self.pretends {
             return Ok(());
         }
-        let path = self.root.join(path);
+        let path = self.path(path);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -132,11 +164,11 @@ impl Files {
         if !self.exists(path) {
             return Ok(());
         }
-        say("remove", path);
+        self.say("remove", path);
         if self.pretends {
             return Ok(());
         }
-        let path = self.root.join(path);
+        let path = self.path(path);
         std::fs::remove_file(&path)?;
         for dir in path.ancestors().skip(1).take_while(|dir| *dir != self.root) {
             // Fails if something is in there.
@@ -152,10 +184,10 @@ impl Files {
         // Whoever formats their code differently finds no other changes.
         let new = if self.formatted(path, old) == old { self.formatted(path, &new) } else { new };
         if new == old {
-            say("identical", path);
+            self.say("identical", path);
             return Ok(());
         }
-        say(status, path);
+        self.say(status, path);
         self.write(path, &new)
     }
 
@@ -170,13 +202,13 @@ impl Files {
             };
         }
         if find(&content, head).is_some() {
-            say("identical", path);
+            self.say("identical", path);
             return Ok(());
         }
         match insert_before(&content, marker, statement) {
             Some(new) => self.change(path, "insert", &content, new),
             None => {
-                by_hand(path, &format!("has no line `{marker}` anymore"), statement);
+                self.by_hand(path, &format!("has no line `{marker}` anymore"), statement);
                 Ok(())
             }
         }
@@ -202,7 +234,7 @@ impl Files {
             return self.insert(path, marker, &nested(blocks, statement));
         }
         if find(&content[place.clone()], head_of(statement)).is_some() {
-            say("identical", path);
+            self.say("identical", path);
             return Ok(());
         }
         let line = content[..place.end].rfind('\n').map_or(0, |end| end + 1);
@@ -235,7 +267,7 @@ impl Files {
         let content = self.read(path);
         let (from, to) = if self.undoes { (to, from) } else { (from, to) };
         if find(&content, to).is_some() && (find(&content, from).is_none() || to.contains(from)) {
-            say("identical", path);
+            self.say("identical", path);
             return Ok(());
         }
         match find(&content, from) {
@@ -245,7 +277,7 @@ impl Files {
             }
             None if self.undoes => Ok(()),
             None => {
-                by_hand(path, "was changed", to);
+                self.by_hand(path, "was changed", to);
                 Ok(())
             }
         }
@@ -261,7 +293,7 @@ impl Files {
                 self.change(path, "remove", &content, new.join("\n"))
             }
             Some(_) => {
-                say("identical", path);
+                self.say("identical", path);
                 Ok(())
             }
             None if self.undoes => Ok(()),
@@ -283,7 +315,7 @@ impl Files {
         let body = find(&content, &format!("pub struct {class} {{")).and_then(|found| body_of(&content, found.start));
         let Some(body) = body else {
             if !self.undoes {
-                by_hand(path, &format!("has no struct {class}"), field);
+                self.by_hand(path, &format!("has no struct {class}"), field);
             }
             return Ok(false);
         };
@@ -296,7 +328,7 @@ impl Files {
             return Ok(true);
         }
         if own.is_some() {
-            say("identical", path);
+            self.say("identical", path);
             return Ok(false);
         }
         let at = lines_of(&content, &body, "created_at").map_or(body.end, |line| line.start);
@@ -344,14 +376,14 @@ impl Files {
         }
         let new: Vec<&&str> = lines.iter().filter(|line| !is_there(line)).collect();
         if new.is_empty() {
-            say("identical", path);
+            self.say("identical", path);
             return Ok(());
         }
         let changed = new.iter().fold(content.clone(), |content, line| declare_in(&content, line));
         if self.exists(path) {
             return self.change(path, "insert", &content, changed);
         }
-        say("create", path);
+        self.say("create", path);
         self.write(path, &self.formatted(path, &changed))
     }
 
@@ -390,11 +422,6 @@ pub(super) fn say(status: &str, path: &str) {
     } else {
         println!("{status:>12}  {path}");
     }
-}
-
-fn by_hand(path: &str, reason: &str, text: &str) {
-    say("warning", &format!("{path} {reason}. Please add this yourself:"));
-    println!("\n{}", indented(text, "    "));
 }
 
 /// The beginning of a statement, by which it's found again when the rest was changed:

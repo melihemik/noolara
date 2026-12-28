@@ -12,7 +12,8 @@ pub(super) fn job(run: &Run) -> Result<()> {
     let (class, module) = (format!("{}Job", camelize(&name)), format!("{name}_job"));
     let queue = Some(run.option("queue")).filter(|queue| *queue != "default");
     let fields = parse_all(run.rest())?.into_iter().map(field).collect::<Result<Vec<_>>>()?;
-    run.create(&format!("src/jobs/{module}.rs"), "job/job.rs", context! { class, queue, fields })?;
+    let values = context! { class, type_name => run.type_name(&class), queue, fields };
+    run.create(&format!("src/jobs/{module}.rs"), "job/job.rs", values)?;
     run.files.declare("src/jobs/mod.rs", &[&format!("mod {module};"), &format!("pub use {module}::{class};")])?;
     run.files.insert("src/jobs/mod.rs", "// noolara:jobs", &format!(".job::<{class}>()"))
 }

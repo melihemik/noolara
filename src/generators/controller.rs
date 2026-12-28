@@ -44,7 +44,8 @@ pub(super) fn controller(run: &Run) -> Result<()> {
     for action in actions.iter().filter(|_| !is_api) {
         let path = format!("{views}/{action}.html");
         let title = humanize(&name.given);
-        run.create(&path, "controller/view.html", context! { class, action, path, title, human => humanize(action) })?;
+        let place = run.files.place(&path);
+        run.create(&path, "controller/view.html", context! { class, action, path => place, title, human => humanize(action) })?;
     }
     let surrounding = [format!("r.controller::<{qualified}>(|r| {{")];
     for action in &actions {

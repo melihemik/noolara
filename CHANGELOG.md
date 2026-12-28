@@ -96,6 +96,9 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
 - `#[model(namespace = "shop")]` puts a model and its table (`shop_products`) into a part of the
   application, with or without an engine.
 - `noolara::files!()` puts the files of an engine into programs that are built for production.
+- `noolara new shop --engine` makes an engine with a small application around it, for trying it and
+  for its tests. In the directory of an application, `noolara new engines/shop --engine` adds it to
+  that one as well. `generate` writes code for the engine there.
 
 ### Jobs
 

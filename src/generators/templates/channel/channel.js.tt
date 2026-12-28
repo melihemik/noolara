@@ -1,6 +1,6 @@
-import consumer from "channels/consumer"
+import consumer from "<%= prefix %>channels/consumer"
 
-consumer.subscriptions.create("<%= class %>", {
+consumer.subscriptions.create("<%= type_name %>", {
   connected() {
     // The server is ready for this subscription.
   },
@@ -11,7 +11,7 @@ consumer.subscriptions.create("<%= class %>", {
 
   received(data) {
     // Something was broadcast to the channel.
-    console.log("<%= class %>", data)
+    console.log("<%= type_name %>", data)
   }<% for method in methods %>,
 
   <%= method.method %>(data) {

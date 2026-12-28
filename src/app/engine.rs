@@ -13,6 +13,23 @@
 //!
 //! Its pages are at `/shop` then, and `db:migrate` makes its tables.
 //!
+//! # Making one
+//!
+//! ```text
+//! noolara new shop --engine
+//! cd shop
+//! noolara generate scaffold Product name:string! price:decimal
+//! noolara db:prepare
+//! noolara server                  # http://localhost:3000/shop/products
+//! ```
+//!
+//! There is a small application around the engine, which only mounts it. That's what the server
+//! shows, and what its tests use. Everything that is generated there belongs to the engine.
+//!
+//! An engine can also be a way to divide a large application. `noolara new engines/shop --engine` in
+//! the directory of one makes an engine there, and adds it to the `Cargo.toml` and `src/routes.rs` of
+//! the application.
+//!
 //! # What an engine consists of
 //!
 //! ```

@@ -1,4 +1,4 @@
-<% if is_api %>
+<% if is_api or engine %>
 use noolara::prelude::*;
 
 /// What goes for all actions, because `routes.rs` puts them into this one.

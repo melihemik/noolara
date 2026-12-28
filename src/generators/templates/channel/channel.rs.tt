@@ -4,8 +4,15 @@ use noolara::prelude::*;
 pub struct <%= class %>;
 
 impl Channel for <%= class %> {
+<% if engine %>
+    /// The application may have a <%= class %> as well.
+    fn channel_name() -> String {
+        "<%= type_name %>".into()
+    }
+
+<% endif %>
     async fn subscribed(&mut self, sub: &Subscription) -> Result<()> {
-        sub.stream_from("<%= name %>");
+        sub.stream_from("<%= stream %>");
         Ok(())
     }
 <% if actions %>
@@ -13,7 +20,7 @@ impl Channel for <%= class %> {
     async fn perform(&mut self, sub: &Subscription, action: &str, data: Params) -> Result<()> {
         match action {
 <% for action in actions %>
-            "<%= action %>" => sub.app().cable().broadcast("<%= name %>", &data.to_value()).await,
+            "<%= action %>" => sub.app().cable().broadcast("<%= stream %>", &data.to_value()).await,
 <% endfor %>
             _ => Ok(()),
         }

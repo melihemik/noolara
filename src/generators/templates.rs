@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use minijinja::syntax::SyntaxConfig;
-use minijinja::{AutoEscape, Environment, UndefinedBehavior, Value};
+use minijinja::{AutoEscape, Environment, UndefinedBehavior, Value, context};
 use std::path::Path;
 
 macro_rules! templates {
@@ -87,6 +87,13 @@ fn environment() -> Result<Environment<'static>> {
     Ok(env)
 }
 
+/// What all templates know about where they are. Those of an engine are in `shop/`, as are its
+/// scripts, and its tests find it at `/shop`.
+pub(super) fn of_engine(engine: Option<&str>) -> Value {
+    let (prefix, mount) = engine.map(|engine| (format!("{engine}/"), format!("/{engine}"))).unwrap_or_default();
+    context! { engine, prefix, mount }
+}
+
 /// Fill in a template of an application that is at `root`.
 pub(super) fn render(root: &Path, name: &str, values: Value) -> Result<String> {
     let own = std::fs::read_to_string(root.join(format!("lib/templates/{name}.tt"))).ok();
@@ -106,7 +113,6 @@ pub(super) fn fill(name: &str, source: &str, values: Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use minijinja::context;
 
     #[test]
     fn syntax() {
@@ -137,7 +143,7 @@ mod tests {
                 if path.is_dir() {
                     dirs.push(path);
                 } else {
-                    let mut known = TEMPLATES.iter().chain(super::super::app::FILES);
+                    let mut known = TEMPLATES.iter().chain(super::super::app::FILES).chain(super::super::app::ENGINE_FILES);
                     assert!(known.any(|(known, _)| format!("{known}.tt") == name), "{name}");
                 }
             }

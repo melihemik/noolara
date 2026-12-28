@@ -2,21 +2,30 @@
 
 use super::*;
 
-/// A new application in a directory of its own.
+/// A new application, or an engine, in a directory of its own.
 struct App {
     dir: tempfile::TempDir,
+    name: &'static str,
 }
 
 impl App {
     fn new(options: &str) -> App {
-        let app = App { dir: tempfile::tempdir().unwrap() };
-        let args = format!("blog --skip-git --skip-ci --skip-docker {options}");
+        App::called("blog", &format!("--skip-ci --skip-docker {options}"))
+    }
+
+    fn engine(options: &str) -> App {
+        App::called("shop", &format!("--engine --skip-ci {options}"))
+    }
+
+    fn called(name: &'static str, options: &str) -> App {
+        let app = App { dir: tempfile::tempdir().unwrap(), name };
+        let args = format!("{name} --skip-git {options}");
         new_app(app.dir.path(), &args.split_whitespace().map(String::from).collect::<Vec<_>>()).unwrap();
         app
     }
 
     fn root(&self) -> std::path::PathBuf {
-        self.dir.path().join("blog")
+        self.dir.path().join(self.name)
     }
 
     fn generate(&self, args: &str) {
@@ -61,6 +70,21 @@ impl App {
         files
     }
 
+    /// Every one of these commands does something, and `destroy` takes all of it back.
+    fn takes_back(&self, commands: &[&str]) {
+        let before = self.files();
+        for args in commands {
+            self.generate(args);
+            assert_ne!(self.files(), before, "generate {args} does nothing");
+            let args = args.trim_end_matches(" --queue=low").trim_end_matches(" --system-test");
+            self.destroy(args);
+            let after = self.files();
+            let different: Vec<_> = after.iter().filter(|(path, text)| before.get(*path) != Some(text)).collect();
+            assert!(different.is_empty(), "destroy {args} leaves {different:#?}");
+            assert_eq!(after.len(), before.len(), "destroy {args} removes too much");
+        }
+    }
+
     /// The migration whose name ends like this.
     fn migration(&self, name: &str) -> String {
         let files = self.files();
@@ -71,9 +95,7 @@ impl App {
 
 #[test]
 fn everything_can_be_taken_back() {
-    let app = App::new("");
-    let before = app.files();
-    for args in [
+    App::new("").takes_back(&[
         "scaffold Post title:string! body:text user:references cover:attachment --no-migration",
         "scaffold admin/product name:string! price:decimal{10,2} --system-test",
         "resource Category name:string!:uniq",
@@ -93,22 +115,32 @@ fn everything_can_be_taken_back() {
         "task reports send clean",
         "integration_test checkout",
         "system_test checkout",
-    ] {
-        app.generate(args);
-        assert_ne!(app.files(), before, "generate {args} does nothing");
-        let args = args.trim_end_matches(" --queue=low").trim_end_matches(" --system-test");
-        app.destroy(args);
-        let after = app.files();
-        let different: Vec<_> = after.iter().filter(|(path, text)| before.get(*path) != Some(text)).collect();
-        assert!(different.is_empty(), "destroy {args} leaves {different:#?}");
-        assert_eq!(after.len(), before.len(), "destroy {args} removes too much");
-    }
+    ]);
+    App::engine("").takes_back(&[
+        "scaffold Product title:string! maker:references photo:attachment --system-test",
+        "scaffold admin/product name:string! price:decimal{10,2}",
+        "resource Category name:string!:uniq",
+        "model Comment body:text subject:references{product,maker}",
+        "migration CreateProduct name:string",
+        "migration AddPriceToProducts price:decimal",
+        "migration CreateJoinTableProductsTags products tags",
+        "controller Pages about contact",
+        "controller admin/dashboard index",
+        "rich_text",
+        "mailer User welcome receipt",
+        "mailbox Replies",
+        "job Cleanup --queue=low",
+        "channel Chat speak",
+        "stimulus clipboard",
+        "task reports send clean",
+        "integration_test checkout",
+        "system_test checkout",
+    ]);
 }
 
 #[test]
 fn system_tests() {
-    let app = App { dir: tempfile::tempdir().unwrap() };
-    new_app(app.dir.path(), &["blog", "--skip-git"].map(String::from)).unwrap();
+    let app = App::called("blog", "");
     let before = app.files();
     app.generate("system_test checkout");
     app.generate("scaffold Post title:string! published:boolean user:references --system-test");
@@ -124,17 +156,136 @@ fn system_tests() {
         ],
     );
     assert_eq!(app.read("Cargo.toml").matches("[[test]]\nname = \"system\"\ntest = false\n").count(), 1);
-    app.contains(".github/workflows/ci.yml", &["\n      - run: cargo test\n      - run: cargo test --test system\n      - name: "]);
+    let steps = "\n      - run: cargo test --workspace\n      - run: cargo test --workspace --test system\n      - name: ";
+    app.contains(".github/workflows/ci.yml", &[steps]);
     app.destroy("system_test checkout");
     app.contains("tests/system/main.rs", &["mod posts;"]);
     app.destroy("scaffold Post");
     assert_eq!(app.files(), before);
 
     // What somebody has changed stays as it is.
-    let workflow = before[".github/workflows/ci.yml"].replace("cargo test", "cargo test --workspace");
+    let workflow = before[".github/workflows/ci.yml"].replace("cargo test", "cargo nextest run");
     std::fs::write(app.root().join(".github/workflows/ci.yml"), &workflow).unwrap();
     app.generate("system_test checkout");
     assert_eq!(app.read(".github/workflows/ci.yml"), workflow);
+}
+
+#[test]
+fn engines() {
+    let engine = App::engine("");
+    let files = engine.files();
+    for path in
+        ["build.rs", "app/views/layouts/shop/application.html", "app/javascript/shop/controllers/index.js", "tests/fixtures/shop/.keep"]
+    {
+        assert!(files.contains_key(path), "{path} is missing in {:?}", files.keys());
+    }
+    let central = ["Dockerfile", ".dockerignore", "public", "app/views/pwa", "src/db/schema.rs", "config/environments/production.toml"];
+    assert!(!files.keys().any(|path| central.iter().any(|start| path.starts_with(start))), "{:?}", files.keys());
+    engine.contains("src/lib.rs", &["Engine::new(\"shop\")", "r.mount(\"/shop\", engine());", ".migrations(db::migrate::all())"]);
+    engine.contains(
+        "Cargo.toml",
+        &["default = [\"sqlite\"]\nsqlite = [\"noolara/sqlite\"]", ", default-features = false }", "\n[workspace]\n"],
+    );
+
+    // What others see has the name of the engine in front, unless it's in the engine alone.
+    engine.generate("model Maker name:string!");
+    engine.generate("scaffold Product title:string! maker:references photo:attachment");
+    engine.contains("src/models/product.rs", &["#[model(namespace = \"shop\")]\npub struct Product {", "pub maker: BelongsTo<Maker>,"]);
+    engine.contains("src/models/maker.rs", &["    #[has_many(dependent = \"destroy\")]\n    pub products: HasMany<Product>,"]);
+    let migration = engine.migration("create_shop_products");
+    for part in
+        ["pub struct CreateShopProducts;", "s.create_table(\"shop_products\"", "t.references(\"maker\").foreign_key(\"shop_makers\")"]
+    {
+        assert!(migration.contains(part), "{part:?} is missing in\n{migration}");
+    }
+    engine.contains("tests/fixtures/shop/products.yml", &["# The table shop_products in tests", "  maker: one\n"]);
+    engine.contains("src/routes.rs", &["r.resources::<ProductsController>(\"products\");"]);
+    engine.contains("src/controllers/products_controller.rs", &["c.path_to(&product)?", "c.path_for(\"products\", &[])?"]);
+    engine.contains("app/views/shop/products/index.html", &["new_product_path()", "render(\"product\", product=product)"]);
+    engine.contains(
+        "tests/app/products_controller.rs",
+        &["use shop::models::Product;", ".get(\"/shop/products\")", "\"/shop/products/{}/edit\""],
+    );
+
+    engine.generate("migration AddPriceToProducts price:decimal");
+    assert!(engine.migration("add_price_to_products").contains("s.add_column(\"shop_products\", \"price\""));
+    engine.generate("migration AddColorToShopProducts color:string");
+    assert!(engine.migration("add_color_to_shop_products").contains("s.add_column(\"shop_products\", \"color\""));
+    engine.generate("migration CreateJoinTableProductsMakers products makers");
+    let table = "s.create_table(\"shop_makers_shop_products\", |t| {
+            t.without_id();
+            t.references(\"maker\").foreign_key(\"shop_makers\").not_null();
+            t.references(\"product\").foreign_key(\"shop_products\").not_null();
+            t.index(&[\"maker_id\", \"product_id\"], true);
+        });";
+    let migration = engine.migration("create_join_table_products_makers");
+    assert!(migration.contains(table), "{migration}");
+    engine.generate("scaffold Note about:references{product,maker}");
+    engine.contains("app/views/shop/notes/_form.html", &["f.select(\"about_type\", [\"Shop::Product\", \"Shop::Maker\"])"]);
+    engine.contains("tests/fixtures/shop/notes.yml", &["  about: one (Shop::Product)\n"]);
+
+    engine.generate("job Cleanup --queue=low");
+    engine
+        .contains("src/jobs/cleanup_job.rs", &["fn job_name() -> String {\n        \"Shop::CleanupJob\".into()\n    }\n\n    fn queue()"]);
+    engine.generate("channel Chat speak");
+    engine.contains(
+        "src/channels/chat_channel.rs",
+        &["\"Shop::ChatChannel\".into()", "stream_from(\"shop_chat\")", "broadcast(\"shop_chat\""],
+    );
+    engine.contains("app/javascript/shop/channels/chat_channel.js", &["from \"shop/channels/consumer\"", "create(\"Shop::ChatChannel\""]);
+    engine.contains("app/javascript/shop/channels/index.js", &["import \"shop/channels/chat_channel\""]);
+    engine.contains("app/javascript/shop/application.js", &["import \"shop/controllers\"", "import \"shop/channels\""]);
+    engine.generate("mailer User welcome");
+    engine.contains("src/mailers/user_mailer.rs", &["Mail::render(\"shop/user_mailer/welcome\"", "`shop.user_mailer.welcome.subject`"]);
+    engine.contains("src/mailers/mod.rs", &[".mail_preview(\"shop/user_mailer/welcome\""]);
+    engine.contains("app/views/shop/user_mailer/welcome.text", &["find me in app/views/shop/user_mailer/welcome.text"]);
+    engine.generate("task reports send");
+    engine.contains("src/tasks/mod.rs", &[".task(\"shop:reports:send\", \"Send reports\", reports::send)"]);
+    engine.generate("controller Pages about");
+    engine.contains("app/views/shop/pages/about.html", &["Find me in app/views/shop/pages/about.html"]);
+    engine.contains("tests/app/pages_controller.rs", &[".get(\"/shop/pages/about\")"]);
+
+    for (args, message) in [
+        ("authentication", "shop is an engine, and people sign in to the application"),
+        ("model Dog name:string --database=animals", "engine"),
+    ] {
+        let error = engine.try_generate(args).expect_err(args).to_string();
+        assert!(error.contains(message), "generate {args}: {error}");
+    }
+}
+
+#[test]
+fn engines_in_applications() {
+    let app = App::called("blog", "-d pg --path .");
+    let new = |args: &str| new_app(&app.root(), &args.split(' ').map(String::from).collect::<Vec<_>>()).unwrap();
+    new("engines/shop --engine --skip-git");
+    app.contains("Cargo.toml", &["[dependencies]\nshop = { path = \"engines/shop\", default-features = false }\n"]);
+    app.contains("src/routes.rs", &["\n        r.mount(\"/shop\", shop::engine());\n        // noolara:routes"]);
+    let docker = "COPY Cargo.toml Cargo.loc[k] ./
+COPY engines/shop/Cargo.toml engines/shop/
+RUN cd engines/shop && mkdir -p src tests/system && touch src/lib.rs tests/system/main.rs
+RUN mkdir -p src";
+    app.contains("Dockerfile", &[docker]);
+    app.contains(".dockerignore", &["\n/engines/shop/tmp\n/engines/shop/log\n/engines/shop/storage\n"]);
+    // It's a part of the workspace, and has the same noolara and kind of database.
+    let source = format!("noolara = {{ path = {:?}, default-features = false }}", std::fs::canonicalize(".").unwrap());
+    app.contains("engines/shop/Cargo.toml", &["default = [\"postgres\"]", &source]);
+    let manifest = app.read("engines/shop/Cargo.toml");
+    assert!(!manifest.contains("[workspace]") && !manifest.contains("[profile"), "{manifest}");
+    app.contains("engines/shop/README.md", &["shop = { path = \"engines/shop\", default-features = false }"]);
+    assert!(!app.root().join("engines/shop/.github").exists());
+
+    // Where noolara is depends on the place.
+    let manifest = app.read("Cargo.toml").replace(&format!("path = {:?}", std::fs::canonicalize(".").unwrap()), "path = \"../noolara\"");
+    std::fs::write(app.root().join("Cargo.toml"), &manifest).unwrap();
+    new("engines/my-shop --engine --skip-git --api -d mysql");
+    app.contains("engines/my-shop/Cargo.toml", &["noolara = { path = \"../../../noolara\", default", "default = [\"mysql\"]"]);
+    app.contains("src/routes.rs", &["r.mount(\"/shop\", shop::engine());\n        r.mount(\"/my_shop\", my_shop::engine());\n"]);
+    let in_workspace =
+        manifest.replace("path = \"../noolara\"", "workspace = true").replace(", default-features = false, features = [\"postgres\"]", "");
+    std::fs::write(app.root().join("Cargo.toml"), &in_workspace).unwrap();
+    new("engines/cms --engine --skip-git");
+    app.contains("engines/cms/Cargo.toml", &["\nnoolara = { workspace = true }\n"]);
 }
 
 #[test]

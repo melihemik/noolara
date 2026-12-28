@@ -18,6 +18,10 @@ pub(super) fn rich_text(run: &Run) -> Result<()> {
     let editor = "{{ stylesheet_link_tag(\"trix\", \"rich_text\", data_turbo_track=\"reload\") }}";
     run.files.replace(LAYOUT, STYLES, &format!("{editor}\n    {STYLES}"))?;
     run.create("app/assets/stylesheets/rich_text.css", "rich_text/rich_text.css", context! {})?;
+    if run.engine().is_some() {
+        // What files look like in all texts is up to the application.
+        return Ok(());
+    }
     // Those that are most likely to be changed. The framework has them all.
     for (name, content) in TEMPLATES.iter().filter(|(name, _)| ["rich_text/_text.html", "rich_text/_file.html"].contains(name)) {
         run.files.create(&format!("app/views/{name}"), &String::from_utf8_lossy(content))?;

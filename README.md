@@ -82,7 +82,7 @@ tells where to find what.
 | Security | Protection against forged requests, content security policy, allowed hosts, signed and encrypted messages, passwords with Argon2 | `security` |
 | Credentials | Encrypted settings, one file for each environment | `config` |
 | Tests | A client that behaves like a browser, system tests in a real one, fixtures, time travel, a clean database for each test | `testing` |
-| `rails new`, `rails generate` | Generators for applications, scaffolds, authentication and [more](#commands) | `generators` |
+| `rails new`, `rails generate` | Generators for applications, engines, scaffolds, authentication and [more](#commands) | `generators` |
 
 If you know Rails, this is different:
 

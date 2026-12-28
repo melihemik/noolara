@@ -1,11 +1,14 @@
 //! `noolara new`
 
+use super::engine::{Host, dependency};
 use super::files::{Files, OnConflict, say};
 use super::name::is_keyword;
-use super::templates::{fill, templates};
+use super::templates::{fill, of_engine, templates};
 use crate::error::{Error, Result};
+use crate::routing::is_engine_name;
 use crate::support::{humanize, similar, underscore};
 use minijinja::context;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -62,6 +65,18 @@ pub(super) const FILES: &[(&str, &str)] = templates![
     "app/tests/app/support.rs",
 ];
 
+/// Those that say something else in an engine, or are only there.
+pub(super) const ENGINE_FILES: &[(&str, &str)] = templates![
+    "engine/Cargo.toml",
+    "engine/README.md",
+    "engine/app/views/pages/home.html",
+    "engine/build.rs",
+    "engine/config/locales/en.yml",
+    "engine/config/locales/tr.yml",
+    "engine/config/settings.toml",
+    "engine/src/lib.rs",
+];
+
 /// The pages for errors: a status, what is wrong, and what can be done about it.
 const ERROR_PAGES: &[(&str, &str, &str)] = &[
     ("404", "There is no such page.", "The address may have a typo, or the page may have moved."),
@@ -79,6 +94,8 @@ Makes a new application in this directory, or in the current one: `noolara new .
 Options:
   -d, --database=NAME          sqlite (default), postgresql or mysql
       --api                    JSON only: no pages, styles and scripts
+      --engine                 A part for other applications, and a small one around it to try it.
+                               In the directory of an application, that one gets it too
       --path=DIRECTORY         Use the noolara in this directory
       --git=URL                Use the noolara of this repository
       --skip-git               Without a Git repository
@@ -90,14 +107,17 @@ Options:
   -h, --help                   Show this
 ";
 
+const REPOSITORY: &str = "https://github.com/melihemik/noolara";
+
 /// What `noolara new` was told.
 #[derive(Debug, Clone, PartialEq)]
 struct Options {
     path: String,
-    database: String,
+    database: Option<String>,
     is_api: bool,
+    is_engine: bool,
     noolara_path: Option<String>,
-    noolara_git: String,
+    noolara_git: Option<String>,
     has_git: bool,
     has_ci: bool,
     has_docker: bool,
@@ -110,10 +130,11 @@ impl Options {
     fn parse(args: &[String]) -> Result<Option<Options>> {
         let mut options = Options {
             path: String::new(),
-            database: "sqlite".into(),
+            database: None,
             is_api: false,
+            is_engine: false,
             noolara_path: None,
-            noolara_git: "https://github.com/melihemik/noolara".into(),
+            noolara_git: None,
             has_git: true,
             has_ci: true,
             has_docker: true,
@@ -129,14 +150,15 @@ impl Options {
             };
             match name {
                 "-h" | "--help" => return Ok(None),
-                "-d" | "--database" => options.database = value()?,
-                "--git" => options.noolara_git = value()?,
+                "-d" | "--database" => options.database = Some(value()?),
+                "--git" => options.noolara_git = Some(value()?),
                 "--path" => {
                     let path = value()?;
                     let path = std::fs::canonicalize(&path).map_err(|e| Error::msg(format!("--path {path}: {e}")))?;
                     options.noolara_path = Some(path.display().to_string());
                 }
                 "--api" => options.is_api = true,
+                "--engine" => options.is_engine = true,
                 "--skip-git" => options.has_git = false,
                 "--skip-ci" => options.has_ci = false,
                 "--skip-docker" => options.has_docker = false,
@@ -160,25 +182,37 @@ pub fn new_app(dir: &Path, args: &[String]) -> Result<()> {
         return Ok(());
     };
     let root = dir.join(&options.path);
-    let name = name_of(&root)?;
+    let name = name_of(&root, options.is_engine)?;
     if root.join("Cargo.toml").exists() && options.on_conflict == OnConflict::Ask {
         let path = &options.path;
         return Err(Error::msg(format!("{path} has a Cargo.toml already; `noolara new {path} --force` overwrites what is there")));
     }
-    let files = Files::new(&root, options.on_conflict).pretending(options.pretends);
-    write(&files, &name, &options)?;
+    let library = name.replace('-', "_");
+    let host = options.is_engine.then(|| Host::around(&root)).flatten();
+    let files = |root: &Path| Files::new(root, options.on_conflict).pretending(options.pretends);
+    write(&files(&root).of_engine(options.is_engine.then_some(&library)), &name, &options, host.as_ref())?;
     if options.has_git && !options.pretends {
         init_repository(&root);
     }
-    let first = if options.path == "." { String::new() } else { format!("  cd {}\n", options.path) };
+    if let Some(host) = &host {
+        println!("\nThe application gets it too:\n");
+        host.add(&name, &files(&host.root))?;
+    }
+    // An application has its directory for itself. An engine in one is there with the others.
+    let first = if options.path == "." || host.is_some() { String::new() } else { format!("  cd {}\n", options.path) };
+    let place = if options.is_engine && !options.is_api { format!("/{library}") } else { String::new() };
     println!(
-        "\nThis is what comes next:\n\n{first}  cargo run -- db:prepare\n  cargo run\n\nThen there is something to see at http://localhost:3000"
+        "\nThis is what comes next:\n\n{first}  cargo run -- db:prepare\n  cargo run\n\nThen there is something to see at http://localhost:3000{place}"
     );
+    if host.is_some() {
+        println!("What is generated in {} belongs to the engine, and `cargo run` starts it alone there.", options.path);
+    }
     Ok(())
 }
 
 /// The name of the package, which is that of the directory.
-fn name_of(root: &Path) -> Result<String> {
+fn name_of(root: &Path, is_engine: bool) -> Result<String> {
+    let what = if is_engine { "an engine" } else { "an application" };
     let absolute = std::path::absolute(root)?;
     // `blog/.` is `blog`.
     let given = absolute.components().rev().find_map(|part| part.as_os_str().to_str().filter(|part| *part != ".")).unwrap_or_default();
@@ -187,14 +221,15 @@ fn name_of(root: &Path) -> Result<String> {
     let name = if given.contains('-') { name.replace('_', "-") } else { name };
     let is_fine = name.starts_with(|c: char| c.is_ascii_lowercase()) && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c));
     if !is_fine {
-        return Err(Error::msg(format!("an application can't be called {given:?}: use the letters a-z, digits, - and _")));
+        return Err(Error::msg(format!("{what} can't be called {given:?}: use the letters a-z, digits, - and _")));
     }
     // Crates that its own would be mixed up with.
     let taken = ["alloc", "core", "log", "noolara", "proc_macro", "serde", "serde_json", "std", "test", "tokio"];
     if is_keyword(&name) || taken.contains(&name.replace('-', "_").as_str()) {
-        return Err(Error::msg(format!(
-            "an application can't be called {name}, because that means something else in Rust; try {name}_app"
-        )));
+        return Err(Error::msg(format!("{what} can't be called {name}, because that means something else in Rust; try {name}_app")));
+    }
+    if is_engine && !is_engine_name(&name.replace('-', "_")) {
+        return Err(Error::msg(format!("an engine can't be called {name}, because every application has something of this name")));
     }
     Ok(name)
 }
@@ -212,11 +247,12 @@ const DATABASES: &[(&str, &str, &str)] = &[
     ("mariadb", "mysql", "MySql"),
 ];
 
-fn write(files: &Files, app: &str, options: &Options) -> Result<()> {
-    let Some((_, database, dialect)) = DATABASES.iter().find(|(name, ..)| *name == options.database) else {
-        let hint = similar(&options.database, DATABASES.iter().map(|(name, ..)| *name)).map(|name| format!(", did you mean {name}?"));
+fn write(files: &Files, app: &str, options: &Options, host: Option<&Host>) -> Result<()> {
+    let given = options.database.as_deref().unwrap_or_else(|| host.map_or("sqlite", Host::database));
+    let Some((_, database, dialect)) = DATABASES.iter().find(|(name, ..)| *name == given) else {
+        let hint = similar(given, DATABASES.iter().map(|(name, ..)| *name)).map(|name| format!(", did you mean {name}?"));
         let hint = hint.unwrap_or_default();
-        return Err(Error::msg(format!("there is no database {}{hint} Use sqlite, postgresql or mysql.", options.database)));
+        return Err(Error::msg(format!("there is no database {given}{hint} Use sqlite, postgresql or mysql.")));
     };
     let library = app.replace('-', "_");
     let url = |env: &str| match *database {
@@ -225,19 +261,26 @@ fn write(files: &Files, app: &str, options: &Options) -> Result<()> {
         _ if env == "test" => "sqlite::memory:".into(),
         _ => format!("sqlite://storage/{env}.sqlite3"),
     };
+    let feature = if *database == "postgresql" { "postgres" } else { database };
     let features = match *database {
-        "postgresql" => ", default-features = false, features = [\"postgres\"]",
-        "mysql" => ", default-features = false, features = [\"mysql\"]",
-        _ => "",
+        // Which one it is, a feature of the engine says.
+        _ if options.is_engine => ", default-features = false".to_string(),
+        "sqlite" => String::new(),
+        _ => format!(", default-features = false, features = [\"{feature}\"]"),
     };
-    let source = match &options.noolara_path {
-        Some(path) => format!("path = {}", toml::Value::from(path.as_str())),
+    let from_repository = |url: &str| {
         // With the version, `cargo update` doesn't take one that the app wasn't written for.
-        None => {
-            let version = concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"));
-            format!("git = {}, version = \"{version}\"", toml::Value::from(options.noolara_git.as_str()))
-        }
+        let version = concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"));
+        format!("git = {}, version = \"{version}\"", toml::Value::from(url))
     };
+    let source = match (&options.noolara_path, &options.noolara_git) {
+        (Some(path), _) => format!("path = {}", toml::Value::from(path.as_str())),
+        (None, Some(url)) => from_repository(url),
+        (None, None) => host.and_then(Host::noolara).unwrap_or_else(|| from_repository(REPOSITORY)),
+    };
+    // What a workspace knows about noolara can't be changed by those in it.
+    let noolara = if source.starts_with("workspace") { format!("{{ {source} }}") } else { format!("{{ {source}{features} }}") };
+    let elsewhere = format!("git = \"https://example.com/{app}\"");
     let values = context! {
         app,
         library,
@@ -245,13 +288,21 @@ fn write(files: &Files, app: &str, options: &Options) -> Result<()> {
         database,
         dialect,
         urls => context! { development => url("development"), test => url("test"), production => url("production") },
-        noolara => format!("{{ {source}{features} }}"),
+        noolara,
+        feature,
+        dependency => dependency(app, &host.map_or(elsewhere, Host::source)),
         is_api => options.is_api,
+        is_member => host.is_some_and(|host| host.has_workspace),
         has_docker => options.has_docker,
+        ..of_engine(options.is_engine.then_some(&library))
     };
-    for (template, source) in FILES {
-        let path = template.strip_prefix("app/").unwrap_or(template);
-        if !is_wanted(path, options) || path == "public/error.html" {
+    // Those of an engine take the place of the same ones of an application.
+    let templates = FILES.iter().chain(ENGINE_FILES.iter().filter(|_| options.is_engine));
+    let templates: BTreeMap<_, _> = templates.filter_map(|(name, source)| Some((name.split_once('/')?.1, (*name, *source)))).collect();
+    for (path, (template, source)) in templates {
+        // Nobody looks for workflows inside of another repository.
+        let is_ignored = host.is_some() && path.starts_with("github");
+        if !is_wanted(path, options) || is_ignored || path == "public/error.html" {
             continue;
         }
         let is_hidden = ["dockerignore", "github", "gitignore"].iter().any(|name| path.starts_with(name));
@@ -259,7 +310,8 @@ fn write(files: &Files, app: &str, options: &Options) -> Result<()> {
         files.create(&path, &fill(template, source, values.clone())?)?;
     }
     let source = FILES.iter().find(|(name, _)| *name == "app/public/error.html").map_or("", |(_, source)| source);
-    for (name, title, text) in ERROR_PAGES.iter().filter(|(name, ..)| !(options.is_api && name.contains("browser"))) {
+    let is_needed = |name: &str| !options.is_engine && !(options.is_api && name.contains("browser"));
+    for (name, title, text) in ERROR_PAGES.iter().filter(|(name, ..)| is_needed(name)) {
         let status = &name[..3];
         files.create(&format!("public/{name}.html"), &fill("error.html", source, context! { status, title, text })?)?;
     }
@@ -273,7 +325,10 @@ fn is_wanted(path: &str, options: &Options) -> bool {
     // What there are pages for.
     let is_visible = ["app/assets", "app/javascript", "app/views/layouts/application", "app/views/p", "config/importmap"];
     let is_visible = is_visible.iter().any(|start| path.starts_with(start)) || path.contains("pages") || path.ends_with("icon.svg");
+    // An application has these, whatever is in it.
+    let is_central = ["Dockerfile", "dockerignore", "public", "app/views/pwa", "config/environments/production", "src/db/schema"];
     match path {
+        _ if options.is_engine && is_central.iter().any(|start| path.starts_with(start)) => false,
         "tests/app/health.rs" => options.is_api,
         "Dockerfile" | "dockerignore" => options.has_docker,
         _ if path.starts_with("github") => options.has_ci,
@@ -304,8 +359,8 @@ mod tests {
     #[test]
     fn options() {
         let options = parse("blog -d postgresql --git=https://example.com/noolara --api").unwrap().unwrap();
-        assert_eq!((options.path.as_str(), options.database.as_str(), options.is_api), ("blog", "postgresql", true));
-        assert_eq!((options.noolara_git.as_str(), options.noolara_path), ("https://example.com/noolara", None));
+        assert_eq!((options.path.as_str(), options.database.as_deref(), options.is_api), ("blog", Some("postgresql"), true));
+        assert_eq!((options.noolara_git.as_deref(), options.noolara_path), (Some("https://example.com/noolara"), None));
         assert!(parse("--path . blog").unwrap().unwrap().noolara_path.unwrap().starts_with('/'));
         assert!(parse("").unwrap().is_none() && parse("blog --help").unwrap().is_none());
         for wrong in ["blog --databse mysql", "blog shop", "blog --path", "blog --path=/does/not/exist"] {
@@ -318,11 +373,13 @@ mod tests {
         for (path, name) in
             [("blog", "blog"), ("work/My Blog", "my_blog"), ("my-blog", "my-blog"), ("MyBlog/.", "my_blog"), ("blog2", "blog2")]
         {
-            assert_eq!(name_of(Path::new(path)).unwrap(), name, "{path}");
+            assert_eq!(name_of(Path::new(path), false).unwrap(), name, "{path}");
+            assert_eq!(name_of(Path::new(path), true).unwrap(), name, "{path}");
         }
         for path in ["2blog", "serde", "crate", "blög", "test", "my.blog"] {
-            assert!(name_of(Path::new(path)).is_err(), "{path}");
+            assert!(name_of(Path::new(path), false).is_err(), "{path}");
         }
+        assert!(name_of(Path::new("layouts"), false).is_ok() && name_of(Path::new("layouts"), true).is_err());
     }
 
     #[test]
@@ -330,6 +387,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for (args, exists, is_missing) in [
             ("blog", "app/javascript/application.js", "tests/app/health.rs"),
+            ("cms --engine", "app/javascript/cms/application.js", "public"),
+            ("bank -d pg --engine --api", "tests/app/health.rs", "app/javascript"),
             ("shop -d mysql --api", "tests/app/health.rs", "app/javascript"),
             ("notes -d pg --skip-ci --skip-docker", "public/404.html", ".github"),
         ] {

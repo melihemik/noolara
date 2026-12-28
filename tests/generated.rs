@@ -3,7 +3,7 @@
 //! on request, with the server in `TEST_DATABASE_URL` if there is one:
 //! `cargo test --test generated -- --ignored`
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
@@ -29,13 +29,22 @@ impl App {
 
     /// Run the generators, one in each line.
     fn generate(&self, lines: &str) {
+        self.generate_in("", lines);
+    }
+
+    /// The same in a directory of the application, such as that of an engine.
+    fn generate_in(&self, dir: &str, lines: &str) {
         for line in lines.lines().map(str::trim).filter(|line| !line.is_empty()) {
-            self.run(&self.dir.path().join(self.name), env!("CARGO_BIN_EXE_noolara"), &format!("generate {line}"));
+            self.run(&self.root().join(dir), env!("CARGO_BIN_EXE_noolara"), &format!("generate {line}"));
         }
     }
 
+    fn root(&self) -> PathBuf {
+        self.dir.path().join(self.name)
+    }
+
     fn cargo(&self, args: &str) -> String {
-        self.run(&self.dir.path().join(self.name), env!("CARGO"), args)
+        self.run(&self.root(), env!("CARGO"), args)
     }
 
     fn run(&self, dir: &Path, program: &str, args: &str) -> String {
@@ -56,10 +65,10 @@ impl App {
 
     /// Everything that somebody would do with it.
     fn check(&self) {
-        self.cargo("fmt --check");
-        self.cargo("clippy --quiet --all-targets -- -D warnings");
-        assert!(self.cargo("test").contains("test result: ok"));
-        if self.dir.path().join(self.name).join("tests/system").exists() {
+        self.cargo("fmt --all --check");
+        self.cargo("clippy --quiet --workspace --all-targets -- -D warnings");
+        assert!(self.cargo("test --workspace").contains("test result: ok"));
+        if self.root().join("tests/system").exists() {
             self.cargo("clippy --quiet --test system -- -D warnings");
             assert!(self.cargo("test --test system").contains("test result: ok"));
         }
@@ -70,7 +79,7 @@ impl App {
         self.cargo("run --quiet -- db:rollback STEP=2");
         self.cargo("run --quiet -- db:migrate");
         self.cargo("run --quiet -- db:abort_if_pending_migrations");
-        assert!(self.cargo("run --quiet -- routes").contains("posts#index"));
+        assert!(self.cargo("run --quiet -- routes").contains("#index"));
         if self.server.is_some() {
             self.cargo("run --quiet -- db:drop");
         }
@@ -115,7 +124,7 @@ fn pages() {
         system_test checkout
         scaffold Dog name:string! age:integer photo:attachment --database=animals --system-test",
     );
-    let settings = app.dir.path().join(app.name).join("config/settings.toml");
+    let settings = app.root().join("config/settings.toml");
     let content = std::fs::read_to_string(&settings).unwrap();
     std::fs::write(settings, content + "\n[databases.animals]\n").unwrap();
     app.check();
@@ -139,5 +148,56 @@ fn api() {
         mailbox Support
         mailbox Rest --no-test",
     );
+    app.check();
+}
+
+/// An engine alone, with everything that can be generated in it.
+#[test]
+#[ignore = "takes minutes"]
+fn engine() {
+    let app = App::new("noolara-parts", "--engine");
+    app.generate(
+        "model Maker name:string!:uniq
+        scaffold Product title:string{80}!:uniq body:text maker:references price:decimal{10,2} published:boolean due_on:date \
+            starts_at:datetime cover:attachment photos:attachments data:json --system-test
+        scaffold admin/vendor name:string! --system-test
+        scaffold Note text:text key:uuid --primary-key-type uuid
+        scaffold Article title:string! body:rich_text! --system-test
+        scaffold Review text:text subject:references{product,maker} author:references{maker} --system-test
+        resource Tag name:string
+        migration CreateJoinTableProductsTags products tags
+        migration AddSlugToProducts slug:string:index
+        controller Pages about contact
+        controller admin/dashboard index
+        mailer Order receipt
+        mailbox Orders
+        job Cleanup --queue=low
+        job PublishProduct product:references at:datetime
+        channel Chat speak
+        stimulus clipboard
+        task reports send clean
+        integration_test checkout
+        system_test checkout",
+    );
+    app.check();
+}
+
+/// An application with engines in its directory, which have some of the same names.
+#[test]
+#[ignore = "takes minutes"]
+fn application_with_engines() {
+    let app = App::new("noolara-site", "");
+    let new = |args: &str| app.run(&app.root(), env!("CARGO_BIN_EXE_noolara"), &format!("new {args} --engine --skip-git"));
+    new("engines/shop");
+    new("engines/stock-api --api");
+    let generators = "model Maker name:string!
+        scaffold Product title:string! maker:references
+        job Cleanup
+        mailer Order receipt
+        channel Chat speak
+        task reports send";
+    app.generate_in("engines/shop", generators);
+    app.generate_in("engines/stock-api", "scaffold Product title:string!\n job Cleanup");
+    app.generate(&format!("{generators}\n authentication\n migration AddStockToProducts stock:integer"));
     app.check();
 }

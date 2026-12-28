@@ -82,7 +82,7 @@ bulacağınızı kendi README'si anlatır.
 | Güvenlik | Sahte isteklere karşı koruma (CSRF), içerik güvenliği politikası, izinli alan adları, imzalı ve şifreli iletiler, Argon2 ile parolalar | `security` |
 | Credentials | Her ortam için ayrı dosyada şifreli ayarlar | `config` |
 | Testler | Tarayıcı gibi davranan bir istemci, gerçek tarayıcıda sistem testleri, fixture'lar, zamanda yolculuk, her test için temiz bir veritabanı | `testing` |
-| `rails new`, `rails generate` | Uygulama, scaffold, kimlik doğrulama ve [daha fazlası](#komutlar) için üreticiler | `generators` |
+| `rails new`, `rails generate` | Uygulama, engine, scaffold, kimlik doğrulama ve [daha fazlası](#komutlar) için üreticiler | `generators` |
 
 Rails'i biliyorsanız, şunlar farklıdır:
 

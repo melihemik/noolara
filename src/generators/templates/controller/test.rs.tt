@@ -3,6 +3,6 @@ use crate::support::client;
 
 #[tokio::test]
 async fn <%= action %>() {
-    client().await.get("<%= url %>/<%= action %>").await.assert_ok();
+    client().await.get("<%= mount %><%= url %>/<%= action %>").await.assert_ok();
 }
 <% endfor %>

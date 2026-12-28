@@ -1,0 +1,66 @@
+# <%= title %>
+
+An engine made with [noolara](https://github.com/melihemik/noolara): a part of other applications.
+
+## In an application
+
+It's a dependency in `Cargo.toml`. The application says which kind of database there is, so the
+engine leaves that out:
+
+```toml
+<%= dependency %>
+```
+
+`src/routes.rs` says where it begins:
+
+```rust
+r.mount("/<%= library %>", <%= library %>::engine());
+```
+
+`cargo run -- db:migrate` makes its tables, whose names begin with `<%= engine %>_`.
+<% if not is_api %>
+
+Everything can look different in an application. Its files take the place of those here that have the
+same name, such as `app/views/<%= engine %>/pages/home.html`.
+<% endif %>
+
+The documentation of `noolara::app::engine` says more.
+
+## Working on it
+
+There is a small application around it, which is at the end of `src/lib.rs`:
+
+```sh
+cargo run -- db:prepare     # create the database and its tables
+cargo run                   # start the server: http://localhost:3000<% if not is_api %>/<%= library %><% endif %>
+
+cargo test                  # run the tests
+```
+
+`cargo run -- help` lists all commands, such as `routes`, `db:migrate` and `generate`. What is
+generated belongs to the engine:
+
+```sh
+cargo run -- generate scaffold Product name:string!
+cargo run -- db:migrate
+```
+
+makes the model `Product` with the table `<%= engine %>_products`.
+
+## Where things are
+
+| | |
+|---|---|
+| `src/lib.rs` | what the engine consists of |
+| `src/routes.rs` | which address leads to which action |
+| `src/controllers`, `src/models` | what the actions do, and the records in the database |
+| `src/db/migrate` | the changes to the tables |
+| `src/db/seeds.rs` | what is in the tables from the start |
+| `src/jobs`, `src/mailers`, `src/channels`, `src/tasks` | work in the background, mails, live updates, commands |
+<% if not is_api %>
+| `app/views`, `app/assets`, `app/javascript` | templates, styles and pictures, scripts |
+<% else %>
+| `app/views` | templates of mails |
+<% endif %>
+| `config` | translations, and settings for working on the engine |
+| `tests/app`, `tests/fixtures` | tests, and the records for them |
