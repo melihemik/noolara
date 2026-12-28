@@ -107,6 +107,9 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
   on where they were interrupted, and enqueuing many with few statements.
 - Jobs that are enqueued in a transaction belong to it. They run in the language and time zone of
   the request.
+- Callbacks: `before_enqueue`, `after_enqueue` and `after_discard`. `Application::around_jobs`
+  surrounds all jobs, and `Application::pass_to_jobs` lets them know what the request knew, such as
+  the current account.
 - Panics and unreadable jobs no longer stop the worker, long jobs aren't done twice, and
   `jobs:failed`, `jobs:retry`, `jobs:discard` and `jobs:clear` look after what has failed. A job whose
   error says `Retry::Discard` isn't a failure for tests and `inline` jobs either.

@@ -37,7 +37,7 @@ pub(super) struct Database {
 impl Database {
     /// If there is an open transaction, the jobs are a part of it.
     pub async fn push(&self, new: Vec<NewJob>) -> Result<()> {
-        const COLUMNS: [&str; 12] = [
+        const COLUMNS: [&str; 13] = [
             "job_class",
             "queue",
             "priority",
@@ -45,6 +45,7 @@ impl Database {
             "run_at",
             "locale",
             "time_zone",
+            "current_values",
             "concurrency_key",
             "concurrency_limit",
             "occasion",
@@ -56,7 +57,8 @@ impl Database {
         let row = |job: NewJob| {
             let (key, limit) = job.limit.unzip();
             let (locale, zone) = job.region.map(|region| (region.locale, region.zone)).unzip();
-            values![job.name, job.queue, job.priority, job.arguments, job.run_at, locale, zone, key, limit, job.occasion, 0, created_at]
+            let who = values![locale, zone, job.values, key, limit, job.occasion, 0, created_at];
+            [values![job.name, job.queue, job.priority, job.arguments, job.run_at], who].concat()
         };
         let rows: Vec<Vec<Value>> = new.into_iter().map(row).collect();
         match jobs().insert_rows(&self.db, &COLUMNS, &rows).await {
@@ -82,7 +84,8 @@ impl Database {
             let cases = sql.iter().enumerate().map(|(rank, sql)| format!("WHEN {sql} THEN {rank}")).collect::<Vec<_>>().join(" ");
             due = due.filter(&sql.join(" OR "), params.clone()).order_sql(&format!("CASE {cases} END"), params);
         }
-        let columns = "id, job_class, queue, arguments, attempts, locale, time_zone, progress, locked_at, concurrency_key, concurrency_limit, occasion";
+        let columns = "id, job_class, queue, arguments, attempts, locale, time_zone, current_values, progress, locked_at, concurrency_key, \
+                       concurrency_limit, occasion";
         let rows = due.order("priority, run_at, id").limit(limit as i64).select(columns).rows(&self.db).await?;
         let may_be_more = rows.len() == limit;
         let mut claimed = Vec::new();
@@ -126,6 +129,7 @@ impl Database {
             queue: row.take("queue")?,
             arguments: row.take("arguments")?,
             region: locale.map(|locale| Region { locale, zone }),
+            values: row.take("current_values")?,
             attempt: attempts + 1,
             progress: row.take("progress")?,
             was_lost: !row.take::<Value>("locked_at")?.is_null(),
@@ -289,8 +293,23 @@ impl Migration for ExtendNoolaraJobs {
     }
 }
 
+/// What the request that has enqueued a job knew.
+struct AddCurrentValuesToNoolaraJobs;
+
+impl Migration for AddCurrentValuesToNoolaraJobs {
+    fn version(&self) -> &'static str {
+        "00000000000009"
+    }
+    fn name(&self) -> &'static str {
+        "AddCurrentValuesToNoolaraJobs"
+    }
+    fn change(&self, s: &mut Schema) {
+        s.add_column(TABLE, "current_values", ColumnType::Text);
+    }
+}
+
 /// The framework's migrations for the queue.
 pub fn migrations() -> &'static [&'static dyn Migration] {
-    static LIST: [&'static dyn Migration; 2] = [&CreateNoolaraJobs, &ExtendNoolaraJobs];
+    static LIST: [&'static dyn Migration; 3] = [&CreateNoolaraJobs, &ExtendNoolaraJobs, &AddCurrentValuesToNoolaraJobs];
     &LIST
 }

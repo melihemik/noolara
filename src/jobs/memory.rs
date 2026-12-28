@@ -78,6 +78,7 @@ impl Memory {
                 queue: entry.job.queue.clone(),
                 arguments: entry.job.arguments.clone(),
                 region: entry.job.region.clone(),
+                values: entry.job.values.clone(),
                 attempt: entry.attempts,
                 progress: entry.progress.clone(),
                 was_lost: false,

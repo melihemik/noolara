@@ -3,6 +3,7 @@
 use super::performance::Performance;
 use super::queue::NewJob;
 use super::{Adapter, Job, JobSystem};
+use crate::app::App;
 use crate::error::Result;
 use crate::record::boxed;
 use crate::support::time::now;
@@ -60,7 +61,7 @@ impl JobSystem {
         self.set().perform_later(job).await
     }
 
-    /// Enqueue many jobs with few statements.
+    /// Enqueue many jobs with few statements, or those that [`Job::before_enqueue`] doesn't keep out.
     pub async fn perform_all_later<J: Job>(&self, jobs: impl IntoIterator<Item = J>) -> Result<()> {
         self.set().perform_all_later(jobs).await
     }
@@ -101,34 +102,51 @@ impl Enqueue<'_> {
     }
 
     pub async fn perform_all_later<J: Job>(self, jobs: impl IntoIterator<Item = J>) -> Result<()> {
-        let jobs: Vec<J> = jobs.into_iter().collect();
+        let (app, jobs) = (self.jobs.app()?, jobs.into_iter().collect::<Vec<J>>());
+        let mut wanted = Vec::with_capacity(jobs.len());
+        for mut job in jobs {
+            if job.before_enqueue(&app).await? {
+                wanted.push(job);
+            }
+        }
         if self.jobs.adapter() == Adapter::Inline {
-            for job in jobs {
-                self.perform_inline(job).await?;
+            for job in wanted {
+                job.after_enqueue(&app).await?;
+                self.perform_inline(&app, job).await?;
             }
             return Ok(());
         }
-        lock(&self.jobs.registry).register::<J>()?;
-        let new = |job: J| {
-            let mut new = NewJob::from_job(&job)?;
+        super::register::<J>(&mut lock(&self.jobs.types))?;
+        let values = self.jobs.values_here()?;
+        let new = |job: &J| {
+            let mut new = NewJob::from_job(job)?;
             new.run_at = self.run_at.unwrap_or(new.run_at);
             new.queue = self.queue.clone().unwrap_or(new.queue);
             new.priority = self.priority.unwrap_or(new.priority);
+            new.values = values.clone();
             Ok(new)
         };
-        let new = jobs.into_iter().map(new).collect::<Result<Vec<NewJob>>>()?;
-        if new.is_empty() { Ok(()) } else { boxed(self.jobs.push(new)).await }
+        let new = wanted.iter().map(new).collect::<Result<Vec<NewJob>>>()?;
+        if !new.is_empty() {
+            boxed(self.jobs.push(new)).await?;
+        }
+        for job in &wanted {
+            job.after_enqueue(&app).await?;
+        }
+        Ok(())
     }
 
     /// Within a transaction, wait for its end like the other adapters.
-    async fn perform_inline<J: Job>(&self, job: J) -> Result<()> {
-        let (app, region) = (self.jobs.app()?, current::region());
+    async fn perform_inline<J: Job>(&self, app: &App, job: J) -> Result<()> {
+        let (region, values) = (current::region(), self.jobs.values_here()?);
         let (name, queue) = (J::job_name(), self.queue.clone().unwrap_or_else(|| J::queue().into()));
         let work = {
             let app = app.clone();
             boxed(async move {
-                let performance = || Performance::begin(&name, None, &queue, 1).is_context();
-                let work = async { performance().of(&app, J::after_failure, job.perform(app.clone())).await };
+                let work = async {
+                    app.jobs().set_values(values.as_deref())?;
+                    Performance::begin(&name, None, &queue, 1).is_context().of_job(&app, job).await
+                };
                 app.scope_for(current::id(), Some(region), work).await
             })
         };

@@ -69,7 +69,7 @@ tells where to find what.
 | Migrations, `db/schema.rb` | The same ones for SQLite, PostgreSQL and MySQL, which can be undone without extra code; `src/db/schema.rs` has the result, and makes new databases | `record::migration` |
 | Action View | Layouts, partials, collections, `form_with`, helpers for links, assets, numbers, dates and texts, cached fragments, variants, templates in several languages | `view` |
 | Hotwire, import maps | Turbo with frames and streams, Stimulus, `importmap` without a bundler, files for an installable app (PWA) | `view` |
-| Active Job, Solid Queue | Queues, priorities, retries, jobs for later, recurring jobs, limits on what runs at the same time, long jobs that go on where they stopped | `jobs` |
+| Active Job, Solid Queue | Queues, priorities, retries, jobs for later, recurring jobs, limits on what runs at the same time, long jobs that go on where they stopped, callbacks | `jobs` |
 | Action Mailer | Templates in HTML and text, attachments, previews, interceptors, SMTP | `mailer` |
 | Action Mailbox | Rules for incoming mails, from Postmark, SendGrid, Mailgun, Mandrill or your own mail server | `mailbox` |
 | Action Cable, Solid Cable | Channels, and pages that change by themselves, also across several servers | `cable` |

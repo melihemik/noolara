@@ -40,7 +40,17 @@
 //! [`Job::after_failure`]. If a process vanishes, others do its jobs once more. So it can happen
 //! that a job runs twice, and it shouldn't matter. Long ones can go on where they have stopped,
 //! see [`Progress`].
+//!
+//! # Callbacks
+//!
+//! [`Job::before_enqueue`] and [`Job::after_enqueue`] surround the way into a queue, and
+//! [`Job::after_discard`] is for jobs that are given up. What happens before and after the work of
+//! one job is best said in `perform`. For what all jobs have in common, as in an `ApplicationJob`,
+//! there is [`Application::around_jobs`](crate::app::Application::around_jobs), and
+//! [`Application::pass_to_jobs`](crate::app::Application::pass_to_jobs) gives them what the request
+//! knew, such as the account that it was for.
 
+mod around;
 mod database;
 mod enqueue;
 mod memory;
@@ -50,6 +60,8 @@ mod queue;
 mod schedule;
 mod worker;
 
+pub(crate) use around::{JobMiddleware, Passed};
+pub use around::{NextJob, RunningJob};
 pub use database::migrations;
 pub use enqueue::Enqueue;
 pub use progress::Progress;
@@ -58,8 +70,9 @@ pub(crate) use worker::Recurring;
 
 use crate::app::{App, AppInner};
 use crate::config::{Config, JobsConfig};
-use crate::error::{Error, Result};
-use crate::monitoring;
+use crate::error::{Error, Result, catch_panic};
+use crate::monitoring::{self, fault};
+use crate::record;
 use crate::routing::BoxFuture;
 use crate::support::time::now;
 use crate::support::{current, lock};
@@ -139,6 +152,59 @@ pub trait Job: Serialize + DeserializeOwned + Send + Sync + 'static {
 
     fn perform(self, app: App) -> impl Future<Output = Result<()>> + Send;
 
+    /// Before the job goes into a queue (`before_enqueue`). It can still change, and `false` keeps it
+    /// out. So does an error, which goes to whoever wanted the job.
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # #[derive(Model, Clone, Default)]
+    /// # struct User { id: Id, wants_news: bool }
+    /// # impl Model for User {}
+    /// # #[derive(Serialize, Deserialize)]
+    /// # struct NewsletterJob { user_id: i64 }
+    /// # impl Job for NewsletterJob {
+    /// # async fn perform(self, app: App) -> noolara::Result<()> { Ok(()) }
+    /// async fn before_enqueue(&mut self, app: &App) -> noolara::Result<bool> {
+    ///     Ok(User::find(app.db()?, self.user_id).await?.wants_news)
+    /// }
+    /// # }
+    /// ```
+    ///
+    /// Only jobs that code enqueues are asked, but no [recurring](crate::app::Application::recurring)
+    /// ones.
+    fn before_enqueue(&mut self, _app: &App) -> impl Future<Output = Result<bool>> + Send {
+        async { Ok(true) }
+    }
+
+    /// After the job went into a queue (`after_enqueue`), also if that depends on a transaction which
+    /// may still be rolled back.
+    fn after_enqueue(&self, _app: &App) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
+    /// When the job is given up (`after_discard`): the last attempt has failed, or
+    /// [`Job::after_failure`] said that it's to be forgotten.
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # #[derive(Model, Clone, Default)]
+    /// # struct Import { id: Id, problem: Option<String> }
+    /// # impl Model for Import {}
+    /// # #[derive(Serialize, Deserialize)]
+    /// # struct ImportJob { import_id: i64 }
+    /// # impl Job for ImportJob {
+    /// # async fn perform(self, app: App) -> noolara::Result<()> { Ok(()) }
+    /// async fn after_discard(self, app: App, error: &Error) -> noolara::Result<()> {
+    ///     let mut import = Import::find(app.db()?, self.import_id).await?;
+    ///     import.problem = Some(error.to_string());
+    ///     import.save(app.db()?).await
+    /// }
+    /// # }
+    /// ```
+    fn after_discard(self, _app: App, _error: &Error) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
     /// Enqueue the job of the app that is running, see [`App::current`].
     fn perform_later(self) -> impl Future<Output = Result<()>> + Send {
         async move {
@@ -194,26 +260,60 @@ impl Retry {
     }
 }
 
-type Performer = fn(App, &str) -> Result<BoxFuture<Result<()>>>;
-type AfterFailure = fn(&Error, u32) -> Retry;
-
+/// What can be done with a job of which there is only the JSON. It fails if that can't be read.
 #[derive(Clone, Copy)]
 struct JobType {
     id: TypeId,
-    /// Fails if the job can't be read.
-    perform: Performer,
-    after_failure: AfterFailure,
+    perform: fn(App, &str) -> Result<BoxFuture<Result<()>>>,
+    after_failure: fn(&Error, u32) -> Retry,
+    after_discard: for<'a> fn(App, &str, &'a Error) -> Result<record::BoxFuture<'a, Result<()>>>,
     max_attempts: u32,
 }
 
-/// Known job types, by name.
-pub(crate) struct JobRegistry(HashMap<String, JobType>);
+impl JobType {
+    fn of<J: Job>() -> Self {
+        JobType {
+            id: TypeId::of::<J>(),
+            perform: |app, arguments| {
+                let job: J = serde_json::from_str(arguments)?;
+                Ok(Box::pin(job.perform(app)))
+            },
+            after_failure: J::after_failure,
+            after_discard: |app, arguments, error| {
+                let job: J = serde_json::from_str(arguments)?;
+                Ok(Box::pin(job.after_discard(app, error)))
+            },
+            max_attempts: J::max_attempts(),
+        }
+    }
+
+    /// Tell the job that nobody is going to try it again.
+    async fn give_up(&self, app: &App, name: &str, arguments: &str, error: &Error) {
+        let told = match (self.after_discard)(app.clone(), arguments, error) {
+            Ok(work) => catch_panic(work).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = told {
+            fault(Some(app.clone()), "jobs", format!("{name} is given up, and `after_discard` has failed as well"), &e);
+        }
+    }
+}
+
+/// What an application says about its jobs.
+pub(crate) struct JobRegistry {
+    /// By name.
+    types: HashMap<String, JobType>,
+    pub recurring: Vec<Recurring>,
+    /// The first one is outermost.
+    pub around: Vec<JobMiddleware>,
+    passed: Vec<Passed>,
+}
 
 impl JobRegistry {
     /// With the jobs of the framework. Another process than the one that enqueues them has to know
     /// them as well.
     pub fn new() -> Self {
-        let mut registry = JobRegistry(HashMap::new());
+        let mut registry = JobRegistry { types: HashMap::new(), recurring: Vec::new(), around: Vec::new(), passed: Vec::new() };
         let own = registry
             .register::<crate::mailer::DeliverMailJob>()
             .and_then(|()| crate::storage::register_jobs(&mut registry))
@@ -223,18 +323,32 @@ impl JobRegistry {
     }
 
     pub fn register<J: Job>(&mut self) -> Result<()> {
-        let (id, name) = (TypeId::of::<J>(), J::job_name());
-        if let Some(known) = self.0.get(&name) {
-            let problem = || Error::Config(format!("there are two job types with the name {name}. Give one of them another `job_name`"));
-            return if known.id == id { Ok(()) } else { Err(problem()) };
+        register::<J>(&mut self.types)
+    }
+
+    /// Give the current value of this type to jobs.
+    pub fn pass(&mut self, new: Passed) -> Result<()> {
+        match self.passed.iter().find(|passed| passed.name == new.name) {
+            Some(known) if known.id == new.id => {}
+            Some(_) => return Err(Error::Config(format!("jobs can't get values of two types that are both called {}", new.name))),
+            None => self.passed.push(new),
         }
-        let perform: Performer = |app, arguments| {
-            let job: J = serde_json::from_str(arguments)?;
-            Ok(Box::pin(job.perform(app)))
-        };
-        self.0.insert(name, JobType { id, perform, after_failure: J::after_failure, max_attempts: J::max_attempts() });
         Ok(())
     }
+}
+
+fn register<J: Job>(types: &mut HashMap<String, JobType>) -> Result<()> {
+    let (new, name) = (JobType::of::<J>(), J::job_name());
+    match types.get(&name) {
+        Some(known) if known.id == new.id => {}
+        Some(_) => {
+            return Err(Error::Config(format!("there are two job types with the name {name}. Give one of them another `job_name`")));
+        }
+        None => {
+            types.insert(name, new);
+        }
+    }
+    Ok(())
 }
 
 /// Where jobs wait, see [the module](self).
@@ -253,8 +367,10 @@ pub enum Adapter {
 pub struct JobSystem {
     adapter: Mutex<Adapter>,
     settings: JobsConfig,
-    registry: Mutex<JobRegistry>,
+    types: Mutex<HashMap<String, JobType>>,
     recurring: Arc<[Recurring]>,
+    around: Vec<JobMiddleware>,
+    passed: Vec<Passed>,
     app: Weak<AppInner>,
     memory: Arc<Memory>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -264,12 +380,14 @@ pub struct JobSystem {
 }
 
 impl JobSystem {
-    pub(crate) fn new(config: &Config, registry: JobRegistry, recurring: Vec<Recurring>, app: Weak<AppInner>) -> Self {
+    pub(crate) fn new(config: &Config, registry: JobRegistry, app: Weak<AppInner>) -> Self {
         JobSystem {
             adapter: Mutex::new(config.jobs.adapter),
             settings: config.jobs.clone(),
-            registry: Mutex::new(registry),
-            recurring: recurring.into(),
+            types: Mutex::new(registry.types),
+            recurring: registry.recurring.into(),
+            around: registry.around,
+            passed: registry.passed,
             app,
             memory: Arc::default(),
             worker: Mutex::new(None),
@@ -293,13 +411,13 @@ impl JobSystem {
 
     /// The names of all known job types.
     pub fn registered(&self) -> Vec<String> {
-        let mut names: Vec<String> = lock(&self.registry).0.keys().cloned().collect();
+        let mut names: Vec<String> = lock(&self.types).keys().cloned().collect();
         names.sort();
         names
     }
 
     fn job_type(&self, name: &str) -> Result<JobType> {
-        let known = lock(&self.registry).0.get(name).copied();
+        let known = lock(&self.types).get(name).copied();
         known.ok_or_else(|| Error::msg(format!("there is no job type {name}. Add it with `Application::job`")))
     }
 
@@ -317,8 +435,7 @@ impl JobSystem {
     /// [`Job::after_failure`] says that it's to be [forgotten](Retry::Discard).
     pub async fn perform_now<J: Job>(&self, job: J) -> Result<()> {
         let (app, name) = (&self.app()?, J::job_name());
-        let work = async { Performance::begin(&name, None, J::queue(), 1).of(app, J::after_failure, job.perform(app.clone())).await };
-        app.ensure_scope(work).await
+        app.ensure_scope(async { Performance::begin(&name, None, J::queue(), 1).of_job(app, job).await }).await
     }
 
     async fn push(&self, jobs: Vec<NewJob>) -> Result<()> {
@@ -506,7 +623,10 @@ impl JobSystem {
             let Some(job) = self.memory.take_first() else { break };
             let known = self.job_type(&job.name)?;
             let work = (known.perform)(app.clone(), &job.arguments)?;
-            let work = async { Performance::begin(&job.name, None, &job.queue, 1).is_context().of(app, known.after_failure, work).await };
+            let work = async {
+                self.set_values(job.values.as_deref())?;
+                Performance::begin(&job.name, None, &job.queue, 1).is_context().of(app, &known, &job.arguments, work).await
+            };
             app.scope_for(None, job.region.clone(), work).await?;
         }
         Ok(count)
@@ -527,6 +647,7 @@ impl NewJob {
             arguments: serde_json::to_string(job)?,
             run_at: now(),
             region: current::app().map(|_| current::region()),
+            values: None,
             limit,
             occasion: None,
         })

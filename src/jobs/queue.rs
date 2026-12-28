@@ -20,6 +20,8 @@ pub(crate) struct NewJob {
     pub run_at: DateTime<Utc>,
     /// The language and time zone of whoever has enqueued it.
     pub region: Option<Region>,
+    /// Other values that were the current ones there, as JSON.
+    pub values: Option<String>,
     /// A key, and how many jobs that have it may run at the same time.
     pub limit: Option<(String, u32)>,
     /// Which time of a recurring job this is, so that several processes don't enqueue it twice.
@@ -34,6 +36,7 @@ pub(super) struct Claimed {
     pub queue: String,
     pub arguments: String,
     pub region: Option<Region>,
+    pub values: Option<String>,
     /// Counts this one.
     pub attempt: u32,
     pub progress: Option<String>,

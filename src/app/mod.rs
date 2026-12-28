@@ -130,6 +130,12 @@ pub(crate) struct AppInner {
 #[derive(Clone)]
 pub struct App(Arc<AppInner>);
 
+impl std::fmt::Debug for App {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("App").field("env", &self.config().env).finish_non_exhaustive()
+    }
+}
+
 impl App {
     pub(crate) fn downgrade(&self) -> std::sync::Weak<AppInner> {
         Arc::downgrade(&self.0)

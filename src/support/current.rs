@@ -15,8 +15,9 @@
 //! # }));
 //! ```
 //!
-//! Every request and every job starts without values. Tasks started with `tokio::spawn` don't
-//! see them.
+//! Every request and every job starts without values, except for jobs with those that
+//! [`Application::pass_to_jobs`](crate::app::Application::pass_to_jobs) speaks of. Tasks started with
+//! `tokio::spawn` don't see them.
 
 use crate::app::{App, AppInner};
 use crate::error::Error;

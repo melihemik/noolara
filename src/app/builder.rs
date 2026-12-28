@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::http::Response;
 use crate::http::network::TrustedProxies;
 use crate::i18n::{self, I18n, Translations};
+use crate::jobs::{NextJob, Passed, RunningJob};
 use crate::mailer::Mail;
 use crate::monitoring::{self, ErrorReport, Event, Watchers};
 use crate::record::{Db, Migration, Migrator, Schema};
@@ -18,6 +19,8 @@ use crate::security::{KeyGenerator, MessageEncryptor, MessageVerifier};
 use crate::support::Sanitizer;
 use crate::support::time::Clock;
 use crate::view::{Extension, Services, ViewEngine};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::future::Future;
@@ -41,7 +44,6 @@ pub struct Application {
     middleware: Vec<Middleware>,
     initializers: Vec<Box<dyn FnOnce(&App) + Send>>,
     jobs: crate::jobs::JobRegistry,
-    recurring: Vec<crate::jobs::Recurring>,
     /// What can't work. [`Application::build`] tells.
     problems: Vec<Error>,
     cable: crate::cable::Registry,
@@ -89,7 +91,6 @@ impl Application {
             middleware: Vec::new(),
             initializers: Vec::new(),
             jobs: crate::jobs::JobRegistry::new(),
-            recurring: Vec::new(),
             problems: Vec::new(),
             cable: crate::cable::Registry::new(),
             mail: Default::default(),
@@ -278,10 +279,70 @@ impl Application {
     /// there are several, each time only counts once.
     pub fn recurring<J: crate::jobs::Job>(mut self, schedule: &str, job: J) -> Self {
         match crate::jobs::Recurring::new(schedule, &job) {
-            Ok(job) => self.recurring.push(job),
+            Ok(job) => self.jobs.recurring.push(job),
             Err(problem) => self.problems.push(problem),
         }
         self.job::<J>()
+    }
+
+    /// Surround every job, also those of the framework, with code (`around_perform` in an
+    /// `ApplicationJob`). The first one is outermost.
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # fn f(app: Application) -> Application {
+    /// app.around_jobs(|job, next| async move {
+    ///     let started = std::time::Instant::now();
+    ///     let result = next().await;
+    ///     log::info!("attempt {} of {} took {:?}", job.attempt, job.name, started.elapsed());
+    ///     result
+    /// })
+    /// # }
+    /// ```
+    ///
+    /// With an error the attempt has failed. If `next` isn't called, the job counts as done.
+    #[doc(alias = "around_perform")]
+    pub fn around_jobs<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(RunningJob, NextJob) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.jobs.around.push(Arc::new(move |job, next| Box::pin(f(job, next))));
+        self
+    }
+
+    /// Let jobs know the [current](crate::support::current) value of this type, as it is where they
+    /// are enqueued. For example the account that a request is for:
+    ///
+    /// ```no_run
+    /// use noolara::prelude::*;
+    /// use noolara::support::current;
+    ///
+    /// /// `before_action` says `current::set(Account { id })`.
+    /// #[derive(Clone, Serialize, Deserialize)]
+    /// struct Account { id: i64 }
+    ///
+    /// #[derive(Serialize, Deserialize)]
+    /// struct InvoicesJob;
+    ///
+    /// impl Job for InvoicesJob {
+    ///     async fn perform(self, app: App) -> noolara::Result<()> {
+    ///         let account = current::get::<Account>().ok_or(Error::Forbidden)?;
+    ///         log::info!("the invoices of account {}", account.id);
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// fn application() -> noolara::Result<Application> {
+    ///     Ok(Application::new()?.pass_to_jobs::<Account>().job::<InvoicesJob>())
+    /// }
+    /// ```
+    ///
+    /// Jobs pass it on to those that they enqueue themselves. It's stored with each of them, and one
+    /// whose value can't be read anymore fails.
+    pub fn pass_to_jobs<T: Clone + Serialize + DeserializeOwned + Send + 'static>(mut self) -> Self {
+        self.problems.extend(self.jobs.pass(Passed::of::<T>()).err());
+        self
     }
 
     /// Change mails before they are delivered (`register_interceptor`), or hold them back with
@@ -604,7 +665,7 @@ impl Application {
 
         let mailer = crate::mailer::Mailer::new(&config, self.mail)?;
         let storage = crate::storage::Storage::new(&config, self.storage)?;
-        let mut recurring = self.recurring;
+        let mut jobs = self.jobs;
         if !self.mailboxes.is_empty() || config.mailbox.ingress.is_some() {
             if databases.primary().is_none() {
                 return Err(Error::Config("mailboxes need a database: set database.url".into()));
@@ -612,7 +673,7 @@ impl Application {
             if !config.mailbox.service.is_empty() {
                 storage.service(&config.mailbox.service)?;
             }
-            recurring.push(crate::jobs::Recurring::new("every day at 4:40am", &crate::mailbox::IncinerationJob {})?);
+            jobs.recurring.push(crate::jobs::Recurring::new("every day at 4:40am", &crate::mailbox::IncinerationJob {})?);
         }
         let views = ViewEngine::new(&config, services);
         views.check_mounts(&routes)?;
@@ -635,7 +696,7 @@ impl Application {
             seeds: engines.into_iter().flat_map(|engine| engine.seeds).chain(self.seeds).collect(),
             middleware: self.middleware,
             extensions: state,
-            jobs: crate::jobs::JobSystem::new(&config, self.jobs, recurring, app.clone()),
+            jobs: crate::jobs::JobSystem::new(&config, jobs, app.clone()),
             mailer: mailer.of_app(app.clone()),
             cable: crate::cable::Cable::new(&config, self.cable, app.clone()),
             storage: storage.of_app(app.clone()),

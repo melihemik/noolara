@@ -162,11 +162,81 @@ impl Job for Endless {
     }
 }
 
+/// Writes down whatever happens to it.
+#[derive(Serialize, Deserialize)]
+struct Careful(String);
+
+fn careful(text: &str) -> Careful {
+    Careful(text.into())
+}
+
+impl Careful {
+    fn note(&self, app: &App, what: &str) {
+        Diary::of(app).write(format!("{what} {}", self.0));
+    }
+}
+
+impl Job for Careful {
+    fn after_failure(error: &Error, attempt: u32) -> Retry {
+        match error {
+            Error::RecordNotFound(_) => Retry::Discard,
+            _ if attempt < 2 => Retry::In(chrono::Duration::zero()),
+            _ => Retry::Never,
+        }
+    }
+    async fn before_enqueue(&mut self, app: &App) -> noolara::Result<bool> {
+        self.note(app, "before");
+        match self.0.as_str() {
+            "refused" => return Err(Error::Forbidden),
+            "unwanted" => return Ok(false),
+            _ => self.0.push('!'),
+        }
+        Ok(true)
+    }
+    async fn after_enqueue(&self, app: &App) -> noolara::Result<()> {
+        self.note(app, "after");
+        Ok(())
+    }
+    async fn perform(self, app: App) -> noolara::Result<()> {
+        self.note(&app, "perform");
+        match self.0.as_str() {
+            "gone!" => Err(Error::RecordNotFound("User".into())),
+            "broken!" | "worse!" => Err(Error::msg("oh no")),
+            _ => Ok(()),
+        }
+    }
+    async fn after_discard(self, app: App, error: &Error) -> noolara::Result<()> {
+        sleep(Duration::ZERO).await;
+        self.note(&app, &format!("{error}:"));
+        if self.0 == "worse!" { Err(Error::msg("even worse")) } else { Ok(()) }
+    }
+}
+
+/// For whom something is done.
+#[derive(Serialize, Deserialize, Clone)]
+struct Account {
+    id: u32,
+}
+
+/// Tells for whom it is, and enqueues others.
+#[derive(Serialize, Deserialize)]
+struct Invoices {
+    more: u32,
+}
+
+impl Job for Invoices {
+    async fn perform(self, app: App) -> noolara::Result<()> {
+        let account = current::get::<Account>().map(|account| account.id);
+        Diary::of(&app).write(format!("{account:?}"));
+        if self.more == 0 { Ok(()) } else { Invoices { more: self.more - 1 }.perform_later().await }
+    }
+}
+
 fn application(db: Option<&Db>, jobs: JobsConfig) -> Application {
     let mut config = Config::defaults(Environment::Test);
     (config.jobs, config.database.url) = (jobs, String::new());
     let app = Application::with_config(config);
-    let app = app.job::<Note>().job::<Flaky>().job::<Broken>().job::<Report>().job::<Import>().job::<Endless>();
+    let app = app.job::<Note>().job::<Flaky>().job::<Broken>().job::<Report>().job::<Import>().job::<Endless>().job::<Careful>();
     match db {
         Some(db) => app.database(db.clone()),
         None => app,
@@ -500,6 +570,140 @@ async fn surroundings() {
 }
 
 #[tokio::test]
+async fn callbacks() {
+    let (db, errors) = (support::database("jobs_callbacks").await, Arc::new(Mutex::new(Vec::new())));
+    let seen = errors.clone();
+    let application = application(Some(&db), settings(Adapter::Database));
+    let (app, diary) = start(application.on_error(move |report| seen.lock().unwrap().push(report.error.to_string()))).await;
+    let jobs = app.jobs();
+    jobs.perform_all_later(["fine", "unwanted"].map(careful)).await.unwrap();
+    assert!(matches!(jobs.perform_later(careful("refused")).await, Err(Error::Forbidden)));
+    assert_eq!(diary.read(), ["before fine", "before unwanted", "after fine!", "before refused"]);
+    assert_eq!(jobs.work_off().await.unwrap(), 1);
+    assert_eq!(diary.read(), ["perform fine!"]);
+
+    // They hear of it when nobody is going to try them again.
+    jobs.perform_all_later(["gone", "broken", "worse"].map(careful)).await.unwrap();
+    diary.read();
+    assert_eq!(jobs.work_off().await.unwrap(), 5);
+    let mut lines = diary.read();
+    lines.sort();
+    let twice = ["perform broken!", "perform broken!", "perform gone!", "perform worse!", "perform worse!"];
+    assert_eq!(lines, [&["Couldn't find User: gone!", "oh no: broken!", "oh no: worse!"][..], &twice].concat());
+    assert_eq!(jobs.stats().await.unwrap(), JobStats { finished: 2, failed: 2, ..Default::default() });
+    let mut reported = std::mem::take(&mut *errors.lock().unwrap());
+    reported.sort();
+    assert_eq!(reported, ["even worse", "oh no", "oh no"]);
+
+    jobs.perform_later(careful("lost")).await.unwrap();
+    let taken = [("locked_at", now().into()), ("locked_by", "1-gone".into()), ("attempts", 5.into())];
+    rows().where_null("finished_at").where_null("failed_at").update_all(&db, &taken).await.unwrap();
+    skip(&app, 6.minutes()).await;
+    assert_eq!(jobs.work_off().await.unwrap(), 1);
+    assert_eq!(diary.read(), ["before lost", "after lost!", "the process that ran it has vanished every time: lost!"]);
+
+    // The same without a worker.
+    for adapter in [Adapter::Inline, Adapter::Test] {
+        jobs.set_adapter(adapter);
+        jobs.perform_all_later(["gone", "unwanted"].map(careful)).await.unwrap();
+        jobs.perform_enqueued().await.unwrap();
+        let mut lines = diary.read();
+        lines.sort();
+        assert_eq!(lines, ["Couldn't find User: gone!", "after gone!", "before gone", "before unwanted", "perform gone!"], "{adapter:?}");
+    }
+    jobs.perform_now(careful("gone!")).await.unwrap();
+    assert_eq!(diary.read(), ["perform gone!", "Couldn't find User: gone!"]);
+    // Whoever does one at once decides about another attempt.
+    assert_eq!(jobs.perform_now(careful("broken!")).await.unwrap_err().to_string(), "oh no");
+    assert_eq!(diary.read(), ["perform broken!"]);
+}
+
+#[tokio::test]
+async fn code_around_all_jobs() {
+    let db = support::database("jobs_around").await;
+    let application = application(Some(&db), settings(Adapter::Database));
+    let application = application.around_jobs(|job, next| async move {
+        let diary = Diary::of(&job.app).clone();
+        let origin = if job.id.is_some() { "from" } else { "as if from" };
+        diary.write(format!("attempt {} of {} {} {origin} {}", job.attempt, job.name, job.args, job.queue));
+        let result = next().await;
+        diary.write(result.as_ref().map_or_else(Error::to_string, |()| "done".into()));
+        result
+    });
+    let application = application.around_jobs(|job, next| async move {
+        match job.args.as_str() {
+            Some("skipped") => Ok(()),
+            Some("harmless") => next().await.or(Ok(())),
+            Some("in between") => panic!("oh no"),
+            _ => next().await,
+        }
+    });
+    let (app, diary) = start(application).await;
+    let jobs = app.jobs();
+    jobs.queue("low").perform_later(note("fine")).await.unwrap();
+    assert_eq!(jobs.work_off().await.unwrap(), 1);
+    assert_eq!(diary.read(), ["attempt 1 of Note \"fine\" from low", "fine", "done"]);
+    jobs.perform_later(note("skipped")).await.unwrap();
+    assert_eq!(jobs.work_off().await.unwrap(), 1);
+    assert_eq!(diary.read(), ["attempt 1 of Note \"skipped\" from default", "done"]);
+    jobs.perform_all_later(["harmless", "other"].map(|kind| Broken(kind.into()))).await.unwrap();
+    assert_eq!(jobs.work_off().await.unwrap(), 2);
+    let started = |kind: &str| format!("attempt 1 of Broken \"{kind}\" from default");
+    assert_eq!(diary.read(), [started("harmless"), "done".into(), started("other"), "other".into()]);
+    assert_eq!(jobs.stats().await.unwrap(), JobStats { finished: 3, failed: 1, ..Default::default() });
+    jobs.perform_later(note("in between")).await.unwrap();
+    assert_eq!(jobs.work_off().await.unwrap(), 1);
+    assert_eq!(jobs.stats().await.unwrap(), JobStats { finished: 3, failed: 1, scheduled: 1, ..Default::default() });
+    diary.read();
+
+    jobs.perform_now(note("now")).await.unwrap();
+    jobs.set_adapter(Adapter::Inline);
+    jobs.queue("low").perform_later(note("at once")).await.unwrap();
+    jobs.set_adapter(Adapter::Test);
+    jobs.perform_later(note("in a test")).await.unwrap();
+    jobs.perform_enqueued().await.unwrap();
+    let performed = |text: &str, queue: &str| [format!("attempt 1 of Note {text:?} as if from {queue}"), text.into(), "done".into()];
+    assert_eq!(diary.read(), [performed("now", "default"), performed("at once", "low"), performed("in a test", "default")].concat());
+}
+
+#[tokio::test]
+async fn jobs_know_what_the_request_knew() {
+    let db = support::database("jobs_values").await;
+    let (app, diary) = start(application(Some(&db), settings(Adapter::Database)).job::<Invoices>().pass_to_jobs::<Account>()).await;
+    let jobs = app.jobs();
+    for adapter in [Adapter::Database, Adapter::Async, Adapter::Test, Adapter::Inline] {
+        jobs.set_adapter(adapter);
+        let enqueue = async |id: Option<u32>| {
+            let request = async {
+                id.into_iter().for_each(|id| current::set(Account { id }));
+                Invoices { more: 1 }.perform_later().await.unwrap();
+            };
+            app.scope(request).await;
+            match adapter {
+                Adapter::Database => assert_eq!(jobs.work_off().await.unwrap(), 2),
+                Adapter::Test => while jobs.perform_enqueued().await.unwrap() > 0 {},
+                Adapter::Async | Adapter::Inline => {}
+            }
+            diary.wait_for_lines(2).await
+        };
+        assert_eq!(enqueue(Some(7)).await, ["Some(7)"; 2], "{adapter:?}");
+        assert_eq!(enqueue(None).await, ["None"; 2], "{adapter:?}");
+    }
+    jobs.stop().await;
+
+    // Better not at all than for somebody else.
+    jobs.set_adapter(Adapter::Database);
+    Invoices { more: 0 }.perform_later().await.unwrap_err();
+    jobs.perform_later(Invoices { more: 0 }).await.unwrap();
+    let values = [("current_values", r#"{"Account":{"name":"x"},"Unknown":1}"#.into())];
+    rows().where_null("finished_at").update_all(&db, &values).await.unwrap();
+    assert_eq!(jobs.work_off().await.unwrap(), 1);
+    assert_eq!(diary.read(), [""; 0]);
+    let error = jobs.failed().await.unwrap().remove(0).error;
+    assert!(error.starts_with("the current Account that it came with can't be read: missing field"), "{error}");
+}
+
+#[tokio::test]
 async fn jobs_in_memory() {
     let (app, diary) = start(application(None, settings(Adapter::Async))).await;
     let jobs = app.jobs();
@@ -561,6 +765,8 @@ async fn tests_look_at_jobs_or_do_them() {
 async fn mistakes_in_the_configuration() {
     mod elsewhere {
         use super::*;
+        #[derive(Serialize, Deserialize, Clone)]
+        pub struct Account;
         #[derive(Serialize, Deserialize)]
         pub struct Note;
         impl Job for Note {
@@ -569,10 +775,12 @@ async fn mistakes_in_the_configuration() {
             }
         }
     }
-    let problem = async |app: Application| app.build().await.err().expect("a mistake").to_string();
+    let problem = async |app: Application| app.build().await.expect_err("a mistake").to_string();
     let test = || application(None, settings(Adapter::Test));
     let twice = problem(test().job::<elsewhere::Note>()).await;
     assert_eq!(twice, "Configuration error: there are two job types with the name Note. Give one of them another `job_name`");
+    let twice = problem(test().pass_to_jobs::<Account>().pass_to_jobs::<Account>().pass_to_jobs::<elsewhere::Account>()).await;
+    assert_eq!(twice, "Configuration error: jobs can't get values of two types that are both called Account");
     let schedule = problem(test().recurring("now and then", note(""))).await;
     assert!(schedule.starts_with("Configuration error: recurring job Note: \"now and then\" is no schedule: "), "{schedule}");
 

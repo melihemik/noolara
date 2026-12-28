@@ -4,7 +4,7 @@ use super::performance::Performance;
 use super::progress::Progress;
 use super::queue::{Claimed, NewJob, Outcome, Queues, Store};
 use super::schedule::Schedule;
-use super::{Job, JobSystem, Retry};
+use super::{Job, JobSystem, Retry, RunningJob};
 use crate::app::{App, AppInner};
 use crate::error::{Error, Result, catch_panic};
 use crate::monitoring::fault;
@@ -264,21 +264,32 @@ async fn attempt(app: &App, job: &Claimed, progress: &Progress) -> (Outcome, Opt
         Ok(known) => known,
         Err(e) => return failed(e),
     };
-    if job.was_lost && job.attempt > known.max_attempts {
-        return failed(Error::msg("the process that ran it has vanished every time"));
-    }
     let work = match (known.perform)(app.clone(), &job.arguments) {
         Ok(work) => work,
         Err(e) => return failed(Error::msg(format!("its arguments can't be read: {e}"))),
     };
-    match catch_panic(work).await {
-        Ok(()) => (Outcome::Done, None),
-        Err(_) if progress.is_interrupted() => (Outcome::Interrupted, None),
-        Err(error) => {
-            let retry = catch_unwind(AssertUnwindSafe(|| (known.after_failure)(&error, job.attempt)));
-            (retry.unwrap_or(Retry::Never).outcome(&error), Some(error))
+    let work = async {
+        if job.was_lost && job.attempt > known.max_attempts {
+            return failed(Error::msg("the process that ran it has vanished every time"));
         }
+        if let Err(e) = app.jobs().set_values(job.values.as_deref()) {
+            return failed(e);
+        }
+        let running = || RunningJob::new(app, &job.name, &job.queue, Some(job.id), job.attempt, &job.arguments);
+        match catch_panic(async { app.jobs().surrounded(running, work).await }).await {
+            Ok(()) => (Outcome::Done, None),
+            Err(_) if progress.is_interrupted() => (Outcome::Interrupted, None),
+            Err(error) => {
+                let retry = catch_unwind(AssertUnwindSafe(|| (known.after_failure)(&error, job.attempt)));
+                (retry.unwrap_or(Retry::Never).outcome(&error), Some(error))
+            }
+        }
+    };
+    let (outcome, error) = work.await;
+    if let (Outcome::Failed(_) | Outcome::Discarded(_), Some(error)) = (&outcome, &error) {
+        known.give_up(app, &job.name, &job.arguments, error).await;
     }
+    (outcome, error)
 }
 
 impl JobSystem {
