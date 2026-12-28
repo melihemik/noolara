@@ -63,6 +63,7 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
   with `path`, `param`, `shallow`, nested ones, constraints, defaults and optional segments.
 - Signed and encrypted cookies that expire, sessions in cookies, in the cache or in the database, and
   rate limits that several servers share.
+- `params.slice(&["q", "order"])` and `params.except(&["page"])`.
 - `fresh_when`, ranges, streams, server-sent events, files that are compressed beforehand, content
   security policies with nonces, `allow_browser`, trusted proxies.
 - An error page for development with the lines around the mistake, and hints for misspelled settings.

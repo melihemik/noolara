@@ -275,6 +275,27 @@ impl Params {
         Error::RecordNotFound(format!("a record with '{key}'={}", self.get_str(key).unwrap_or_default()))
     }
 
+    /// Only these, whatever is in them. For what people may change, [`Params::permit`] is the right
+    /// one, because it also says what kinds of values there can be.
+    ///
+    /// ```
+    /// use noolara::http::Params;
+    /// let params = Params::parse_query("q=rust&page=2&order=title");
+    /// assert_eq!(params.slice(&["q", "order"]), params.except(&["page"]));
+    /// ```
+    pub fn slice(&self, keys: &[&str]) -> Params {
+        self.only(|key| keys.contains(&key))
+    }
+
+    /// All but these, for example for a link to another page of the same list.
+    pub fn except(&self, keys: &[&str]) -> Params {
+        self.only(|key| !keys.contains(&key))
+    }
+
+    fn only(&self, is_wanted: impl Fn(&str) -> bool) -> Params {
+        self.inside(self.values.iter().filter(|(key, _)| is_wanted(key)).map(|(key, value)| (key.clone(), value.clone())).collect())
+    }
+
     /// Nested params under `key`.
     pub fn nested(&self, key: &str) -> Option<Params> {
         match self.get(key) {
