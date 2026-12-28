@@ -666,7 +666,8 @@ async fn sessions_and_flash() {
     site.get("/big").await.assert_status(500);
     assert_eq!(site.get("/user").await.body, "ada", "a session that doesn't fit leaves the old one");
 
-    let tampered = site.send("GET", "/user", &[("cookie", &format!("{key}={}x", &cookie[..cookie.len() - 1]))]).await;
+    let last = if cookie.ends_with('x') { 'y' } else { 'x' };
+    let tampered = site.send("GET", "/user", &[("cookie", &format!("{key}={}{last}", &cookie[..cookie.len() - 1]))]).await;
     assert_eq!((tampered.body.as_str(), tampered.response.cookies.len()), ("", 1), "it is removed");
     site.get("/user?reset=1").await.assert_ok();
     assert_eq!(site.cookie(key), None);
