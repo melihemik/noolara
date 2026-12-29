@@ -107,7 +107,8 @@ impl Replicas {
                     match &answer {
                         // A function that is called has something to change.
                         Err(error) if is_change(error) => current::note_change(),
-                        Err(error) if has_given_up(error) => {}
+                        // It has preferred the changes that it receives to a question in their way.
+                        Err(Error::Deadlocked(_)) => {}
                         _ => return Some(answer),
                     }
                     return None;
@@ -145,13 +146,6 @@ fn is_absent(error: &Error) -> bool {
 fn is_change(error: &Error) -> bool {
     let Error::Database(sqlx::Error::Database(error)) = error else { return false };
     error.code().as_deref() == Some("25006") || error.message().contains("read-only option")
-}
-
-/// Whether the replica has preferred the changes that it receives to a question that is in their
-/// way.
-fn has_given_up(error: &Error) -> bool {
-    let Error::Database(sqlx::Error::Database(error)) = error else { return false };
-    error.code().as_deref() == Some("40001")
 }
 
 /// Whether a statement is a question and nothing else. When in doubt it isn't.

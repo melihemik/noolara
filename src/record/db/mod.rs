@@ -381,6 +381,7 @@ impl Db {
         let result = match (answer, transaction) {
             (Some(answer), _) => answer,
             (None, Some(transaction)) => transaction.run(&statement).await,
+            (None, None) if can_be_repeated(command, sql) => self.try_again(|| self.pool.run(&statement)).await,
             (None, None) => self.pool.run(&statement).await,
         };
         let result = result.map_err(|e| e.in_statement(sql));
@@ -392,6 +393,22 @@ impl Db {
             serde_json::json!({ "sql": sql, "params": params, "database": database, "replica": was_replica, "rows": rows })
         });
         result
+    }
+
+    /// Do something that is a transaction of its own. If the database gives it up because others are
+    /// in its way, nothing of it has happened, so it gets a few more chances.
+    pub(crate) async fn try_again<T, F: Future<Output = Result<T>>>(&self, work: impl Fn() -> F) -> Result<T> {
+        for pause in [10, 50, 250] {
+            match work().await {
+                // More belongs to a transaction that is open than what is known here.
+                Err(Error::Deadlocked(message)) if !self.in_transaction() => {
+                    log::debug!("trying again in {pause} ms: {message}");
+                    tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+                }
+                result => return result,
+            }
+        }
+        work().await
     }
 
     /// Execute a statement (`?` placeholders) and return the affected row count.
@@ -428,6 +445,14 @@ impl Db {
     }
 }
 
+/// Whether nothing is left of a statement that has failed. Scripts and procedures can have several
+/// parts, and the first ones may have been done for good.
+fn can_be_repeated(command: Command, sql: &str) -> bool {
+    let word = sql.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
+    let is_one = ["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE"].iter().any(|known| word.eq_ignore_ascii_case(known));
+    is_one && command != Command::Script
+}
+
 /// A parameter as it appears in the log: long values are cut short.
 fn loggable(value: &Value) -> String {
     match value {
@@ -443,6 +468,17 @@ fn loggable(value: &Value) -> String {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn statements_that_can_be_repeated() {
+        for sql in ["INSERT INTO posts (id) VALUES (1)", "\n  with a as (select 1) update b set c = 1", "DELETE FROM posts"] {
+            assert!(can_be_repeated(Command::Execute, sql), "{sql}");
+            assert!(!can_be_repeated(Command::Script, sql), "{sql}");
+        }
+        for sql in ["CALL archive()", "DO $$ BEGIN END $$", "", "/* ? */ DELETE FROM posts", "SELECTED"] {
+            assert!(!can_be_repeated(Command::Execute, sql), "{sql}");
+        }
+    }
 
     #[test]
     fn urls() {

@@ -257,6 +257,26 @@ async fn in_the_database() -> Result<()> {
     Ok(())
 }
 
+/// Several servers write and count at the same time, and each of them deletes what is old.
+#[tokio::test]
+async fn cleaning_gets_in_nobodys_way() -> Result<()> {
+    let client = client("cache_cleaning").await;
+    let workers = (0..4).map(|worker| {
+        let store = DatabaseStore::new(client.db(), 20_000);
+        async move {
+            for n in 0..50 {
+                // The same few entries, of which some are old already.
+                let entry = (format!("{}", (n + worker) % 3), "x".repeat(200));
+                store.write(vec![entry], Some(chrono::Duration::milliseconds(n % 5 * 1000))).await?;
+                store.increment("visits", 1, Some(chrono::Duration::hours(1))).await?;
+                store.cleanup().await?;
+            }
+            Ok(())
+        }
+    });
+    futures_util::future::join_all(workers).await.into_iter().collect()
+}
+
 /// Nothing gets lost when many count at the same time, also with two stores in the same place as in
 /// two processes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

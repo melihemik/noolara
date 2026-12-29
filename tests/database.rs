@@ -9,6 +9,7 @@ use noolara::record::db::Dialect;
 use noolara::record::{Json, Migrator};
 use noolara::{Error, Result, values};
 use rust_decimal::Decimal;
+use std::time::Duration;
 use uuid::Uuid;
 
 #[derive(Default, Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -214,6 +215,71 @@ async fn a_failed_write_can_be_undone_inside_a_transaction() {
         .await;
     assert!(undone.is_err());
     assert_eq!(db.scalar::<i64>("SELECT COUNT(*) FROM parts", &[]).await.unwrap(), 1);
+}
+
+async fn add_one(db: &Db, id: i64) -> Result<()> {
+    db.execute("UPDATE steps SET n = n + 1 WHERE id = ?", &[id.into()]).await.map(|_| ())
+}
+
+/// Change the row 1, and the row 2 when `other` has that one and waits for the first. MySQL doesn't
+/// give up the transaction that has changed more, and PostgreSQL not the one that came last.
+async fn cross<T: Send + 'static>(db: &Db, other: impl Future<Output = T> + Send + 'static) -> T {
+    let work = db.transaction(|tx| async move {
+        for id in [1, 3, 4, 5] {
+            add_one(&tx, id).await?;
+        }
+        let other = tokio::spawn(other);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        add_one(&tx, 2).await?;
+        Ok(other)
+    });
+    work.await.unwrap().await.unwrap()
+}
+
+#[tokio::test]
+async fn deadlocks() {
+    if !support::is_server() {
+        return; // In SQLite only one can write at a time.
+    }
+    let db = support::database("database_deadlocks").await;
+    let rows: Vec<String> = (1..=200).map(|id| format!("({id}, 0)")).collect();
+    db.execute_batch("CREATE TABLE steps (id INT PRIMARY KEY, n INT NOT NULL)").await.unwrap();
+    db.execute(&format!("INSERT INTO steps (id, n) VALUES {}", rows.join(", ")), &[]).await.unwrap();
+
+    // Nothing of a statement alone has happened, so it's tried again.
+    let both = match db.dialect() {
+        Dialect::MySql => "UPDATE steps SET n = n + 10 WHERE id IN (1, 2) ORDER BY id DESC",
+        _ => {
+            "WITH first AS (SELECT id FROM steps WHERE id IN (1, 2) ORDER BY id DESC FOR UPDATE)
+             UPDATE steps SET n = n + 10 WHERE id IN (SELECT id FROM first)"
+        }
+    };
+    let alone = db.clone();
+    let changed = cross(&db, async move { alone.execute(both, &[]).await }).await.unwrap();
+    assert_eq!(changed.rows_affected, 2);
+    let numbers: Vec<i64> = Query::<()>::table("steps").order("id").limit(3).pluck(&db, "n").await.unwrap();
+    assert_eq!(numbers, [11, 11, 1]);
+
+    // Only the application knows what else belongs to a transaction.
+    let several = db.clone();
+    let work = async move {
+        let work = several.transaction(|tx| async move {
+            add_one(&tx, 2).await?;
+            add_one(&tx, 1).await
+        });
+        work.await
+    };
+    let error = cross(&db, work).await.unwrap_err();
+    assert!(matches!(&error, Error::Deadlocked(message) if message.contains("\n  in: UPDATE steps SET")), "{error:?}");
+
+    let other = db.clone();
+    let work = db.transaction(|tx| async move {
+        add_one(&tx, 1).await?;
+        let impatient = async move { other.fetch_all("SELECT n FROM steps WHERE id = 1 FOR UPDATE NOWAIT", &[]).await };
+        Ok(tokio::spawn(impatient).await.unwrap())
+    });
+    let error = work.await.unwrap().unwrap_err();
+    assert!(matches!(&error, Error::LockTimeout(message) if message.contains("NOWAIT")), "{error:?}");
 }
 
 #[cfg(any(feature = "postgres", feature = "mysql"))]

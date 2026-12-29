@@ -46,7 +46,9 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
 - Several databases (`[databases.animals]`) with migrations of their own, and copies that answer
   the questions of requests that change nothing (`replicas`).
 - Errors say what is wrong: a row that isn't unique or that another one excludes, a missing parent, a
-  server that can't be reached, and which statement it was.
+  deadlock, a lock that somebody else has, a server that can't be reached, and which statement it was.
+- A statement that the database gives up because of a deadlock is done again, unless it's part of a
+  transaction.
 
 ### Migrations
 

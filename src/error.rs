@@ -116,6 +116,17 @@ pub enum Error {
     #[error("Another row is in the way: {0}")]
     ExclusionViolation(String),
 
+    /// Others and this statement waited for each other, or have changed the same rows. The database
+    /// has undone the whole transaction, which works when it's tried again
+    /// (`ActiveRecord::Deadlocked`, `ActiveRecord::SerializationFailure`) -> 500
+    #[error("Deadlocked: {0}")]
+    Deadlocked(String),
+
+    /// Someone else has a lock for too long, or at all when `NOWAIT` was asked for
+    /// (`ActiveRecord::LockWaitTimeout`) -> 500
+    #[error("Locked: {0}")]
+    LockTimeout(String),
+
     /// `ActiveRecord::StaleObjectError`: someone else changed the record first -> 409
     #[error("Attempted to {0} a stale object: {1}")]
     StaleObject(&'static str, String),
@@ -254,6 +265,8 @@ impl Error {
             Error::NotNullViolation(_) => "not_null_violation",
             Error::CheckViolation(_) => "check_violation",
             Error::ExclusionViolation(_) => "exclusion_violation",
+            Error::Deadlocked(_) => "deadlocked",
+            Error::LockTimeout(_) => "lock_timeout",
             Error::StaleObject(..) => "stale_object",
             Error::AfterCommit(_) => "after_commit",
             Error::StatementInvalid { .. } => "statement_invalid",
@@ -279,6 +292,8 @@ impl Error {
             Error::Database(source @ (sqlx::Error::Database(_) | sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_))) => {
                 Error::StatementInvalid { sql: sql.to_string(), source }
             }
+            Error::Deadlocked(message) => Error::Deadlocked(format!("{message}\n  in: {sql}")),
+            Error::LockTimeout(message) => Error::LockTimeout(format!("{message}\n  in: {sql}")),
             other => other,
         }
     }
@@ -302,8 +317,23 @@ impl From<sqlx::Error> for Error {
                 ErrorKind::ForeignKeyViolation => return Error::InvalidForeignKey(message),
                 ErrorKind::NotNullViolation => return Error::NotNullViolation(message),
                 ErrorKind::CheckViolation => return Error::CheckViolation(message),
-                _ if e.code().as_deref() == Some("23P01") => return Error::ExclusionViolation(message),
                 _ => {}
+            }
+            match e.code().as_deref() {
+                Some("23P01") => return Error::ExclusionViolation(message),
+                Some("40001" | "40P01") => return Error::Deadlocked(message),
+                Some("55P03") => return Error::LockTimeout(message),
+                // SQLite: SQLITE_BUSY and SQLITE_LOCKED, with the reason in the upper bits.
+                Some(code) if code.len() < 5 && code.parse::<u32>().is_ok_and(|code| matches!(code & 0xff, 5 | 6)) => {
+                    return Error::LockTimeout(message);
+                }
+                _ => {}
+            }
+            #[cfg(feature = "mysql")]
+            if let Some(e) = e.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+                && matches!(e.number(), 1205 | 3572)
+            {
+                return Error::LockTimeout(message);
             }
         }
         Error::Database(err)

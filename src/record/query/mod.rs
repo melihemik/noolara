@@ -486,7 +486,8 @@ impl<M> Query<M> {
         self.lock_with("FOR UPDATE")
     }
 
-    /// `.lock_with("FOR UPDATE SKIP LOCKED")`
+    /// `.lock_with("FOR UPDATE SKIP LOCKED")`. With `FOR UPDATE NOWAIT` it's an
+    /// [`Error::LockTimeout`](crate::Error::LockTimeout) if someone else has locked one of the rows.
     pub fn lock_with(self, sql: &str) -> Self {
         self.edit(|r| r.lock = Some(sql.to_string()))
     }

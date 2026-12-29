@@ -69,8 +69,17 @@ impl DatabaseStore {
     /// Delete what has expired, and the oldest entries if there are too many. The store does this
     /// itself every now and then.
     pub async fn cleanup(&self) -> Result<u64> {
-        let expired = self.entries().where_lte("expires_at", now()).delete_all(&self.db).await?;
-        Ok(expired + self.make_room().await?)
+        let mut deleted = 0;
+        loop {
+            // A few at a time, so that nobody has to wait for long.
+            let expired = self.entries().where_lte("expires_at", now());
+            let ids: Vec<String> = expired.clone().limit(BATCH as i64).pluck(&self.db, "key_hash").await?;
+            let is_last = ids.len() < BATCH;
+            deleted += expired.where_in("key_hash", ids).delete_all(&self.db).await?;
+            if is_last {
+                return Ok(deleted + self.make_room().await?);
+            }
+        }
     }
 
     async fn make_room(&self) -> Result<u64> {
@@ -84,17 +93,19 @@ impl DatabaseStore {
         let mut deleted = 0;
         while surplus > 0 {
             let oldest = self.entries().order("created_at").limit(BATCH as i64);
-            let oldest: Vec<(DateTime<Utc>, i64)> = oldest.pluck(&self.db, "created_at, byte_size").await?;
-            let mut until = None;
-            for (created_at, size) in oldest {
+            let oldest: Vec<(String, DateTime<Utc>, i64)> = oldest.pluck(&self.db, "key_hash, created_at, byte_size").await?;
+            let (mut ids, mut until) = (Vec::new(), None);
+            for (id, created_at, size) in oldest {
                 if surplus == 0 {
                     break;
                 }
+                ids.push(id);
                 until = Some(created_at);
                 surplus = surplus.saturating_sub(size.max(0) as u64);
             }
             let Some(until) = until else { break };
-            deleted += self.entries().where_lte("created_at", until).delete_all(&self.db).await?;
+            // One that was written again in the meantime isn't old any more.
+            deleted += self.entries().where_in("key_hash", ids).where_lte("created_at", until).delete_all(&self.db).await?;
         }
         Ok(deleted)
     }
@@ -191,11 +202,12 @@ impl CacheStore for DatabaseStore {
                      expires_at = IF(expires_at <= ?, VALUES(expires_at), expires_at)"
                 );
                 // Nobody else can change the row before the end of the transaction.
-                let work = |tx: Db| async move {
-                    tx.execute(&update, &params).await?;
+                let (update, params, id) = (&update, &params, id.as_str());
+                let work = move |tx: Db| async move {
+                    tx.execute(update, params).await?;
                     Query::<()>::table(table).where_eq("key_hash", id).pick(&tx, "value, expires_at").await
                 };
-                self.db.join_transaction(work).await?
+                self.db.try_again(|| self.db.join_transaction(work)).await?
             }
             dialect => {
                 let is_number = if dialect == Dialect::Postgres { format!("{table}.value ~ {NUMBER}") } else { "1=1".to_string() };

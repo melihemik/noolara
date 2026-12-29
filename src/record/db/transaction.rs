@@ -270,6 +270,10 @@ impl Db {
     ///
     /// The handle that `f` gets always belongs to the transaction. Others, such as `c.db()`, do as
     /// well while `f` runs, except in tasks that it spawns.
+    ///
+    /// If two transactions have locked what the other one needs next, the database gives one of
+    /// them up. That is an [`Error::Deadlocked`], and the whole transaction can be done again.
+    /// Statements without a transaction around them are repeated for you.
     pub async fn transaction<F, Fut, T>(&self, f: F) -> Result<T>
     where
         F: FnOnce(Db) -> Fut,
