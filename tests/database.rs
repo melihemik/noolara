@@ -380,6 +380,69 @@ async fn scripts_run_as_written() {
     assert_eq!(lines, vec!["start", "a;b?", "c"]);
 }
 
+/// Not even one that is given back at this moment. SQLite would leave a second file next to its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_leaves_no_connection_open() {
+    let url = support::database("closing").await.url().to_string();
+    for round in 0..100 {
+        let db = Db::connect(&url).await.unwrap();
+        db.scalar::<i64>("SELECT 1", &[]).await.unwrap();
+        db.close().await;
+        assert_eq!(db.pool_stats().0, 0, "in round {round}");
+    }
+}
+
+/// Rust allows letters of all languages in names, and databases do too.
+#[derive(Model, Debug, Clone, Default, PartialEq, serde::Serialize)]
+#[model(table = "kişiler")]
+struct Kişi {
+    id: Option<i64>,
+    #[validates(presence, uniqueness)]
+    adı: String,
+    yaş: i64,
+}
+impl Model for Kişi {}
+
+struct CreateKişiler;
+impl Migration for CreateKişiler {
+    fn version(&self) -> &'static str {
+        "20260102000000"
+    }
+    fn change(&self, s: &mut Schema) {
+        s.create_table("kişiler", |t| {
+            t.string("adı").not_null().unique();
+            t.integer("yaş").not_null().default(0);
+            t.check_constraint("yaş >= 0");
+        });
+    }
+}
+
+#[tokio::test]
+async fn names_in_other_languages() {
+    let db = support::database("names").await;
+    let migrations: Vec<Box<dyn Migration>> = vec![Box::new(CreateKişiler)];
+    Migrator::new(&db, &migrations).migrate().await.unwrap();
+    for (adı, yaş) in [("Şule", 31), ("Çınar", 9), ("Öykü", 18)] {
+        Kişi::create(&db, Kişi { adı: adı.into(), yaş, ..Default::default() }).await.unwrap();
+    }
+    let names = async |query: Query<Kişi>| query.pluck::<String>(&db, "adı").await.unwrap();
+    let all = Kişi::query;
+    assert_eq!(names(all().filter("yaş >= ? AND adı <> ?", values![18, "Şule"])).await, ["Öykü"]);
+    assert_eq!(names(all().order("yaş DESC").limit(2)).await, ["Şule", "Öykü"]);
+    assert_eq!(names(all().where_in("adı", ["Şule", "Çınar"]).order("yaş")).await, ["Çınar", "Şule"]);
+    assert_eq!(names(all().filter("yaş < ?", [20]).annotate("kaç yaşında? /*/ neden?").order("yaş")).await, ["Çınar", "Öykü"]);
+    assert_eq!(all().sum::<i64>(&db, "yaş").await.unwrap(), 58);
+    let mut kişi = Kişi::find_by(&db, "adı", "Çınar").await.unwrap().unwrap();
+    kişi.yaş += 1;
+    kişi.save(&db).await.unwrap();
+    assert_eq!(Kişi::find(&db, 2).await.unwrap(), kişi);
+    let twice = Kişi { adı: "Şule".into(), ..Default::default() }.save(&db).await.unwrap_err();
+    assert_eq!(twice.to_string(), "Validation failed: Adı has already been taken");
+    let refused = db.execute("UPDATE kişiler SET yaş = ? WHERE adı = ?", &values![-1, "Şule"]).await;
+    assert!(matches!(refused, Err(Error::CheckViolation(_))), "{refused:?}");
+    assert_eq!(db.tables().await.unwrap().iter().filter(|name| *name == "kişiler").count(), 1);
+}
+
 #[tokio::test]
 async fn prepared_statements_notice_changed_tables() {
     let db = support::database("prepared").await;

@@ -8,6 +8,9 @@ use std::ops::Range;
 pub(crate) fn skip_opaque(sql: &str, pos: usize, dialect: Dialect) -> Option<usize> {
     let bytes = sql.as_bytes();
     let rest = &sql[pos..];
+    if let Some(length) = comment(rest, dialect) {
+        return Some(pos + length);
+    }
     match bytes[pos] {
         quote @ (b'\'' | b'"' | b'`') => {
             let mut i = pos + 1;
@@ -25,8 +28,6 @@ pub(crate) fn skip_opaque(sql: &str, pos: usize, dialect: Dialect) -> Option<usi
             }
             Some(bytes.len())
         }
-        b'-' if rest.starts_with("--") => Some(rest.find('\n').map(|n| pos + n + 1).unwrap_or(bytes.len())),
-        b'/' if rest.starts_with("/*") => Some(rest.find("*/").map(|n| pos + n + 2).unwrap_or(bytes.len())),
         b'$' if dialect == Dialect::Postgres => {
             let end = rest[1..].find('$')? + 1;
             let tag = &rest[..=end];
@@ -37,6 +38,46 @@ pub(crate) fn skip_opaque(sql: &str, pos: usize, dialect: Dialect) -> Option<usi
         }
         _ => None,
     }
+}
+
+/// The position after what starts at `pos`: one of the things that [`skip_opaque`] knows, or a
+/// character.
+pub(crate) fn step(sql: &str, pos: usize, dialect: Dialect) -> usize {
+    skip_opaque(sql, pos, dialect).unwrap_or_else(|| pos + sql[pos..].chars().next().map_or(1, char::len_utf8))
+}
+
+/// How long the comment at the start is, if there is one.
+pub(crate) fn comment(sql: &str, dialect: Dialect) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let is_line = match bytes {
+        [b'#', ..] => dialect == Dialect::MySql,
+        // In MySQL `5--1` is 6.
+        [b'-', b'-', next, ..] => dialect != Dialect::MySql || next.is_ascii_whitespace() || next.is_ascii_control(),
+        [b'-', b'-'] => true,
+        _ => false,
+    };
+    if is_line {
+        return Some(sql.find('\n').map_or(sql.len(), |end| end + 1));
+    }
+    if !sql.starts_with("/*") {
+        return None;
+    }
+    let (mut pos, mut depth) = (2, 1);
+    while pos < bytes.len() && depth > 0 {
+        pos += match &bytes[pos..] {
+            [b'*', b'/', ..] => {
+                depth -= 1;
+                2
+            }
+            // Only PostgreSQL knows comments inside of comments.
+            [b'/', b'*', ..] if dialect == Dialect::Postgres => {
+                depth += 1;
+                2
+            }
+            _ => 1,
+        };
+    }
+    Some(pos)
 }
 
 /// The words, names, strings and groups in parentheses of a piece of SQL.
@@ -55,7 +96,7 @@ pub(crate) fn tokens(sql: &str, dialect: Dialect) -> Vec<&str> {
         }
         if let Some(end) = skip_opaque(sql, pos, dialect) {
             let is_hint = dialect == Dialect::MySql && rest.starts_with("/*!");
-            if is_hint || !rest.starts_with("--") && !rest.starts_with("/*") {
+            if is_hint || comment(rest, dialect).is_none() {
                 tokens.push(&sql[pos..end]);
             }
             pos = end;
@@ -77,19 +118,12 @@ pub(crate) fn tokens(sql: &str, dialect: Dialect) -> Vec<&str> {
 fn group(sql: &str, start: usize, dialect: Dialect) -> usize {
     let (mut pos, mut depth) = (start, 0);
     while pos < sql.len() {
-        if let Some(end) = skip_opaque(sql, pos, dialect) {
-            pos = end;
-            continue;
-        }
         match sql.as_bytes()[pos] {
             b'(' => depth += 1,
             b')' => depth -= 1,
             _ => {}
         }
-        pos += 1;
-        while !sql.is_char_boundary(pos) {
-            pos += 1;
-        }
+        pos = step(sql, pos, dialect);
         if depth == 0 {
             return pos;
         }

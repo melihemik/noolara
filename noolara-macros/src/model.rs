@@ -188,7 +188,10 @@ impl Field {
 
 /// `help_desk` is `HelpDesk`, and `shop/admin` is `Shop::Admin`.
 fn module_name(namespace: &str) -> String {
-    let capitalized = |word: &str| word[..1].to_uppercase() + &word[1..];
+    let capitalized = |word: &str| {
+        let mut letters = word.chars();
+        letters.next().into_iter().flat_map(char::to_uppercase).chain(letters).collect::<String>()
+    };
     let camelize = |part: &str| part.split('_').filter(|word| !word.is_empty()).map(capitalized).collect::<String>();
     namespace.split('/').map(camelize).collect::<Vec<_>>().join("::")
 }

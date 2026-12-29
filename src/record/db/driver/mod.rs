@@ -218,7 +218,14 @@ impl Pool {
     }
 
     pub(super) async fn close(&self) {
-        with_driver!(Pool, self, pool => pool.close().await)
+        with_driver!(Pool, self, pool => {
+            pool.close().await;
+            // sqlx overlooks the ones that are given back at this moment.
+            while pool.size() > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                pool.close().await;
+            }
+        })
     }
 
     /// Open and idle connections.

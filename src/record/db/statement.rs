@@ -9,7 +9,7 @@
 
 use super::Dialect;
 use super::driver::Command;
-use super::lexer::skip_opaque;
+use super::lexer::{comment, skip_opaque, step};
 use crate::error::{Error, Result};
 use crate::record::value::Value;
 use std::borrow::Cow;
@@ -140,7 +140,7 @@ impl<'a> Iterator for Tokens<'a> {
                 self.pos += 1;
                 return Some(Token::Placeholder);
             }
-            self.pos = skip_opaque(self.sql, self.pos, self.dialect).unwrap_or(self.pos + 1);
+            self.pos = step(self.sql, self.pos, self.dialect);
         }
         (self.pos > start).then(|| Token::Text(&self.sql[start..self.pos]))
     }
@@ -348,8 +348,8 @@ enum After {
 impl After {
     fn of(rest: &str) -> Self {
         let mut rest = rest.trim_start();
-        while is_comment(rest) {
-            rest = rest[skip_opaque(rest, 0, Dialect::Postgres).unwrap_or(rest.len())..].trim_start();
+        while let Some(length) = comment(rest, Dialect::Postgres) {
+            rest = rest[length..].trim_start();
         }
         match rest.chars().next() {
             None | Some(')' | ',' | ';') => After::End,
@@ -370,7 +370,7 @@ impl After {
 }
 
 fn is_comment(sql: &str) -> bool {
-    sql.starts_with("--") || sql.starts_with("/*")
+    comment(sql, Dialect::Postgres).is_some()
 }
 
 fn is_word(c: char) -> bool {
@@ -415,6 +415,28 @@ mod tests {
         assert_eq!(sql(Dialect::Postgres, "SELECT $$ ? $$, tags ?? ?", &values!["k"]), "SELECT $$ ? $$, tags ? $1::text");
         assert_eq!(sql(Dialect::MySql, r"a = 'it\'s ?' AND b = ?", &values![1]), r"a = 'it\'s ?' AND b = ?");
         assert_eq!(sql(Dialect::Sqlite, "a = 'it''s ?' AND b = ?", &values![1]), "a = 'it''s ?' AND b = ?");
+        assert_eq!(
+            sql(Dialect::Postgres, "SELECT yaş FROM kişiler WHERE yaş > ?", &values![18]),
+            "SELECT yaş FROM kişiler WHERE yaş > $1::int8"
+        );
+    }
+
+    #[test]
+    fn comments() {
+        // How many parameters are in there.
+        let count =
+            |dialect: Dialect, sql: &str| Tokens { sql, pos: 0, dialect }.filter(|token| matches!(token, Token::Placeholder)).count();
+        let all = [Dialect::Sqlite, Dialect::Postgres, Dialect::MySql];
+        for (sql, counts) in [
+            ("a = ? /*/ why? */ AND b = ?", [2, 2, 2]),
+            ("a = ? /* /* why? */ now? */ AND b = ?", [3, 2, 3]),
+            ("a = ? /* what?", [1, 1, 1]),
+            ("a = ? --? */\n AND b = ?", [2, 2, 3]),
+            ("a = ? --\t? */\n AND b = ? --", [2, 2, 2]),
+            ("a = ? # why?\n AND b = ?", [3, 3, 2]),
+        ] {
+            assert_eq!(all.map(|dialect| count(dialect, sql)), counts, "{sql}");
+        }
     }
 
     #[test]
