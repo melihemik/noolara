@@ -1,9 +1,7 @@
-//! SQL dialects: identifier quoting, placeholders and feature differences.
+//! SQL dialects: identifier quoting and feature differences.
 
-use super::lexer::skip_opaque;
 use crate::error::{Error, Result};
 use crate::record::value::Value;
-use std::borrow::Cow;
 
 /// SQL dialect of the connected database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -149,49 +147,6 @@ impl Dialect {
             _ => "RANDOM()",
         }
     }
-
-    /// Replace the `?` placeholders of a statement with the dialect's own form.
-    ///
-    /// Placeholders inside strings, quoted identifiers and comments are left alone, and `??` is
-    /// an escaped question mark (for PostgreSQL's JSON operators). The number of placeholders
-    /// must match the number of values.
-    pub fn prepare<'p>(&self, sql: &str, params: &'p [Value]) -> Result<(String, Cow<'p, [Value]>)> {
-        let mut out = String::with_capacity(sql.len() + params.len() * 8);
-        let mut seen = 0;
-        let mut position = 0;
-        let mut kept: Vec<Value> = Vec::new();
-        // PostgreSQL infers a type for every parameter, which a bare NULL doesn't have.
-        let inline_nulls = *self == Dialect::Postgres && params.iter().any(Value::is_null);
-        for token in Tokens::new(sql, *self) {
-            match token {
-                Token::Text(s) => out.push_str(s),
-                Token::QuestionMark => out.push('?'),
-                Token::Placeholder => {
-                    let value = params.get(seen);
-                    seen += 1;
-                    if *self != Dialect::Postgres {
-                        out.push('?');
-                        continue;
-                    }
-                    match value {
-                        Some(Value::Null) => out.push_str("NULL"),
-                        Some(v) => {
-                            position += 1;
-                            out.push_str(&format!("${position}{}", v.postgres_cast()));
-                            if inline_nulls {
-                                kept.push(v.clone());
-                            }
-                        }
-                        None => out.push('?'),
-                    }
-                }
-            }
-        }
-        if seen != params.len() {
-            return Err(Error::msg(format!("wrong number of bind variables ({} for {seen}) in: {sql}", params.len())));
-        }
-        Ok((out, if inline_nulls { Cow::Owned(kept) } else { Cow::Borrowed(params) }))
-    }
 }
 
 fn is_word(s: &str) -> bool {
@@ -203,59 +158,9 @@ fn is_reference(s: &str) -> bool {
     s == "*" || s.split('.').all(|part| part == "*" || is_word(part))
 }
 
-enum Token<'a> {
-    /// SQL without placeholders.
-    Text(&'a str),
-    Placeholder,
-    /// An escaped `??`.
-    QuestionMark,
-}
-
-/// Splits SQL into text and `?` placeholders, skipping strings, quoted identifiers and comments.
-struct Tokens<'a> {
-    sql: &'a str,
-    pos: usize,
-    dialect: Dialect,
-}
-
-impl<'a> Tokens<'a> {
-    fn new(sql: &'a str, dialect: Dialect) -> Self {
-        Tokens { sql, pos: 0, dialect }
-    }
-}
-
-impl<'a> Iterator for Tokens<'a> {
-    type Item = Token<'a>;
-
-    fn next(&mut self) -> Option<Token<'a>> {
-        let bytes = self.sql.as_bytes();
-        let start = self.pos;
-        while self.pos < bytes.len() {
-            if bytes[self.pos] == b'?' {
-                if self.pos > start {
-                    return Some(Token::Text(&self.sql[start..self.pos]));
-                }
-                if bytes.get(self.pos + 1) == Some(&b'?') {
-                    self.pos += 2;
-                    return Some(Token::QuestionMark);
-                }
-                self.pos += 1;
-                return Some(Token::Placeholder);
-            }
-            self.pos = skip_opaque(self.sql, self.pos, self.dialect).unwrap_or(self.pos + 1);
-        }
-        (self.pos > start).then(|| Token::Text(&self.sql[start..self.pos]))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::values;
-
-    fn sql(d: Dialect, sql: &str, params: &[Value]) -> String {
-        d.prepare(sql, params).unwrap().0
-    }
 
     #[test]
     fn quoting() {
@@ -291,32 +196,5 @@ mod tests {
         let time = chrono::DateTime::from_timestamp(1_700_000_000, 5_000).unwrap();
         assert_eq!(on(Dialect::MySql, time.into()), "'2023-11-14 22:13:20.000005'");
         assert_eq!(on(Dialect::MySql, Value::Null), "NULL");
-    }
-
-    #[test]
-    fn placeholders() {
-        let p = values!["x", 1];
-        assert_eq!(sql(Dialect::Postgres, "a = ? AND b = '?' AND c = ?", &p), "a = $1 AND b = '?' AND c = $2::int8");
-        assert_eq!(sql(Dialect::Sqlite, "a = ? AND c = ?", &p), "a = ? AND c = ?");
-        assert_eq!(sql(Dialect::Postgres, "a = ? -- why?\n AND /* ? */ b = ?", &p), "a = $1 -- why?\n AND /* ? */ b = $2::int8");
-        assert_eq!(sql(Dialect::Postgres, "SELECT $$ ? $$, tags ?? ?", &values!["k"]), "SELECT $$ ? $$, tags ? $1");
-        assert_eq!(sql(Dialect::MySql, r"a = 'it\'s ?' AND b = ?", &values![1]), r"a = 'it\'s ?' AND b = ?");
-        assert_eq!(sql(Dialect::Sqlite, "a = 'it''s ?' AND b = ?", &values![1]), "a = 'it''s ?' AND b = ?");
-    }
-
-    #[test]
-    fn nulls_are_inlined_for_postgres() {
-        let params = vec![Value::Int(1), Value::Null, Value::from("x")];
-        let (sql, kept) = Dialect::Postgres.prepare("UPDATE t SET a = ?, b = ? WHERE c = ?", &params).unwrap();
-        assert_eq!(sql, "UPDATE t SET a = $1::int8, b = NULL WHERE c = $2");
-        assert_eq!(kept.as_ref(), &[Value::Int(1), Value::from("x")]);
-        assert_eq!(Dialect::Sqlite.prepare("? ? ?", &params).unwrap().1.len(), 3);
-    }
-
-    #[test]
-    fn bind_count_is_checked() {
-        let err = Dialect::Sqlite.prepare("a = ? AND b = ?", &values![1]).unwrap_err().to_string();
-        assert!(err.contains("wrong number of bind variables (1 for 2)"), "{err}");
-        assert!(Dialect::Postgres.prepare("a = 1", &values![1]).is_err());
     }
 }

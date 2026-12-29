@@ -43,6 +43,9 @@ use syn::{DeriveInput, parse_macro_input};
 /// an integer `lock_version` turns on optimistic locking. With a field `password_digest`, the
 /// model gets `HasSecurePassword`.
 ///
+/// Besides numbers, texts and times, fields can be lists, ranges, enums and JSON. The documentation of
+/// `noolara::record::value` lists all types and the columns they need.
+///
 /// # On the struct: `#[model(...)]`
 ///
 /// * `table = "people"`: the table; by default the plural of the name (`BlogPost`: `blog_posts`).

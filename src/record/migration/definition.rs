@@ -2,7 +2,8 @@
 //! a new one, and MySQL wants the whole definition of a column to change a part of it.
 
 use super::column::{ColumnDef, ColumnType};
-use super::table::{CheckDef, ForeignKeyDef};
+use super::constraint::{CheckDef, ForeignKeyDef};
+use crate::error::Result;
 use crate::record::db::Dialect;
 use crate::record::db::lexer::{is, mentions, source, tokens, unquoted};
 
@@ -81,8 +82,9 @@ impl Definition {
         self.columns.len() < before
     }
 
-    pub fn add_foreign_key(&mut self, key: &ForeignKeyDef) {
-        self.constraints.push(key.sql(self.dialect));
+    pub fn add_foreign_key(&mut self, key: &ForeignKeyDef) -> Result<()> {
+        self.constraints.push(key.sql(self.dialect)?);
+        Ok(())
     }
 
     /// Remove the foreign key of a column, whether it stands with the column or by itself. Several
@@ -308,7 +310,7 @@ mod tests {
         assert_eq!(change("price", to_text), "`price` TEXT CONSTRAINT positive CHECK (price > 0)");
         assert!(posts.remove_foreign_key("user_id", Some("users")) && !posts.remove_foreign_key("user_id", None));
         assert!(!posts.remove_foreign_key("price", Some("users")) && posts.remove_foreign_key("price", None));
-        posts.add_foreign_key(ForeignKeyDef::new("posts", "prices").column("key, price").primary_key("a, b"));
+        posts.add_foreign_key(ForeignKeyDef::new("posts", "prices").column("key, price").primary_key("a, b")).unwrap();
         assert!(posts.sql("posts").contains("CONSTRAINT `fk_posts_key_price` FOREIGN KEY (`key`, `price`) REFERENCES `prices`(`a`, `b`)"));
         assert!(!posts.remove_foreign_key("price", None) && posts.remove_foreign_key("key, price", Some("prices")));
         let mut without_title = posts.clone();

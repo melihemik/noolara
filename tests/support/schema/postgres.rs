@@ -4,14 +4,16 @@
 //! New databases are made from this file, for tests too: that's faster than all migrations.
 
 use noolara::prelude::*;
-use noolara::record::{Dialect, OnDelete};
+use noolara::record::{Deferrable, Dialect, OnDelete};
 
 #[rustfmt::skip]
 pub fn define(s: &mut Schema) {
     s.version("20260101000003", Dialect::Postgres);
 
-    s.execute("CREATE EXTENSION IF NOT EXISTS citext");
-    s.execute(r#"CREATE TYPE mood AS ENUM ('good', 'it''s "fine"')"#);
+    s.enable_extension("citext");
+    s.enable_extension("btree_gist");
+    s.create_enum("mood", &["good", r#"it's "fine""#]);
+    s.create_enum("Size", &["small", "very big"]);
     s.execute("CREATE DOMAIN shortcut AS character varying(9) DEFAULT 'x'::character varying CONSTRAINT lower CHECK (((VALUE)::text = lower((VALUE)::text)))");
     s.execute(r#"CREATE TYPE place AS (x integer, "the y" numeric(9,1))"#);
     s.execute("CREATE SEQUENCE numbers AS bigint START WITH 1000 INCREMENT BY 1");
@@ -23,29 +25,47 @@ AS $function$ BEGIN NEW.updated_at := now(); RETURN NEW; END $function$");
     s.create_table("authors", |t| {
         t.id(ColumnType::Uuid).default_sql("gen_random_uuid()");
         t.comment(r#"it's "us""#);
-        t.column("key", ColumnType::Custom("citext".into())).not_null().comment(r"a \ b");
+        t.column("key", "citext").not_null().comment(r"a \ b");
         t.string("full name").limit(20).collation("C");
-        t.column("mood", ColumnType::Custom("mood".into())).not_null().default("good");
-        t.column("tags", ColumnType::Custom("text[]".into())).not_null().default("{}");
+        t.enumeration("mood", "mood").not_null().default("good");
+        t.text("tags").array().not_null().default(json!([]));
         t.bigint("number").default_sql("nextval('numbers'::regclass)");
-        t.column("other_number", ColumnType::Custom("serial".into())).not_null();
-        t.column("seen", ColumnType::Custom("timestamp(3) without time zone".into()));
+        t.column("other_number", "serial").not_null();
+        t.column("seen", "timestamp(3) without time zone");
         t.datetime("later").default_sql("now() + '1 day'::interval");
         t.decimal("neg").precision(10, 2).default(-1.5);
-        t.column("code", ColumnType::Custom("character(3)".into()));
-        t.column("cut", ColumnType::Custom("shortcut".into())).not_null();
-        t.column("place", ColumnType::Custom("place".into()));
+        t.column("code", "character(3)");
+        t.column("cut", "shortcut").not_null();
+        t.column("place", "place");
         t.text("kind").default_sql(r"CASE
     WHEN true THEN 'a'::text
     ELSE NULL::text
 END");
         t.index(&["kind DESC NULLS LAST"], false).filter("kind IS NOT NULL").include(&["code"]).name("authors_kind");
         t.check_constraint(r#"(neg < (0)::numeric) AND (("full name")::text <> 'x)'::text)"#).name("authors_check");
+        t.unique_constraint(&["key"]).name("authors_key_key");
+        t.unique_constraint(&["code"]).deferrable(Deferrable::Deferred).name("one_code");
     });
 
-    s.execute(r#"ALTER TABLE "authors" ADD CONSTRAINT authors_key_key UNIQUE (key)"#);
-    s.execute(r#"ALTER TABLE "authors" ADD CONSTRAINT one_code UNIQUE (code) DEFERRABLE INITIALLY DEFERRED"#);
     s.execute("CREATE INDEX authors_seen ON authors USING btree (seen) WITH (fillfactor='70')");
+
+    s.create_table("bookings", |t| {
+        t.bigint("user_id").not_null();
+        t.enumeration("size", "Size").not_null().default("very big");
+        t.enumeration("sizes", "Size").array().not_null().default(json!([]));
+        t.decimal("prices").precision(10, 2).array().default("{1.5,2}");
+        t.enumeration("moods", "mood").array();
+        t.column("during", "tstzrange").not_null();
+        t.integer("room").not_null();
+        t.integer("position");
+        t.index(&["user_id"], false);
+        t.unique_constraint(&["position"]).nulls_not_distinct().deferrable(Deferrable::Immediate).name("one_position");
+        t.unique_constraint(&["room", "position"]).deferrable(Deferrable::Deferred);
+        t.exclusion_constraint("room WITH =, during WITH &&").filter(r#"size = 'small'::"Size""#).deferrable(Deferrable::Deferred);
+        t.exclusion_constraint("room WITH =").using("btree").name("one_room");
+    });
+
+    s.execute(r#"ALTER TABLE "bookings" ADD CONSTRAINT rooms CHECK ((room > 0)) NOT VALID"#);
 
     s.create_table("countries", |t| {
         t.primary_key("code", ColumnType::String(Some(2)));
@@ -95,6 +115,7 @@ END");
         t.string("subject_type");
         t.bigint("subject_id");
         t.string("shout").generated_as("upper((title)::text)");
+        t.string("labels").limit(20).array().not_null().default(json!([]));
         t.timestamps();
         t.index(&["editor_id"], false);
         t.index(&["user_id"], false);
@@ -122,6 +143,7 @@ END");
         t.string("country_code").limit(2);
         t.bigint("user_id");
         t.index(&["user_id"], false);
+        t.unique_constraint(&["user_id", "key"]);
     });
 
     s.create_table("small", |t| {
@@ -135,14 +157,16 @@ END");
         t.index(&["email"], true);
     });
 
+    s.add_foreign_key("bookings", "users").deferrable(Deferrable::Immediate);
     s.add_foreign_key("lines", "small").column("country");
+    s.add_foreign_key("numbered", "authors").column("author").deferrable(Deferrable::Immediate).name("numbered_author_fkey");
     s.add_foreign_key("parcels", "lines").column("shop_id, line_number").primary_key("shop_id, number").on_delete(OnDelete::Cascade);
     s.add_foreign_key("parcels", "lines").column("shop_id, next_number").primary_key("shop_id, number").name("next_line");
     s.add_foreign_key("posts", "users").column("editor_id").on_delete(OnDelete::Nullify).on_update(OnDelete::Cascade);
     s.add_foreign_key("posts", "users").on_delete(OnDelete::Cascade);
     s.add_foreign_key("sessions", "countries").column("country_code").primary_key("code").name("from_country");
     s.add_foreign_key("sessions", "users");
-    s.execute(r#"ALTER TABLE "numbered" ADD CONSTRAINT numbered_author_fkey FOREIGN KEY (author) REFERENCES authors(id) DEFERRABLE"#);
+    s.execute(r#"ALTER TABLE "bookings" ADD CONSTRAINT fk_bookings_room FOREIGN KEY (room) REFERENCES numbered(id) NOT VALID"#);
     s.execute(r"CREATE OR REPLACE FUNCTION title_of(p posts)
  RETURNS text
  LANGUAGE sql

@@ -64,6 +64,7 @@ pub mod migration;
 pub mod model;
 pub mod persistence;
 pub mod query;
+mod range;
 mod tokens;
 pub mod validations;
 pub mod value;
@@ -74,14 +75,14 @@ pub use encryption::Encryption;
 pub use errors::{ErrorEntry, Errors};
 pub use global_id::GlobalId;
 pub use key::{Change, Id, IntoKey, KeyField, PrimaryKey};
-pub use migration::{ColumnDef, ColumnType, IndexDef, Migration, MigrationStatus, Migrator, OnDelete, Schema, TableBuilder};
+pub use migration::{ColumnDef, ColumnType, Deferrable, IndexDef, Migration, MigrationStatus, Migrator, OnDelete, Schema, TableBuilder};
 pub use model::{HasSecurePassword, Model, ModelSchema};
 pub use persistence::Record;
 #[doc(hidden)]
 pub use persistence::{cache_key, changed_at};
 pub use query::{Clause, Order, Page, Query};
 pub use validations::UniquenessRule;
-pub use value::{FromValue, IntoValues, Json, ToValue, Value};
+pub use value::{FromValue, IntoValues, Json, ListItem, ToValue, Value};
 
 /// A future whose type doesn't tell what it does.
 pub(crate) type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;

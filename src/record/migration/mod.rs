@@ -43,6 +43,49 @@
 //! [`reversible`](Schema::reversible), for changes to the data [`run`](Schema::run), and for one kind
 //! of database [`only`](Schema::only).
 //!
+//! # Types and constraints of PostgreSQL
+//!
+//! PostgreSQL has enumerations, arrays, extensions and more kinds of constraints than others:
+//!
+//! ```
+//! # use noolara::prelude::*;
+//! # use noolara::record::Dialect;
+//! # let mut s = Schema::new();
+//! s.create_enum("mood", &["calm", "happy", "sad"]);
+//! s.create_table("guests", |t| {
+//!     t.enumeration("mood", "mood").not_null().default("calm");
+//!     t.string("languages").array().not_null().default(json!(["en"]));
+//! });
+//! s.only(Dialect::Postgres, |s| {
+//!     s.enable_extension("btree_gist");
+//!     s.create_table("stays", |t| {
+//!         t.references("guest").not_null();
+//!         t.integer("room").not_null();
+//!         t.column("nights", "daterange").not_null();
+//!         // Nobody gets a room for a night that somebody else has.
+//!         t.exclusion_constraint("room WITH =, nights WITH &&");
+//!     });
+//!     s.add_index("guests", &["languages"], false).using("gin");
+//! });
+//! # assert_eq!(s.to_sql(Dialect::Postgres).unwrap().len(), 6);
+//! # assert_eq!(s.to_sql(Dialect::MySql).unwrap().len(), 1);
+//! ```
+//!
+//! Where possible, the same migrations also work for the others:
+//!
+//! | | PostgreSQL | SQLite and MySQL |
+//! |---|---|---|
+//! | [`t.enumeration("mood", "mood")`](TableBuilder::enumeration) | a type of its own | a text |
+//! | [`t.string("languages").array()`](ColumnDef::array) | an array | JSON |
+//! | [`t.column("nights", "daterange")`](TableBuilder::column) | any type there is | the types they have themselves |
+//! | [`s.enable_extension("citext")`](Schema::enable_extension) | adds it | nothing |
+//! | [`t.unique_constraint(&["position"])`](TableBuilder::unique_constraint) | a constraint | a unique index |
+//! | [`t.exclusion_constraint("..")`](TableBuilder::exclusion_constraint) | a constraint | an error |
+//! | [`.deferrable(..)`](Deferrable) | checked when the transaction ends | only for foreign keys on SQLite, otherwise an error |
+//! | [`.validate(false)`](ForeignKeyDef::validate) | checks the rows that are there [later](Schema::validate_foreign_key) | nothing, they are checked at once |
+//!
+//! The fields for such columns are ordinary [Rust types](super::value#the-types-of-fields).
+//!
 //! # The schema
 //!
 //! How the tables look after all migrations is in the file `src/db/schema.rs`, in the same words:
@@ -93,22 +136,26 @@
 
 mod apply;
 mod column;
+mod constraint;
 mod definition;
 mod describe;
 mod index;
 mod literal;
 mod migrator;
+mod native;
 mod schema;
 mod schema_file;
 mod source;
 mod table;
 
-pub use column::{ColumnDef, ColumnDefault, ColumnType, OnDelete, Reference};
+pub use column::{ColumnDef, ColumnDefault, ColumnType};
+pub use constraint::{CheckDef, Deferrable, ExclusionDef, ForeignKeyDef, OnDelete, Reference, UniqueDef};
 pub use index::{IndexDef, index_name};
 pub use migrator::{MigrationStatus, Migrator};
+pub use native::EnumValueDef;
 pub use schema::Schema;
 pub(crate) use schema_file::SchemaFile;
-pub use table::{CheckDef, ForeignKeyDef, TableBuilder};
+pub use table::TableBuilder;
 
 /// A schema migration. Implement either `change`, which is also run backwards to undo it, or `up`
 /// and `down`. The module it's in begins with its version, which is the time when it was written:

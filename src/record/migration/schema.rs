@@ -1,14 +1,16 @@
 //! The operations of a migration, and how to undo them.
 
-use super::column::{AddedDefault, ColumnDef, ColumnDefault, ColumnType, comment_on_column};
+use super::column::{ColumnDef, ColumnDefault, ColumnType, comment_on_column};
+use super::constraint::{CheckDef, ExclusionDef, ForeignKeyDef, UniqueDef};
 use super::index::IndexDef;
-use super::table::{AddedColumn, CheckDef, ForeignKeyDef, TableBuilder, comment_on_table};
+use super::native::Native;
+use super::table::{AddedColumn, TableBuilder, comment_on_table};
 use crate::error::{Error, Result};
 use crate::record::BoxFuture;
 use crate::record::columns::qualified;
 use crate::record::db::lexer::mentions;
 use crate::record::db::{Db, Dialect};
-use crate::record::value::{ToValue, Value};
+use crate::record::value::Value;
 use crate::support::{StringExt, pluralize, singularize};
 use std::future::Future;
 use std::sync::Arc;
@@ -34,7 +36,7 @@ pub(super) enum Op {
     ChangeColumn(String, ColumnDef),
     ChangeNull(String, String, bool),
     /// Table, column, the default before and the new one.
-    ChangeDefault(String, String, AddedDefault, AddedDefault),
+    ChangeDefault(String, String, ColumnDefault, ColumnDefault),
     /// Table, the comment before and the new one.
     ChangeTableComment(String, Option<String>, Option<String>),
     /// Table, column, the comment before and the new one.
@@ -44,8 +46,15 @@ pub(super) enum Op {
     RenameIndex(String, String, String),
     AddForeignKey(ForeignKeyDef),
     RemoveForeignKey(ForeignKeyDef),
+    ValidateForeignKey(ForeignKeyDef),
     AddCheck(CheckDef),
     RemoveCheck(CheckDef),
+    ValidateCheck(CheckDef),
+    AddUnique(UniqueDef),
+    RemoveUnique(UniqueDef),
+    AddExclusion(ExclusionDef),
+    RemoveExclusion(ExclusionDef),
+    Native(Native),
     Execute(String, Option<String>),
     Run(Step),
     /// Not to be undone.
@@ -84,10 +93,19 @@ impl Op {
             Op::RemoveForeignKey(k) => Op::AddForeignKey(k.clone()),
             Op::AddCheck(c) => Op::RemoveCheck(c.clone()),
             Op::RemoveCheck(c) => Op::AddCheck(c.clone()),
+            Op::AddUnique(u) => Op::RemoveUnique(u.clone()),
+            Op::RemoveUnique(u) => Op::AddUnique(u.clone()),
+            Op::AddExclusion(e) => Op::RemoveExclusion(e.clone()),
+            Op::RemoveExclusion(e) => Op::AddExclusion(e.clone()),
+            // The others have done nothing, which is easy to undo.
+            Op::Native(change) => match change.invert() {
+                Ok(change) => Op::Native(change),
+                Err(why) => Op::Only(Dialect::Postgres, vec![irreversible(why)]),
+            },
             Op::Execute(up, Some(down)) => Op::Execute(down.clone(), Some(up.clone())),
             Op::Execute(sql, None) => irreversible(format!("nobody knows how to undo {sql:?}")),
             Op::Run(_) => irreversible("nobody knows how to undo `run`".into()),
-            Op::UpOnly(_) => Op::UpOnly(Vec::new()),
+            Op::UpOnly(_) | Op::ValidateForeignKey(_) | Op::ValidateCheck(_) => Op::UpOnly(Vec::new()),
             Op::Only(d, ops) => Op::Only(*d, invert(ops)),
             Op::Impossible(why) => Op::Impossible(why.clone()),
         }
@@ -109,7 +127,7 @@ impl Op {
 
     /// Whether MySQL needs to know everything about a column to change it.
     pub fn modifies(&self) -> bool {
-        matches!(self, Op::ChangeColumn(..) | Op::ChangeNull(..) | Op::ChangeColumnComment(..))
+        matches!(self, Op::ChangeColumn(..) | Op::ChangeNull(..) | Op::ChangeDefault(..) | Op::ChangeColumnComment(..))
     }
 
     /// Those that a database is about, one after the other.
@@ -119,6 +137,7 @@ impl Op {
                 Op::UpOnly(ops) => expanded(ops, d),
                 Op::Only(dialect, ops) if dialect == d => expanded(ops, d),
                 Op::Only(..) => Vec::new(),
+                Op::Native(_) | Op::ValidateForeignKey(_) | Op::ValidateCheck(_) if d != Dialect::Postgres => Vec::new(),
                 op => vec![op],
             };
             ops.into_iter().flat_map(expand).collect()
@@ -130,6 +149,8 @@ impl Op {
     /// The statements, where they don't depend on what is in the database.
     pub fn statements(&self, d: Dialect) -> Result<Vec<String>> {
         let alter = |table: &str, change: String| format!("ALTER TABLE {} {change}", d.quote_ident(table));
+        let constraint = |table: &str, change: &str, name: &str| alter(table, format!("{change} CONSTRAINT {}", d.quote_ident(name)));
+        let later = |validate: bool| if validate || d != Dialect::Postgres { "" } else { " NOT VALID" };
         if d == Dialect::Sqlite && self.rebuilds() {
             return Err(Error::Migration("SQLite can only do this by building a new table, see `Migrator`".into()));
         }
@@ -145,8 +166,10 @@ impl Op {
                 let inline = parts.foreign_key.as_ref().filter(|_| d == Dialect::Sqlite).map(|key| format!(" {}", key.references.sql(d)));
                 let inline = inline.unwrap_or_default();
                 let columns = parts.columns.iter().map(|column| alter(t, format!("ADD COLUMN {}{inline}", column.sql(d))));
-                let key = parts.foreign_key.iter().filter(|_| d != Dialect::Sqlite).map(|key| alter(t, format!("ADD {}", key.sql(d))));
-                let mut statements: Vec<String> = columns.chain(key).collect();
+                let mut statements: Vec<String> = columns.collect();
+                if let Some(key) = parts.foreign_key.filter(|_| d != Dialect::Sqlite) {
+                    statements.push(alter(t, format!("ADD {}", key.sql(d)?)));
+                }
                 if let Some(index) = parts.index {
                     statements.push(index.sql(d)?);
                 }
@@ -162,7 +185,8 @@ impl Op {
             Op::ChangeColumn(t, c) => {
                 let (name, ty) = (d.quote_ident(&c.name), c.ty.sql(d));
                 let collation = c.collation.as_ref().map(|collation| format!(" COLLATE {}", d.quote_ident(collation)));
-                let mut changes = vec![format!("TYPE {ty}{} USING {name}::{ty}", collation.unwrap_or_default())];
+                let using = c.using.clone().unwrap_or_else(|| format!("{name}::{ty}"));
+                let mut changes = vec![format!("TYPE {ty}{} USING {using}", collation.unwrap_or_default())];
                 if let Some(default) = &c.default {
                     // The old one might not fit the new type.
                     changes.insert(0, "DROP DEFAULT".into());
@@ -177,7 +201,7 @@ impl Op {
                 vec![alter(t, format!("ALTER COLUMN {} {change} NOT NULL", d.quote_ident(c)))]
             }
             Op::ChangeDefault(t, c, _, to) => {
-                let change = to.sql(d).map_or("DROP DEFAULT".to_string(), |sql| format!("SET DEFAULT {sql}"));
+                let change = if to.is_none() { "DROP DEFAULT".to_string() } else { format!("SET DEFAULT {}", to.sql(d, None)) };
                 vec![alter(t, format!("ALTER COLUMN {} {change}", d.quote_ident(c)))]
             }
             Op::ChangeTableComment(t, _, to) => match d {
@@ -193,14 +217,24 @@ impl Op {
                 Dialect::MySql => vec![alter(t, format!("RENAME INDEX {} TO {}", d.quote_ident(a), d.quote_ident(b)))],
                 _ => vec![format!("ALTER INDEX {} RENAME TO {}", d.quote_ident(a), d.quote_ident(b))],
             },
-            Op::AddForeignKey(k) => vec![alter(&k.table, format!("ADD {}", k.sql(d)))],
-            Op::RemoveForeignKey(k) => match (&k.name, d) {
+            Op::ValidateForeignKey(_) | Op::ValidateCheck(_) | Op::Native(_) if d != Dialect::Postgres => Vec::new(),
+            Op::AddForeignKey(k) => vec![alter(&k.table, format!("ADD {}{}", k.sql(d)?, later(k.validate)))],
+            Op::RemoveForeignKey(k) | Op::ValidateForeignKey(k) => match (&k.name, self) {
                 (None, _) => return Err(Error::Migration("the name of a foreign key is only known to the database".into())),
-                (Some(name), Dialect::MySql) => vec![alter(&k.table, format!("DROP FOREIGN KEY {}", d.quote_ident(name)))],
-                (Some(name), _) => vec![alter(&k.table, format!("DROP CONSTRAINT {}", d.quote_ident(name)))],
+                (Some(name), Op::ValidateForeignKey(_)) => vec![constraint(&k.table, "VALIDATE", name)],
+                (Some(name), _) if d == Dialect::MySql => vec![alter(&k.table, format!("DROP FOREIGN KEY {}", d.quote_ident(name)))],
+                (Some(name), _) => vec![constraint(&k.table, "DROP", name)],
             },
-            Op::AddCheck(c) => vec![alter(&c.table, format!("ADD {}", c.sql(d)))],
-            Op::RemoveCheck(c) => vec![alter(&c.table, format!("DROP CONSTRAINT {}", d.quote_ident(&c.name)))],
+            Op::AddCheck(c) => vec![alter(&c.table, format!("ADD {}{}", c.sql(d), later(c.validate)))],
+            Op::RemoveCheck(c) => vec![constraint(&c.table, "DROP", &c.name)],
+            Op::ValidateCheck(c) => vec![constraint(&c.table, "VALIDATE", &c.name)],
+            Op::AddUnique(u) if d == Dialect::Postgres => vec![alter(&u.table, format!("ADD {}", u.sql()))],
+            Op::RemoveUnique(u) if d == Dialect::Postgres => vec![constraint(&u.table, "DROP", &u.name)],
+            Op::AddUnique(u) => vec![u.index()?.sql(d)?],
+            Op::RemoveUnique(u) => vec![u.index()?.drop_sql(d)],
+            Op::AddExclusion(e) => vec![alter(&e.table, format!("ADD {}", e.sql(d)?))],
+            Op::RemoveExclusion(e) => vec![constraint(&e.table, "DROP", &e.name)],
+            Op::Native(change) => vec![change.sql()],
             Op::Execute(sql, _) => vec![sql.clone()],
             Op::Run(_) => return Err(Error::Migration("`run` is more than SQL".into())),
             Op::UpOnly(ops) => statements(ops, d)?,
@@ -231,8 +265,15 @@ impl std::fmt::Display for Op {
             Op::RenameIndex(_, from, to) => write!(f, "rename index {from} to {to}"),
             Op::AddForeignKey(k) => write!(f, "add foreign key {} to {}", qualified(&k.table, &k.column), k.references.table),
             Op::RemoveForeignKey(k) => write!(f, "remove foreign key {} to {}", qualified(&k.table, &k.column), k.references.table),
+            Op::ValidateForeignKey(k) => write!(f, "validate foreign key {} to {}", qualified(&k.table, &k.column), k.references.table),
             Op::AddCheck(c) => write!(f, "add check {}", c.name),
             Op::RemoveCheck(c) => write!(f, "remove check {}", c.name),
+            Op::ValidateCheck(c) => write!(f, "validate check {}", c.name),
+            Op::AddUnique(UniqueDef { name, .. }) => write!(f, "add unique constraint {name}"),
+            Op::RemoveUnique(UniqueDef { name, .. }) => write!(f, "remove unique constraint {name}"),
+            Op::AddExclusion(ExclusionDef { name, .. }) => write!(f, "add exclusion constraint {name}"),
+            Op::RemoveExclusion(ExclusionDef { name, .. }) => write!(f, "remove exclusion constraint {name}"),
+            Op::Native(change) => write!(f, "{change}"),
             Op::Execute(sql, _) => f.write_str(&sql.squish().as_str().truncate(80)),
             Op::Run(_) => f.write_str("run code"),
             Op::UpOnly(ops) | Op::Only(_, ops) => write!(f, "{} changes", ops.len()),
@@ -271,7 +312,7 @@ fn made_just_now(ops: &[Op], name: &str) -> Option<usize> {
     for (at, op) in ops.iter().enumerate().rev() {
         match op {
             Op::CreateTable(table) if table.name == name => return Some(at),
-            Op::CreateTable(_) | Op::AddIndex(_) | Op::AddForeignKey(_) | Op::AddCheck(_) => {}
+            Op::CreateTable(_) | Op::AddIndex(_) | Op::AddUnique(_) | Op::AddForeignKey(_) | Op::AddCheck(_) => {}
             Op::Execute(sql, _) if !mentions(sql, name, Dialect::Sqlite) => {}
             _ => return None,
         }
@@ -382,14 +423,17 @@ impl Schema {
         self.ops.extend(table.indexes.into_iter().map(Op::AddIndex));
         self.ops.extend(table.foreign_keys.into_iter().map(Op::AddForeignKey));
         self.ops.extend(table.checks.into_iter().map(Op::AddCheck));
+        self.ops.extend(table.uniques.into_iter().map(Op::AddUnique));
+        self.ops.extend(table.exclusions.into_iter().map(Op::AddExclusion));
         self.ops.extend(table.comment.map(|comment| Op::ChangeTableComment(name.to_string(), None, Some(comment))));
     }
 
     // ----- columns --------------------------------------------------------
 
-    /// `add_column :posts, :views, :integer, default: 0`
-    pub fn add_column(&mut self, table: &str, name: &str, ty: ColumnType) -> &mut ColumnDef {
-        push!(self, AddColumn(table.to_string(), => ColumnDef::new(name, ty)))
+    /// `add_column :posts, :views, :integer, default: 0`. The type can also be one that only this
+    /// database has: `s.add_column("visits", "address", "inet")`.
+    pub fn add_column(&mut self, table: &str, name: &str, ty: impl Into<ColumnType>) -> &mut ColumnDef {
+        push!(self, AddColumn(table.to_string(), => ColumnDef::new(name, ty.into())))
     }
 
     /// `add_reference :posts, :user` – the column `user_id`, an index and a foreign key.
@@ -426,8 +470,8 @@ impl Schema {
     }
 
     /// `remove_column :posts, :views, :integer`
-    pub fn remove_column_with_type(&mut self, table: &str, name: &str, ty: ColumnType) {
-        self.ops.push(Op::RemoveColumn(table.to_string(), name.to_string(), Some(ColumnDef::new(name, ty))));
+    pub fn remove_column_with_type(&mut self, table: &str, name: &str, ty: impl Into<ColumnType>) {
+        self.ops.push(Op::RemoveColumn(table.to_string(), name.to_string(), Some(ColumnDef::new(name, ty.into()))));
     }
 
     /// Indexes with the usual names are renamed as well.
@@ -437,8 +481,8 @@ impl Schema {
 
     /// Give a column another type, and another default or NULL constraint if you say so:
     /// `change_column("posts", "views", ColumnType::BigInt)`. Can't be undone inside `change`.
-    pub fn change_column(&mut self, table: &str, name: &str, ty: ColumnType) -> &mut ColumnDef {
-        push!(self, ChangeColumn(table.to_string(), => ColumnDef::new(name, ty)))
+    pub fn change_column(&mut self, table: &str, name: &str, ty: impl Into<ColumnType>) -> &mut ColumnDef {
+        push!(self, ChangeColumn(table.to_string(), => ColumnDef::new(name, ty.into())))
     }
 
     /// `change_column_null :posts, :title, false`
@@ -447,10 +491,9 @@ impl Schema {
     }
 
     /// `change_column_default :posts, :status, from: nil, to: "draft"`; `Value::Null` stands for
-    /// no default.
-    pub fn change_column_default(&mut self, table: &str, column: &str, from: impl ToValue, to: impl ToValue) {
-        let (from, to) = (AddedDefault(from.to_value()), AddedDefault(to.to_value()));
-        self.ops.push(Op::ChangeDefault(table.to_string(), column.to_string(), from, to));
+    /// no default, and [`ColumnDefault::Sql`] is an expression.
+    pub fn change_column_default(&mut self, table: &str, column: &str, from: impl Into<ColumnDefault>, to: impl Into<ColumnDefault>) {
+        self.ops.push(Op::ChangeDefault(table.to_string(), column.to_string(), from.into(), to.into()));
     }
 
     /// `change_table_comment :posts, from: nil, to: "What people write"`. SQLite has no comments.
@@ -505,6 +548,13 @@ impl Schema {
         push!(self, RemoveForeignKey(=> ForeignKeyDef::new(table, to_table)))
     }
 
+    /// Let PostgreSQL check the rows that were there before a foreign key that was added with
+    /// [`validate(false)`](ForeignKeyDef::validate). Do that in a later migration, so that the first
+    /// one is done quickly.
+    pub fn validate_foreign_key(&mut self, table: &str, to_table: &str) -> &mut ForeignKeyDef {
+        push!(self, ValidateForeignKey(=> ForeignKeyDef::new(table, to_table)))
+    }
+
     /// `add_check_constraint :products, "price > 0"`
     pub fn add_check_constraint(&mut self, table: &str, expression: &str) -> &mut CheckDef {
         push!(self, AddCheck(=> CheckDef::new(table, expression)))
@@ -512,6 +562,43 @@ impl Schema {
 
     pub fn remove_check_constraint(&mut self, table: &str, expression: &str) -> &mut CheckDef {
         push!(self, RemoveCheck(=> CheckDef::new(table, expression)))
+    }
+
+    /// The same as [`validate_foreign_key`](Schema::validate_foreign_key) for a check.
+    pub fn validate_check_constraint(&mut self, table: &str, expression: &str) -> &mut CheckDef {
+        push!(self, ValidateCheck(=> CheckDef::new(table, expression)))
+    }
+
+    /// `add_unique_constraint :sections, [:position], deferrable: :deferred`
+    ///
+    /// ```
+    /// # use noolara::record::{Deferrable, Dialect, Schema};
+    /// # let mut s = Schema::new();
+    /// // Now a transaction can move all sections, one after the other.
+    /// s.only(Dialect::Postgres, |s| {
+    ///     s.add_unique_constraint("sections", &["page_id", "position"]).deferrable(Deferrable::Deferred);
+    /// });
+    /// ```
+    ///
+    /// If it doesn't have to wait, a [unique index](Schema::add_index) does the same.
+    pub fn add_unique_constraint(&mut self, table: &str, columns: &[&str]) -> &mut UniqueDef {
+        push!(self, AddUnique(=> UniqueDef::new(table, columns)))
+    }
+
+    /// Remove the unique constraint about these columns, or the one that [`name`](UniqueDef::name)
+    /// says. Give it the same options as when it was added, so that it can be added again.
+    pub fn remove_unique_constraint(&mut self, table: &str, columns: &[&str]) -> &mut UniqueDef {
+        push!(self, RemoveUnique(=> UniqueDef::new(table, columns)))
+    }
+
+    /// `add_exclusion_constraint :bookings, "room_id WITH =, during WITH &&"`, for PostgreSQL: see
+    /// [`ExclusionDef`].
+    pub fn add_exclusion_constraint(&mut self, table: &str, expression: &str) -> &mut ExclusionDef {
+        push!(self, AddExclusion(=> ExclusionDef::new(table, expression)))
+    }
+
+    pub fn remove_exclusion_constraint(&mut self, table: &str, expression: &str) -> &mut ExclusionDef {
+        push!(self, RemoveExclusion(=> ExclusionDef::new(table, expression)))
     }
 
     // ----- anything else --------------------------------------------------
@@ -567,7 +654,7 @@ impl Schema {
     /// ```
     /// # use noolara::record::{Dialect, Schema};
     /// # let mut s = Schema::new();
-    /// s.only(Dialect::Postgres, |s| s.execute("CREATE EXTENSION IF NOT EXISTS citext"));
+    /// s.only(Dialect::Postgres, |s| s.execute("ALTER TABLE posts ENABLE ROW LEVEL SECURITY"));
     /// ```
     pub fn only(&mut self, dialect: Dialect, f: impl FnOnce(&mut Schema)) {
         let mut inner = Schema::new();

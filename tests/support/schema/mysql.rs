@@ -22,9 +22,9 @@ RETURN n * 2");
         t.string("latin").limit(9).collation("latin1_swedish_ci");
         t.datetime("seen").default_sql("CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)");
         t.decimal("neg").precision(10, 2).default(-1.5);
-        t.column("size", ColumnType::Custom("int unsigned".into()));
+        t.column("size", "int unsigned");
         t.text("body");
-        t.column("kind", ColumnType::Custom("enum('a','b,c')".into())).default("a");
+        t.column("kind", "enum('a','b,c')").default("a");
         t.integer("twice").virtual_as("`neg` * 2");
         t.string("up").generated_as("concat(upper(`latin`),_latin1' ',`size`)");
         t.index(&["full name(10)", "size DESC"], false).name("by_name");
@@ -88,6 +88,7 @@ RETURN n * 2");
         t.string("subject_type");
         t.bigint("subject_id");
         t.string("shout").generated_as("upper(`title`)");
+        t.json("labels").not_null().default(json!([]));
         t.timestamps();
         t.index(&["editor_id"], false);
         t.index(&["user_id"], false);
@@ -112,6 +113,7 @@ RETURN n * 2");
         t.bigint("user_id");
         t.index(&["country_code"], false).name("from_country");
         t.index(&["user_id"], false);
+        t.index(&["user_id", "key"], true).name("unique_sessions_on_user_id_and_key");
     });
 
     s.create_table("small", |t| {

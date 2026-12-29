@@ -4,7 +4,7 @@
 //! New databases are made from this file, for tests too: that's faster than all migrations.
 
 use noolara::prelude::*;
-use noolara::record::{Dialect, OnDelete};
+use noolara::record::{Deferrable, Dialect, OnDelete};
 
 #[rustfmt::skip]
 pub fn define(s: &mut Schema) {
@@ -16,10 +16,10 @@ pub fn define(s: &mut Schema) {
         t.text("full name").not_null();
         t.string("key").limit(20).collation("NOCASE");
         t.date("born");
-        t.column("boss", ColumnType::Custom("".into()));
+        t.column("boss", "");
         t.integer("order").default_sql("1 + 2");
         t.boolean("flag").default(true);
-        t.column("note", ColumnType::Custom("".into())).default("n/a");
+        t.column("note", "").default("n/a");
         t.text("initial").virtual_as(r#"substr("full name", 1, 1)"#);
         t.index(&["key DESC", r#"lower("full name")"#], true).filter("key IS NOT NULL").name("by key");
         t.index(&["full name"], true);
@@ -50,8 +50,8 @@ pub fn define(s: &mut Schema) {
     s.create_table("pairs", |t| {
         t.primary_key_on(&["a", "b"]);
         t.options("WITHOUT ROWID");
-        t.column("a", ColumnType::Custom("INT".into()));
-        t.column("b", ColumnType::Custom("INT".into()));
+        t.column("a", "INT");
+        t.column("b", "INT");
     });
 
     s.create_table("parcels", |t| {
@@ -81,6 +81,7 @@ pub fn define(s: &mut Schema) {
         t.string("subject_type");
         t.bigint("subject_id");
         t.string("shout").generated_as("upper(title)");
+        t.json("labels").not_null().default(json!([]));
         t.timestamps();
         t.index(&["editor_id"], false);
         t.index(&["user_id"], false);
@@ -104,9 +105,15 @@ pub fn define(s: &mut Schema) {
         t.string("country_code").limit(2);
         t.bigint("user_id");
         t.index(&["user_id"], false);
+        t.index(&["user_id", "key"], true).name("unique_sessions_on_user_id_and_key");
     });
 
     s.create_table("small", |_| {});
+
+    s.create_table("teams", |t| {
+        t.bigint("captain_id");
+        t.index(&["captain_id"], false);
+    });
 
     s.create_table("users", |t| {
         t.string("email").not_null();
@@ -123,6 +130,7 @@ pub fn define(s: &mut Schema) {
     s.add_foreign_key("posts", "users").on_delete(OnDelete::Cascade);
     s.add_foreign_key("sessions", "countries").column("country_code").primary_key("code").name("from_country");
     s.add_foreign_key("sessions", "users");
+    s.add_foreign_key("teams", "users").column("captain_id").on_delete(OnDelete::Cascade).deferrable(Deferrable::Deferred);
     s.execute("CREATE VIEW z AS SELECT id, title FROM posts WHERE views > 1");
     s.execute("CREATE VIEW a AS SELECT title FROM z");
     s.execute("CREATE TRIGGER posts_words AFTER INSERT ON posts BEGIN INSERT INTO words (rowid, title) VALUES (new.id, new.title); END");

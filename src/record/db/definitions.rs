@@ -17,7 +17,10 @@ pub(crate) struct TableDefinition {
 /// What there is besides tables.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct OtherDefinitions {
-    /// What tables can refer to: extensions, types, sequences and functions.
+    /// PostgreSQL's extensions, and its enumerations with their values.
+    pub extensions: Vec<String>,
+    pub enums: Vec<(String, Vec<String>)>,
+    /// What else tables can refer to: types, sequences and functions.
     pub before: Vec<String>,
     /// What refers to tables: views and triggers.
     pub after: Vec<String>,
@@ -156,13 +159,15 @@ impl Db {
         let (own_type, own_function, own_relation) = (own("pg_type", "t"), own("pg_proc", "p"), own("pg_class", "c"));
         let schema: String = self.scalar("SELECT quote_ident(current_schema())", &[]).await?;
         let here = |sql: &str| without_schema(sql, &schema);
-        let mut before = self
-            .texts("SELECT format('CREATE EXTENSION IF NOT EXISTS %I', extname) FROM pg_extension WHERE extname <> 'plpgsql' ORDER BY oid")
-            .await?;
+        let mut before = Vec::new();
+        let extensions = self.texts("SELECT extname::text FROM pg_extension WHERE extname <> 'plpgsql' ORDER BY oid").await?;
+        let enums = format!(
+            "SELECT t.typname::text, ARRAY(SELECT l.enumlabel::text FROM pg_enum l WHERE l.enumtypid = t.oid ORDER BY l.enumsortorder) \
+             FROM pg_type t WHERE t.typnamespace = {HERE} AND t.typtype = 'e' AND {own_type} ORDER BY t.oid"
+        );
+        let enums = self.fetch_all(&enums, &[]).await?.into_iter().map(FromRow::from_row).collect::<Result<Vec<_>>>()?;
         let types = format!(
             "SELECT CASE t.typtype \
-             WHEN 'e' THEN format('CREATE TYPE %I AS ENUM (%s)', t.typname, ( \
-                 SELECT string_agg(quote_literal(l.enumlabel), ', ' ORDER BY l.enumsortorder) FROM pg_enum l WHERE l.enumtypid = t.oid)) \
              WHEN 'c' THEN format('CREATE TYPE %I AS (%s)', t.typname, ( \
                  SELECT string_agg(format('%I %s', a.attname, format_type(a.atttypid, a.atttypmod)), ', ' ORDER BY a.attnum) \
                  FROM pg_attribute a WHERE a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped)) \
@@ -171,7 +176,7 @@ impl Db {
                  SELECT string_agg(format(' CONSTRAINT %I %s', k.conname, pg_get_constraintdef(k.oid)), '' ORDER BY k.oid) \
                  FROM pg_constraint k WHERE k.contypid = t.oid AND k.contype = 'c')) END \
              FROM pg_type t LEFT JOIN pg_class c ON c.oid = t.typrelid \
-             WHERE t.typnamespace = {HERE} AND (t.typtype IN ('e', 'd') OR t.typtype = 'c' AND c.relkind = 'c') AND {own_type} ORDER BY t.oid"
+             WHERE t.typnamespace = {HERE} AND (t.typtype = 'd' OR t.typtype = 'c' AND c.relkind = 'c') AND {own_type} ORDER BY t.oid"
         );
         let sequences = format!(
             "SELECT format('CREATE SEQUENCE %I AS %s START WITH %s INCREMENT BY %s', c.relname, format_type(s.seqtypid, NULL), \
@@ -229,7 +234,8 @@ impl Db {
              UNION ALL SELECT format('the rule %s of %s', r.rulename, c.relname) FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class \
              WHERE c.relnamespace = {HERE} AND r.rulename <> '_RETURN' AND {own_relation}"
         );
-        Ok(OtherDefinitions { before, after, hidden: self.texts(&hidden).await?, missing: self.texts(&missing).await? })
+        let (hidden, missing) = (self.texts(&hidden).await?, self.texts(&missing).await?);
+        Ok(OtherDefinitions { extensions, enums, before, after, hidden, missing })
     }
 
     async fn other_definitions_of_mysql(&self) -> Result<OtherDefinitions> {
@@ -266,7 +272,7 @@ impl Db {
             after.push(format!("CREATE TRIGGER {name} {time} {event} ON {table} FOR EACH ROW {statement}"));
         }
         let events = "SELECT CONCAT('the event ', event_name) FROM information_schema.events WHERE event_schema = DATABASE()";
-        Ok(OtherDefinitions { before, after, hidden: Vec::new(), missing: self.texts(events).await? })
+        Ok(OtherDefinitions { before, after, missing: self.texts(events).await?, ..Default::default() })
     }
 }
 

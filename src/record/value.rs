@@ -1,4 +1,28 @@
 //! Database values and conversions between Rust types and columns.
+//!
+//! # The types of fields
+//!
+//! | In the model | In a migration |
+//! |---|---|
+//! | `String` | `string` or `text` |
+//! | `i64`, `i32` and other whole numbers | `bigint`, `integer`, `smallint` |
+//! | [`Decimal`], `f64` | `decimal`, `float` |
+//! | `bool` | `boolean` |
+//! | `DateTime<Utc>`, `NaiveDate`, `NaiveTime` | `datetime`, `date`, `time` |
+//! | [`Uuid`] | `uuid` |
+//! | `Vec<u8>` | `binary` |
+//! | [`serde_json::Value`], or [`Json<Settings>`](Json) for a type of your own | `json` |
+//! | an enum made with [`db_enum!`](crate::db_enum) | `string`, or an [`enumeration`](super::TableBuilder::enumeration) of PostgreSQL |
+//! | `Vec<String>`, `Vec<i64>` and [other lists](ListItem) | `json`, or the type of the items with [`array`](super::ColumnDef::array) |
+//! | `Range<NaiveDate>`, `(Bound<i64>, Bound<i64>)` | `string`, or `t.column("nights", "daterange")` on PostgreSQL |
+//! | [`IpAddr`] | `string`, or `t.column("address", "inet")` on PostgreSQL |
+//! | [`Tz`](crate::support::time::Tz) | `string` |
+//!
+//! With `Option` around it, there can be nothing in the column. A type of your own implements
+//! [`ToValue`] and [`FromValue`].
+//!
+//! [`where_has_any`](super::Query::where_has_any) and [`where_has_all`](super::Query::where_has_all)
+//! find records by what is in a list.
 
 use super::encryption::Secret;
 use super::errors::Errors;
@@ -10,6 +34,7 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 use std::ops::{Deref, DerefMut};
 use uuid::Uuid;
 
@@ -73,21 +98,21 @@ impl Value {
         }
     }
 
-    /// The type of a PostgreSQL parameter holding this value, as a cast. Spelling the type out
-    /// also keeps prepared statements for `x = 1` and `x = 1.5` apart.
-    pub(crate) fn postgres_cast(&self) -> &'static str {
+    /// The type of a PostgreSQL parameter holding this value. Spelling it out also keeps prepared
+    /// statements for `x = 1` and `x = 1.5` apart. Texts and JSON values can be of
+    /// [several types](super::db::statement).
+    pub(super) fn postgres_type(&self) -> Option<&'static str> {
         match self {
-            Value::Null | Value::Text(_) | Value::Secret(_) | Value::Tuple(_) => "",
-            Value::Bool(_) => "::bool",
-            Value::Int(_) => "::int8",
-            Value::Float(_) => "::float8",
-            Value::Decimal(_) => "::numeric",
-            Value::Bytes(_) => "::bytea",
-            Value::DateTime(_) => "::timestamptz",
-            Value::Date(_) => "::date",
-            Value::Time(_) => "::time",
-            Value::Json(_) => "::jsonb",
-            Value::Uuid(_) => "::uuid",
+            Value::Null | Value::Text(_) | Value::Secret(_) | Value::Tuple(_) | Value::Json(_) => None,
+            Value::Bool(_) => Some("bool"),
+            Value::Int(_) => Some("int8"),
+            Value::Float(_) => Some("float8"),
+            Value::Decimal(_) => Some("numeric"),
+            Value::Bytes(_) => Some("bytea"),
+            Value::DateTime(_) => Some("timestamptz"),
+            Value::Date(_) => Some("date"),
+            Value::Time(_) => Some("time"),
+            Value::Uuid(_) => Some("uuid"),
         }
     }
 
@@ -618,27 +643,87 @@ impl<T: DeserializeOwned> FromValue for Json<T> {
     }
 }
 
-/// Lists of simple values are stored as JSON arrays.
-macro_rules! list_value {
-    ($($t:ty),*) => {$(
-        impl ToValue for Vec<$t> {
-            fn to_value(&self) -> Value { Value::Json(serde_json::to_value(self).unwrap_or_default()) }
-        }
-        impl FromValue for Vec<$t> {
-            fn from_value(value: Value) -> Result<Self> {
-                match serde_json::Value::from_value(value)? {
-                    serde_json::Value::Null => Ok(Vec::new()),
-                    serde_json::Value::Array(items) => {
-                        // Forms submit a blank entry so that an empty selection is sent at all.
-                        items.into_iter().filter(|v| v.as_str() != Some("")).map(|v| <$t>::from_value(Value::from_json(&v))).collect()
-                    }
-                    other => Err(Error::msg(format!("cannot convert {other} into a list"))),
-                }
-            }
-        }
-    )*};
+impl ToValue for IpAddr {
+    fn to_value(&self) -> Value {
+        Value::Text(self.to_string())
+    }
 }
-list_value!(String, i32, i64, f64, bool, Uuid, Decimal);
+impl FromValue for IpAddr {
+    fn from_value(value: Value) -> Result<Self> {
+        value.as_str().and_then(|text| text.trim().parse().ok()).ok_or_else(|| type_error("IpAddr", &value))
+    }
+}
+
+/// What there can be several of in one column: `tags: Vec<String>` is a list in JSON, or an
+/// [array](super::migration::ColumnDef::array) of PostgreSQL.
+///
+/// All types here can do that, except for bytes. One of your own has to say it:
+///
+/// ```
+/// use noolara::record::{FromValue, ListItem, ToValue, Value};
+///
+/// #[derive(Debug, PartialEq)]
+/// struct Size(i64);
+///
+/// impl ToValue for Size {
+///     fn to_value(&self) -> Value {
+///         self.0.to_value()
+///     }
+/// }
+/// impl FromValue for Size {
+///     fn from_value(value: Value) -> noolara::Result<Self> {
+///         i64::from_value(value).map(Size)
+///     }
+/// }
+/// impl ListItem for Size {}
+///
+/// assert_eq!(vec![Size(38), Size(40)].to_value().to_string(), "[38,40]");
+/// ```
+pub trait ListItem: ToValue {}
+
+macro_rules! list_items {
+    ($($t:ty),* $(,)?) => { $(impl ListItem for $t {})* };
+}
+list_items!(i8, i16, i32, i64, u16, u32, u64, isize, usize, f32, f64, bool, String, Decimal, Uuid);
+list_items!(NaiveDate, NaiveTime, NaiveDateTime, DateTime<Utc>, IpAddr, serde_json::Value);
+
+impl ListItem for str {}
+impl<T: ListItem + ?Sized> ListItem for &T {}
+impl<T: ListItem> ListItem for Option<T> {}
+impl<T: ListItem> ListItem for Vec<T> {}
+impl<T: Serialize + DeserializeOwned> ListItem for Json<T> {}
+
+fn items(value: Value) -> Result<impl Iterator<Item = Value>> {
+    let items = match serde_json::Value::from_value(value)? {
+        serde_json::Value::Null => Vec::new(),
+        serde_json::Value::Array(items) => items,
+        other => return Err(Error::msg(format!("cannot convert {other} into a list"))),
+    };
+    Ok(items.into_iter().map(|item| Value::from_json(&item)))
+}
+
+/// Those that a form has sent. It adds a blank one so that an empty selection is sent at all.
+fn chosen_items(value: Value) -> Result<impl Iterator<Item = Value>> {
+    Ok(items(value)?.filter(|item| item.as_str() != Some("")))
+}
+
+impl<T: ListItem> ToValue for Vec<T> {
+    fn to_value(&self) -> Value {
+        Value::Json(self.iter().map(|item| item.to_value().to_json()).collect())
+    }
+}
+impl<T: ListItem + FromValue> FromValue for Vec<T> {
+    fn from_value(value: Value) -> Result<Self> {
+        items(value)?.map(T::from_value).collect()
+    }
+    fn from_param(value: Value) -> Result<Self> {
+        chosen_items(value)?.map(T::from_param).collect()
+    }
+    fn refusal(value: &Value) -> &'static str {
+        let mut chosen = chosen_items(value.clone()).into_iter().flatten();
+        chosen.find(|item| T::from_param(item.clone()).is_err()).map_or("invalid", |item| T::refusal(&item))
+    }
+}
 
 /// Values that are rendered into SQL as a list of bind parameters.
 pub trait IntoValues {
@@ -744,6 +829,8 @@ macro_rules! db_enum {
         impl $crate::support::Blank for $name {
             fn is_blank(&self) -> bool { false }
         }
+
+        impl $crate::record::ListItem for $name {}
 
         impl $crate::record::validations::AsText for $name {
             fn as_text(&self) -> Option<String> { Some(self.as_str().to_string()) }
@@ -851,11 +938,36 @@ mod tests {
         assert_eq!(NaiveDate::from_value(d.to_value()).unwrap(), d);
         assert_eq!(NaiveTime::from_value(Value::Text("09:30".into())).unwrap(), NaiveTime::from_hms_opt(9, 30, 0).unwrap());
         assert_eq!(DateTime::<Utc>::from_value(d.to_value()).unwrap().to_rfc3339(), "2024-05-06T00:00:00+00:00");
-        let tags = vec!["a".to_string(), "b".into()];
-        assert_eq!(Vec::<String>::from_value(tags.to_value()).unwrap(), tags);
-        assert_eq!(Vec::<i64>::from_value(Value::Json(json!(["", "1", 2]))).unwrap(), vec![1, 2]);
         assert_eq!(serde_json::Value::from_value(Value::Text("{\"a\":1}".into())).unwrap()["a"], 1);
         let id = Uuid::new_v4();
         assert_eq!(Uuid::from_value(Value::Text(id.to_string())).unwrap(), id);
+    }
+
+    #[test]
+    fn lists_in_one_column() {
+        fn kept<T: ListItem + FromValue + PartialEq + Debug>(list: Vec<T>, written: serde_json::Value) {
+            assert_eq!(list.to_value(), Value::Json(written.clone()));
+            assert_eq!(Vec::<T>::from_value(list.to_value()).unwrap(), list);
+            // SQLite has texts for them.
+            assert_eq!(Vec::<T>::from_value(Value::Text(written.to_string())).unwrap(), list);
+        }
+        let day = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+        kept(vec!["a".to_string(), String::new()], json!(["a", ""]));
+        kept(vec![1u16, 2], json!([1, 2]));
+        kept(vec!["19.90".parse::<Decimal>().unwrap()], json!(["19.90"]));
+        kept(vec![day], json!(["2026-12-28"]));
+        kept(vec![day.and_hms_opt(10, 30, 0).unwrap().and_utc()], json!(["2026-12-28T10:30:00Z"]));
+        kept(vec![Some(1.5), None], json!([1.5, null]));
+        kept(vec![vec![1, 2], vec![]], json!([[1, 2], []]));
+        kept(vec!["::1".parse::<IpAddr>().unwrap()], json!(["::1"]));
+        kept(vec![Json(vec![1u8])], json!([[1]]));
+        assert_eq!(vec!["a", "b"].to_value(), Value::Json(json!(["a", "b"])));
+        assert_eq!(Vec::<i64>::from_value(Value::Null).unwrap(), Vec::<i64>::new());
+        assert!(Vec::<i64>::from_value("7".into()).is_err());
+
+        // A form sends a blank entry, and texts.
+        assert_eq!(cast_param::<Vec<i64>>("sizes", Param::new(&json!(["", "1", 2]))).unwrap(), [1, 2]);
+        let error = cast_param::<Vec<i64>>("sizes", Param::new(&json!(["", "1", "x"]))).unwrap_err();
+        assert_eq!(error.validation_errors().unwrap().full_messages(), ["Sizes is not a number"]);
     }
 }

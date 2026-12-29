@@ -121,6 +121,11 @@ pub(crate) fn unquoted(name: &str) -> String {
     name.to_string()
 }
 
+/// A text as a part of a value that PostgreSQL has put together from several, such as an array.
+pub(crate) fn in_quotes(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 pub(crate) fn is(token: Option<&&str>, keyword: &str) -> bool {
     token.is_some_and(|token| token.eq_ignore_ascii_case(keyword))
 }

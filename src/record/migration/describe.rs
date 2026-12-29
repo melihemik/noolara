@@ -1,11 +1,13 @@
 //! Reading the tables of a database: the operations that would make them again.
 
-use super::column::{ColumnDef, ColumnType, OnDelete, Reference};
+use super::column::{ColumnDef, ColumnType};
+use super::constraint::{CheckDef, Deferrable, ExclusionDef, ForeignKeyDef, OnDelete, Reference, UniqueDef};
 use super::definition::{ColumnSql, Definition};
 use super::index::{IndexDef, index_name};
 use super::literal::{bare, default, quoted};
+use super::native::Native;
 use super::schema::Op;
-use super::table::{AddedColumn, CheckDef, ForeignKeyDef, TableBuilder};
+use super::table::{AddedColumn, TableBuilder};
 use super::{Migration, Schema};
 use crate::error::Result;
 use crate::record::columns::split;
@@ -45,8 +47,9 @@ fn made_by(migrations: &[&dyn Migration], d: Dialect) -> BTreeMap<String, Parts>
             match op {
                 Op::CreateTable(table) => {
                     table.columns.iter().for_each(|column| add(&mut tables, &table.name, column));
-                    let others = table.indexes.into_iter().map(|index| index.name).chain(table.checks.into_iter().map(|check| check.name));
-                    tables.entry(table.name).or_default().others.extend(others);
+                    let others = &mut tables.entry(table.name).or_default().others;
+                    others.extend(table.indexes.into_iter().map(|index| index.name));
+                    others.extend(table.checks.into_iter().map(|check| check.name));
                 }
                 Op::AddColumn(table, column) => add(&mut tables, &table, &column),
                 Op::AddIndex(index) => drop(tables.entry(index.table).or_default().others.insert(index.name)),
@@ -74,10 +77,12 @@ pub(super) async fn describe(db: &Db, framework: &[&dyn Migration]) -> Result<De
 
     let mut description = Description { missing: others.missing, ..Default::default() };
     let (mut added, mut keys, mut other_keys) = (Vec::new(), Vec::new(), Vec::new());
+    let known = Known { options: usual_options(db).await?, enums: others.enums.iter().map(|(name, _)| name.clone()).collect() };
+    description.ops.extend(others.extensions.into_iter().map(|name| Op::Native(Native::EnableExtension(name))));
+    description.ops.extend(others.enums.into_iter().map(|(name, values)| Op::Native(Native::CreateEnum(name, values))));
     description.ops.extend(before.into_iter().map(execute));
-    let usual_options = usual_options(db).await?;
     for name in &names {
-        let mut table = Table::read(db, name, &usual_options).await?;
+        let mut table = Table::read(db, name, &known).await?;
         if let Some(known) = of_framework.get(name) {
             table.keys.retain(|key| !known.others.contains(&key.usual_name()));
             match beyond(table.ops, known) {
@@ -95,6 +100,14 @@ pub(super) async fn describe(db: &Db, framework: &[&dyn Migration]) -> Result<De
     description.ops.extend(keys.into_iter().map(Op::AddForeignKey));
     description.ops.extend(other_keys.into_iter().chain(later).chain(others.after).map(execute));
     Ok(description)
+}
+
+/// What there is in the database besides the table that is read.
+struct Known {
+    /// Those that every table has.
+    options: Vec<String>,
+    /// The names of the enumerations.
+    enums: BTreeSet<String>,
 }
 
 /// What MySQL says about every table that nobody has given options.
@@ -119,37 +132,35 @@ struct Table {
 }
 
 impl Table {
-    async fn read(db: &Db, name: &str, usual_options: &[String]) -> Result<Table> {
+    async fn read(db: &Db, name: &str, known: &Known) -> Result<Table> {
         let d = db.dialect();
         let definition = db.table_definition(name).await?;
-        let known_keys = if d == Dialect::Sqlite { db.foreign_keys(name).await? } else { Vec::new() };
+        let keys = if d == Dialect::Sqlite { db.foreign_keys(name).await? } else { Vec::new() };
         let mut indexes = Vec::new();
         for index in db.indexes(name).await? {
             let statement = db.index_statement(&index.name).await?;
             indexes.push((index, statement));
         }
-        let reader = Reader::new(name, d, &known_keys);
-        Ok(match reader.read(&definition, usual_options, &indexes) {
+        let reader = Reader::new(name, d, &keys, known);
+        Ok(match reader.read(&definition, &indexes) {
             Some(table) => table,
-            None => Self::in_sql(name, &definition, &indexes, d),
+            None => Self::in_sql(name, &definition, &indexes, d, known),
         })
     }
 
     /// The statement as it is, with what the database keeps apart from it.
-    fn in_sql(name: &str, definition: &TableDefinition, indexes: &[(IndexInfo, String)], d: Dialect) -> Table {
+    fn in_sql(name: &str, definition: &TableDefinition, indexes: &[(IndexInfo, String)], d: Dialect, known: &Known) -> Table {
         let mut table = Table { ops: Vec::new(), keys: Vec::new(), other_keys: Vec::new() };
         let (mut statement, mut comment) = (definition.statement.clone(), definition.comment.clone());
-        let mut described = Vec::new();
         if let Some(mut parsed) = Definition::parse(&statement, d).filter(|_| d != Dialect::Sqlite) {
             // The other table might not be there yet.
-            let mut reader = Reader::new(name, d, &[]);
+            let mut reader = Reader::new(name, d, &[], known);
             parsed.constraints.retain(|sql| {
                 let is_key = tokens(sql, d).iter().any(|word| word.eq_ignore_ascii_case("FOREIGN"));
                 !is_key || reader.constraint(sql).is_none()
             });
             table.keys = reader.keys;
             table.other_keys = reader.other_keys.iter().map(|sql| alter(name, sql, d)).collect();
-            described.extend(parsed.constraints.iter().filter_map(|sql| Words::new(sql, d).constraint_name()));
             let (options, own_comment) = options(&parsed.options, d);
             parsed.options = options;
             comment = comment.or(own_comment);
@@ -158,12 +169,8 @@ impl Table {
             statement = parsed.sql_after(&head.unwrap_or_default());
         }
         table.ops.push(Op::Execute(statement, None));
-        for (index, sql) in indexes {
-            let in_statement = d == Dialect::MySql || index.name.starts_with("sqlite_autoindex_") || described.contains(&index.name);
-            if !in_statement {
-                table.ops.push(index_op(name, index, sql, d));
-            }
-        }
+        let in_statement = |index: &IndexInfo| d == Dialect::MySql || index.constraint;
+        table.ops.extend(indexes.iter().filter(|(index, _)| !in_statement(index)).map(|(index, sql)| index_op(name, index, sql, d)));
         table.ops.extend(comment.map(|text| Op::ChangeTableComment(name.into(), None, Some(text))));
         let comments = definition.column_comments.iter();
         table.ops.extend(comments.map(|(column, text)| Op::ChangeColumnComment(name.into(), column.clone(), None, Some(text.clone()))));
@@ -180,6 +187,8 @@ fn beyond(ops: Vec<Op>, known: &Parts) -> Option<Vec<Op>> {
         added.extend(columns.map(|column| Op::AddColumn(table.name.clone(), column)));
         added.extend(table.indexes.into_iter().filter(|index| !known.others.contains(&index.name)).map(Op::AddIndex));
         added.extend(table.checks.into_iter().filter(|check| !known.others.contains(&check.name)).map(Op::AddCheck));
+        added.extend(table.uniques.into_iter().map(Op::AddUnique));
+        added.extend(table.exclusions.into_iter().map(Op::AddExclusion));
     }
     Some(added)
 }
@@ -248,7 +257,7 @@ fn index_def(table: &str, index: &IndexInfo, statement: &str, d: Dialect) -> Opt
     if d != Dialect::MySql {
         // It has to be the same when it is read again.
         let again = IndexInfo::parse(index.name.clone(), index.unique, &new.sql(d).ok()?, d)?;
-        (again == *index).then_some(())?;
+        (IndexInfo { constraint: index.constraint, ..again } == *index).then_some(())?;
     }
     if index.name.starts_with("sqlite_autoindex_") {
         // SQLite makes up a name for what is unique in the definition of a table.
@@ -317,6 +326,14 @@ impl<'s> Words<'s> {
     fn constraint_name(&mut self) -> Option<String> {
         if self.eat("CONSTRAINT") { self.name() } else { None }
     }
+
+    /// `DEFERRABLE INITIALLY DEFERRED`
+    fn deferrable(&mut self) -> Option<Deferrable> {
+        let can_wait = !self.eat("NOT DEFERRABLE") && self.eat("DEFERRABLE");
+        let waits = self.eat("INITIALLY DEFERRED");
+        self.eat("INITIALLY IMMEDIATE");
+        can_wait.then_some(if waits { Deferrable::Deferred } else { Deferrable::Immediate })
+    }
 }
 
 /// Puts a definition into the words of migrations. Whenever it meets something that they don't
@@ -329,14 +346,15 @@ struct Reader<'a> {
     numbered: Option<String>,
     keys: Vec<ForeignKeyDef>,
     other_keys: Vec<String>,
-    /// Constraints that only SQL can describe, and the names of their indexes.
+    /// Constraints and indexes that only SQL can describe, and the names of the latter.
     others: Vec<String>,
-    indexes_of_others: Vec<String>,
+    other_indexes: Vec<String>,
     known_keys: &'a [ForeignKeyInfo],
+    known: &'a Known,
 }
 
 impl<'a> Reader<'a> {
-    fn new(name: &str, d: Dialect, known_keys: &'a [ForeignKeyInfo]) -> Self {
+    fn new(name: &str, d: Dialect, known_keys: &'a [ForeignKeyInfo], known: &'a Known) -> Self {
         Reader {
             table: TableBuilder::empty(name),
             d,
@@ -345,12 +363,13 @@ impl<'a> Reader<'a> {
             keys: Vec::new(),
             other_keys: Vec::new(),
             others: Vec::new(),
-            indexes_of_others: Vec::new(),
+            other_indexes: Vec::new(),
             known_keys,
+            known,
         }
     }
 
-    fn read(mut self, definition: &TableDefinition, usual_options: &[String], indexes: &[(IndexInfo, String)]) -> Option<Table> {
+    fn read(mut self, definition: &TableDefinition, indexes: &[(IndexInfo, String)]) -> Option<Table> {
         let d = self.d;
         let sql = &definition.statement;
         let mut words = Words::new(sql, d);
@@ -367,7 +386,7 @@ impl<'a> Reader<'a> {
         self.primary_key()?;
 
         let (options, comment) = options(&parsed.options, d);
-        self.table.options = Some(options).filter(|options| !usual_options.iter().any(|usual| usual.eq_ignore_ascii_case(options)));
+        self.table.options = Some(options).filter(|options| !self.known.options.iter().any(|usual| usual.eq_ignore_ascii_case(options)));
         self.table.comment = comment.or_else(|| definition.comment.clone());
         for (column, comment) in &definition.column_comments {
             self.table.columns.iter_mut().find(|c| c.name == *column)?.comment = Some(comment.clone());
@@ -375,7 +394,9 @@ impl<'a> Reader<'a> {
 
         let name = self.table.name.clone();
         let mut afterwards = Vec::new();
-        for (index, statement) in indexes.iter().filter(|(index, _)| !self.indexes_of_others.contains(&index.name)) {
+        // On SQLite, an index stands for what is unique in the definition.
+        let is_described = |index: &IndexInfo| index.constraint && d != Dialect::Sqlite || self.other_indexes.contains(&index.name);
+        for (index, statement) in indexes.iter().filter(|(index, _)| !is_described(index)) {
             match index_op(&name, index, statement, d) {
                 // What is unique twice needs only one index.
                 Op::AddIndex(index) if self.table.indexes.iter().any(|other| other.name == index.name) => {}
@@ -436,10 +457,7 @@ impl<'a> Reader<'a> {
             // It belongs to one character set anyway.
             type_name.clone_from(&column.ty);
         }
-        let compact = |name: &str| name.replace(", ", ",").to_ascii_lowercase();
-        let ty = ColumnType::from_database(&type_name, d);
-        let is_usual = compact(&ty.shown_by(d)) == compact(&type_name);
-        new.ty = if is_usual { ty } else { ColumnType::Custom(type_name.clone()) };
+        new.ty = self.column_type(&type_name);
         new.default = match on_change {
             Some(sql) => {
                 let before = default_sql.map(|sql| bare(&sql, d).to_string()).unwrap_or_else(|| "NULL".into());
@@ -452,6 +470,20 @@ impl<'a> Reader<'a> {
         }
         self.table.columns.push(new);
         Some(())
+    }
+
+    /// The type with this name, in the words of migrations if they have the same.
+    fn column_type(&self, name: &str) -> ColumnType {
+        if let Some(item) = name.strip_suffix("[]").filter(|_| self.d == Dialect::Postgres) {
+            return ColumnType::Array(Box::new(self.column_type(item)));
+        }
+        let enumeration = unquoted(name);
+        if self.known.enums.contains(&enumeration) {
+            return ColumnType::Enum(enumeration);
+        }
+        let compact = |name: &str| name.replace(", ", ",").to_ascii_lowercase();
+        let ty = ColumnType::from_database(name, self.d);
+        if compact(&ty.shown_by(self.d)) == compact(name) { ty } else { ColumnType::Custom(name.to_string()) }
     }
 
     /// A constraint that stands by itself, or one of MySQL's indexes.
@@ -481,6 +513,10 @@ impl<'a> Reader<'a> {
                 self.check(name.clone(), expression);
             }
             is_known
+        } else if d == Dialect::Postgres && words.eat("UNIQUE") {
+            self.unique(name?, &mut words).is_some()
+        } else if d == Dialect::Postgres && words.eat("EXCLUDE USING") {
+            self.exclusion(name?, &mut words).is_some()
         } else if d == Dialect::Sqlite && words.eat("UNIQUE") {
             words.names().and_then(|_| words.done()).is_some()
         } else if d == Dialect::MySql {
@@ -491,7 +527,7 @@ impl<'a> Reader<'a> {
             words.group()?;
             let is_known = words.done().is_some();
             if !is_known {
-                self.indexes_of_others.push(index);
+                self.other_indexes.push(index);
             }
             is_known
         } else {
@@ -502,11 +538,30 @@ impl<'a> Reader<'a> {
             // It can't add constraints to a table.
             (false, Dialect::Sqlite) => return None,
             (false, _) if is_key => self.other_keys.push(sql.to_string()),
-            (false, _) => {
-                self.indexes_of_others.extend(name);
-                self.others.push(sql.to_string());
-            }
+            (false, _) => self.others.push(sql.to_string()),
         }
+        Some(())
+    }
+
+    /// What follows `UNIQUE`: `NULLS NOT DISTINCT (a, b) DEFERRABLE`.
+    fn unique(&mut self, name: String, words: &mut Words) -> Option<()> {
+        let nulls_not_distinct = words.eat("NULLS NOT DISTINCT");
+        let columns = words.names()?;
+        let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+        let deferrable = words.deferrable();
+        words.done()?;
+        self.table.uniques.push(UniqueDef { name, deferrable, nulls_not_distinct, ..UniqueDef::new(&self.table.name, &columns) });
+        Some(())
+    }
+
+    /// What follows `EXCLUDE USING`: `gist (a WITH &&) WHERE (b) DEFERRABLE`.
+    fn exclusion(&mut self, name: String, words: &mut Words) -> Option<()> {
+        let using = words.name()?;
+        let expression = words.group()?;
+        let filter = if words.eat("WHERE") { Some(bare(words.group()?, self.d).to_string()) } else { None };
+        let deferrable = words.deferrable();
+        words.done()?;
+        self.table.exclusions.push(ExclusionDef { name, using, filter, deferrable, ..ExclusionDef::new(&self.table.name, expression) });
         Some(())
     }
 
@@ -542,7 +597,8 @@ impl<'a> Reader<'a> {
             };
             *(if is_delete { &mut references.on_delete } else { &mut references.on_update }) = action;
         }
-        let mut key = ForeignKeyDef { table: self.table.name.clone(), column: column.into(), references, name: None };
+        references.deferrable = words.deferrable();
+        let mut key = ForeignKeyDef { column: column.into(), references, ..ForeignKeyDef::new(&self.table.name, &table) };
         key.name = name.filter(|name| *name != key.usual_name());
         self.keys.push(key);
         Some(())

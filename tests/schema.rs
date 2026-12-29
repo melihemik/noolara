@@ -6,7 +6,7 @@ mod support;
 use noolara::Result;
 use noolara::config::Environment;
 use noolara::prelude::*;
-use noolara::record::{Dialect, Migrator, OnDelete};
+use noolara::record::{Deferrable, Dialect, Migrator, OnDelete};
 use std::path::Path;
 
 #[path = "support/schema/mysql.rs"]
@@ -66,6 +66,7 @@ fn tables(s: &mut Schema) {
         t.references("editor").foreign_key("users").on_delete(OnDelete::Nullify).on_update(OnDelete::Cascade);
         t.references("subject").polymorphic();
         t.string("shout").generated_as("upper(title)");
+        t.string("labels").limit(20).array().not_null().default(json!([]));
         t.timestamps();
         t.index(&["views", "created_at DESC"], false);
         t.index(&["token"], true).name("one_token");
@@ -105,6 +106,7 @@ fn changes(s: &mut Schema) {
         t.foreign_key("countries").column("country_code").primary_key("code").name("from_country");
     });
     s.add_reference("sessions", "user");
+    s.add_unique_constraint("sessions", &["user_id", "key"]);
     s.add_foreign_key("lines", "small").column("country");
     s.rename_column("users", "name", "full_name");
     s.change_column("posts", "stars", ColumnType::Integer);
@@ -134,6 +136,9 @@ fn others(s: &mut Schema) {
             CREATE VIEW a AS SELECT title FROM z;
             CREATE TRIGGER posts_words AFTER INSERT ON posts BEGIN INSERT INTO words (rowid, title) VALUES (new.id, new.title); END;",
         );
+        s.create_table("teams", |t| {
+            t.references("captain").foreign_key("users").on_delete(OnDelete::Cascade).deferrable(Deferrable::Deferred);
+        });
     });
     s.only(Dialect::Postgres, |s| {
         s.execute(
@@ -166,6 +171,24 @@ fn others(s: &mut Schema) {
             CREATE UNIQUE INDEX totals_user ON totals (user_id);
             CREATE TRIGGER touch_posts BEFORE UPDATE ON posts FOR EACH ROW EXECUTE FUNCTION touch();",
         );
+        s.enable_extension("btree_gist");
+        s.create_enum("Size", &["small", "very big"]);
+        s.create_table("bookings", |t| {
+            t.references("user").not_null().deferrable(Deferrable::Immediate);
+            t.enumeration("size", "Size").not_null().default("very big");
+            t.enumeration("sizes", "Size").array().not_null().default(json!([]));
+            t.decimal("prices").precision(10, 2).array().default(json!([1.5, 2]));
+            t.column("moods", "mood").array();
+            t.column("during", "tstzrange").not_null();
+            t.integer("room").not_null();
+            t.integer("position");
+            t.unique_constraint(&["room", "position"]).deferrable(Deferrable::Deferred);
+            t.unique_constraint(&["position"]).nulls_not_distinct().deferrable(Deferrable::Immediate).name("one_position");
+            t.exclusion_constraint("room WITH =, during WITH &&").filter("size = 'small'").deferrable(Deferrable::Deferred);
+            t.exclusion_constraint("room WITH =").using("btree").name("one_room");
+        });
+        s.add_foreign_key("bookings", "numbered").column("room").validate(false);
+        s.add_check_constraint("bookings", "room > 0").name("rooms").validate(false);
     });
     s.only(Dialect::MySql, |s| {
         s.execute(

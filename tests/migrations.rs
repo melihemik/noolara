@@ -4,7 +4,7 @@ mod support;
 
 use noolara::prelude::*;
 use noolara::record::db::PoolOptions;
-use noolara::record::{Dialect, Migrator, OnDelete};
+use noolara::record::{Deferrable, Dialect, FromRow, Migrator, OnDelete};
 use noolara::{Error, Result};
 
 type Change = fn(&mut Schema);
@@ -522,6 +522,274 @@ async fn mistakes_are_reported() {
     let status = migrator.status().await.unwrap();
     let status: Vec<(&str, bool)> = status.iter().map(|s| (s.version.as_str(), s.applied)).collect();
     assert_eq!(status, [("1", true), ("2", false), ("3", true), ("9", true), ("10", true)]);
+}
+
+/// Enumerations are types on PostgreSQL. The others have texts, and nothing to do for most of this.
+#[tokio::test]
+async fn enumerations() {
+    let db = support::database("mig_enums").await;
+    let migrations = steps(&[
+        |s| {
+            s.create_enum("mood", &["sad", "it's ok"]);
+            s.create_table("people", |t| {
+                t.enumeration("mood", "mood").not_null().default("it's ok").index();
+                t.enumeration("moods", "mood").array().not_null().default(json!(["sad"]));
+            });
+        },
+        |s| {
+            s.up_only(|s| {
+                s.add_enum_value("mood", "happy");
+                s.add_enum_value("mood", "angry").before("sad");
+                s.add_enum_value("mood", "fine").after("it's ok");
+            });
+            s.rename_enum("mood", "feeling");
+        },
+        |s| s.rename_enum_value("feeling", "it's ok", "ok"),
+        |s| {
+            s.add_enum_value("feeling", "bored");
+        },
+        |s| {
+            s.drop_table("people");
+            s.drop_enum("feeling", &[]);
+        },
+    ]);
+    let migrator = Migrator::new(&db, &migrations);
+    let is_postgres = db.dialect() == Dialect::Postgres;
+    let row = "SELECT mood, moods FROM people";
+    migrator.migrate_to("1").await.unwrap();
+    let values = if db.dialect() == Dialect::MySql { "() VALUES ()" } else { "DEFAULT VALUES" };
+    db.execute(&format!("INSERT INTO people {values}"), &[]).await.unwrap();
+    assert_eq!(<(String, Vec<String>)>::from_row(db.fetch_one(row, &[]).await.unwrap()).unwrap(), ("it's ok".into(), vec!["sad".into()]));
+    let wrong = db.execute("UPDATE people SET mood = 'happy'", &[]).await;
+    assert_eq!(wrong.is_err(), is_postgres, "{wrong:?}");
+
+    migrator.migrate_to("3").await.unwrap();
+    if is_postgres {
+        let values: Vec<String> = db.scalar("SELECT enum_range(NULL::feeling)", &[]).await.unwrap();
+        assert_eq!(values, ["angry", "sad", "ok", "fine", "happy"]);
+        assert_eq!(db.scalar::<String>("SELECT mood FROM people", &[]).await.unwrap(), "ok");
+    }
+    db.execute("UPDATE people SET mood = ?, moods = ?", &["happy".into(), json!(["fine", "sad"]).into()]).await.unwrap();
+    assert_eq!(count(&db, "people WHERE mood > 'fine'").await, 1);
+
+    migrator.migrate_to("4").await.unwrap();
+    let undone = migrator.rollback(1).await.map_err(|error| error.to_string());
+    match undone {
+        Ok(_) => assert!(!is_postgres),
+        Err(error) => {
+            assert!(is_postgres && error.contains("PostgreSQL can't take `bored` out of `feeling`"), "{error}");
+            migrator.migrate().await.unwrap();
+            let left: i64 = db.scalar("SELECT COUNT(*) FROM pg_type WHERE typname IN ('mood', 'feeling')", &[]).await.unwrap();
+            assert_eq!(left, 0);
+        }
+    }
+}
+
+/// Lists are arrays on PostgreSQL, and JSON elsewhere.
+#[tokio::test]
+async fn columns_become_lists() {
+    let db = support::database("mig_lists").await;
+    let migrations = steps(&[
+        |s| {
+            s.create_table("words", |t| {
+                t.string("first").not_null();
+                t.string("others").limit(20).array();
+                t.decimal("sizes").precision(5, 1).array().not_null().default(json!([[1.5, 2], [3, 4]]));
+            });
+        },
+        |s| {
+            s.add_column("words", "days", ColumnType::Date).array().default(json!(["2026-12-28"]));
+            s.change_column_default("words", "others", Value::Null, json!(["a \"b\"", "c, d", null]));
+            s.only(Dialect::Postgres, |s| {
+                s.enable_extension("citext");
+                s.change_column("words", "first", ColumnType::Text).array().using("string_to_array(first, ' ')");
+                s.add_column("words", "loud", "citext");
+                s.disable_extension("hstore");
+            });
+        },
+        |s| s.only(Dialect::Postgres, |s| s.disable_extension("citext")),
+    ]);
+    let migrator = Migrator::new(&db, &migrations);
+    migrator.migrate_to("1").await.unwrap();
+    db.execute("INSERT INTO words (first) VALUES ('one two')", &[]).await.unwrap();
+    migrator.migrate_to("2").await.unwrap();
+    db.execute("INSERT INTO words (first) VALUES (?)", &[json!(["x y"]).into()]).await.unwrap();
+    let rows = db.fetch_all("SELECT * FROM words ORDER BY id", &[]).await.unwrap();
+    let value = |row: usize, column: &str| rows[row].get_as::<serde_json::Value>(column).unwrap();
+    assert_eq!((value(0, "others"), value(0, "days")), (json!(null), json!(["2026-12-28"])));
+    assert_eq!(value(1, "others"), json!(["a \"b\"", "c, d", null]));
+    if db.dialect() == Dialect::Postgres {
+        assert_eq!((value(0, "first"), value(1, "first")), (json!(["one", "two"]), json!(["x y"])));
+        assert_eq!(value(1, "sizes"), json!([["1.5", "2.0"], ["3.0", "4.0"]]));
+        let types: Vec<String> = db.columns("words").await.unwrap().into_iter().map(|column| column.sql_type).collect();
+        assert_eq!(types[1..5], ["text[]", "character varying(20)[]", "numeric(5,1)[]", "date[]"]);
+        let error = migrator.migrate().await.unwrap_err().to_string();
+        assert!(error.contains("cannot drop extension citext because other objects depend on it"), "{error}");
+    } else {
+        assert_eq!(value(1, "sizes"), json!([[1.5, 2], [3, 4]]));
+    }
+}
+
+/// Rows that refer to each other, and rows that swap their numbers, can only be right in the end.
+#[tokio::test]
+async fn constraints_that_wait() {
+    async fn team(db: &Db, id: i64, captain: i64) -> Result<()> {
+        db.transaction(|tx| async move {
+            tx.execute("INSERT INTO teams (id, captain_id) VALUES (?, ?)", &[id.into(), captain.into()]).await?;
+            tx.execute("INSERT INTO players (id, team_id, number) VALUES (?, ?, 7)", &[id.into(), id.into()]).await.map(|_| ())
+        })
+        .await
+    }
+    let db = support::database("mig_deferred").await;
+    let migrations = steps(&[
+        |s| {
+            s.create_table("teams", |t| {
+                t.bigint("captain_id").not_null();
+            });
+            s.create_table("players", |t| {
+                t.references("team").not_null().deferrable(Deferrable::Immediate);
+                t.integer("number").not_null();
+            });
+            s.add_foreign_key("teams", "players").column("captain_id").deferrable(Deferrable::Deferred);
+        },
+        |s| {
+            s.only(Dialect::Postgres, |s| {
+                s.add_unique_constraint("players", &["number"]).deferrable(Deferrable::Deferred);
+            });
+        },
+        |s| {
+            s.only(Dialect::Postgres, |s| {
+                s.remove_unique_constraint("players", &["number"]).deferrable(Deferrable::Deferred);
+            });
+        },
+    ]);
+    let migrator = Migrator::new(&db, &migrations);
+    if db.dialect() == Dialect::MySql {
+        let error = migrator.migrate().await.unwrap_err().to_string();
+        return assert!(error.contains("MySQL checks foreign keys at once: fk_players_team_id can't be deferrable"), "{error}");
+    }
+    migrator.migrate_to("1").await.unwrap();
+    team(&db, 1, 1).await.unwrap();
+    let is_missing = |result: Result<()>| matches!(result, Err(Error::InvalidForeignKey(_)));
+    assert!(is_missing(team(&db, 2, 9).await), "there is no such captain");
+    // This can't be committed, but it's no different.
+    let rehearsed = db.rehearse(async {
+        assert!(is_missing(team(&db, 2, 9).await));
+        team(&db, 3, 1).await?;
+        db.scalar::<i64>("SELECT COUNT(*) FROM teams", &[]).await
+    });
+    assert_eq!(rehearsed.await.unwrap(), 2);
+    assert_eq!((count(&db, "teams").await, count(&db, "players").await), (1, 1));
+    let too_early = "INSERT INTO players (id, team_id, number) VALUES (2, 2, 8)";
+    let at_once = db
+        .transaction(|tx| async move {
+            tx.execute(too_early, &[]).await?;
+            Err::<(), _>(Error::msg("not reached"))
+        })
+        .await;
+    assert!(is_missing(at_once));
+
+    if db.dialect() == Dialect::Postgres {
+        migrator.migrate_to("2").await.unwrap();
+        db.execute("INSERT INTO players (id, team_id, number) VALUES (2, 1, 8)", &[]).await.unwrap();
+        let swap = |last: i64| {
+            db.transaction(move |tx| async move {
+                tx.execute("UPDATE players SET number = 8 WHERE id = 1", &[]).await?;
+                tx.execute("UPDATE players SET number = ? WHERE id = 2", &[last.into()]).await
+            })
+        };
+        assert!(matches!(swap(8).await, Err(Error::RecordNotUnique(_))));
+        swap(7).await.unwrap();
+        let index: &[Change] = &[
+            |_| {},
+            |_| {},
+            |s| {
+                s.remove_index("players", &["number"]).name("unique_players_on_number");
+            },
+        ];
+        let error = Migrator::new(&db, &steps(index)).migrate().await.unwrap_err().to_string();
+        assert!(error.contains("the index `unique_players_on_number` belongs to a constraint of `players`"), "{error}");
+        migrator.migrate().await.unwrap();
+        swap(8).await.unwrap();
+        assert!(migrator.rollback(1).await.is_err());
+    }
+}
+
+/// Bookings of the same room can't overlap, unless they are canceled.
+#[tokio::test]
+async fn rows_that_exclude_each_other() {
+    let db = support::database("mig_exclusion").await;
+    if db.dialect() != Dialect::Postgres {
+        let migrations = steps(&[|s| {
+            s.add_exclusion_constraint("bookings", "room WITH =");
+        }]);
+        let error = Migrator::new(&db, &migrations).migrate().await.unwrap_err().to_string();
+        let expected = "only PostgreSQL has exclusion constraints: put it into `s.only(Dialect::Postgres, ..)`";
+        return assert!(error.contains(expected), "{error}");
+    }
+    let migrations = steps(&[
+        |s| {
+            s.enable_extension("btree_gist");
+            s.create_table("bookings", |t| {
+                t.integer("room").not_null();
+                t.column("during", "daterange").not_null();
+                t.boolean("canceled").not_null().default(false);
+            });
+            s.add_exclusion_constraint("bookings", "room WITH =, during WITH &&").filter("NOT canceled");
+        },
+        |s| {
+            s.remove_exclusion_constraint("bookings", "room WITH =, during WITH &&").filter("NOT canceled");
+        },
+    ]);
+    let migrator = Migrator::new(&db, &migrations);
+    migrator.migrate_to("1").await.unwrap();
+    let book = async |room: i64, during: &str| {
+        db.execute("INSERT INTO bookings (room, during) VALUES (?, ?)", &[room.into(), during.into()]).await
+    };
+    book(1, "[2026-12-28,2026-12-31)").await.unwrap();
+    book(1, "[2026-12-31,2027-01-02)").await.unwrap();
+    book(2, "[2026-12-28,2026-12-31)").await.unwrap();
+    let error = book(1, "[2026-12-30,2027-01-01)").await.unwrap_err();
+    assert!(matches!(error, Error::ExclusionViolation(_)) && error.status() == 409, "{error}");
+    db.execute("UPDATE bookings SET canceled = ? WHERE room = 1", &[true.into()]).await.unwrap();
+    book(1, "[2026-12-30,2027-01-01)").await.unwrap();
+    migrator.migrate().await.unwrap();
+    book(1, "[2026-12-30,2027-01-01)").await.unwrap();
+}
+
+/// Large tables on PostgreSQL get a constraint at once, and the rows are looked at later.
+#[tokio::test]
+async fn rows_that_are_checked_later() {
+    let db = support::database("mig_validate").await;
+    let migrations = steps(&[
+        create_tables,
+        |s| {
+            s.add_column("posts", "editor_id", ColumnType::BigInt).default(99);
+            s.add_foreign_key("posts", "users").column("editor_id").validate(false);
+            s.add_check_constraint("posts", "views > 5").name("popular").validate(false);
+        },
+        |s| {
+            s.validate_foreign_key("posts", "users").column("editor_id");
+            s.validate_check_constraint("posts", "views > 5").name("popular");
+        },
+    ]);
+    let migrator = Migrator::new(&db, &migrations);
+    migrator.migrate_to("1").await.unwrap();
+    seed(&db).await;
+    let added = migrator.migrate_to("2").await;
+    if db.dialect() != Dialect::Postgres {
+        return assert!(added.is_err(), "the others always look at the rows");
+    }
+    added.unwrap();
+    let error = migrator.migrate().await.unwrap_err().to_string();
+    assert!(error.contains("fk_posts_editor_id"), "{error}");
+    assert!(matches!(db.execute("UPDATE posts SET views = 5, editor_id = 1", &[]).await, Err(Error::CheckViolation(_))));
+    db.execute("UPDATE posts SET views = 6, editor_id = 1", &[]).await.unwrap();
+    migrator.migrate().await.unwrap();
+    let waiting: i64 = db.scalar("SELECT COUNT(*) FROM pg_constraint WHERE NOT convalidated", &[]).await.unwrap();
+    assert_eq!(waiting, 0);
+    migrator.rollback(2).await.unwrap();
+    assert!(column(&db, "editor_id").await.is_none());
 }
 
 /// SQLite in a file rebuilds tables on a connection of its own.

@@ -1,7 +1,8 @@
-//! Columns, their types and what they refer to.
+//! Columns and their types.
 
+use super::constraint::{Deferrable, OnDelete, Reference};
+use super::literal::fitted;
 use crate::error::Result;
-use crate::record::columns;
 use crate::record::db::Dialect;
 use crate::record::db::lexer::tokens;
 use crate::record::value::{FromValue, ToValue, Value};
@@ -32,8 +33,20 @@ pub enum ColumnType {
     Json,
     /// `UUID`; text on SQLite and MySQL.
     Uuid,
-    /// Any other type of the database: `ColumnType::Custom("citext".into())`.
+    /// One of the values that [`create_enum`](super::Schema::create_enum) has listed under this
+    /// name; text on SQLite and MySQL.
+    Enum(String),
+    /// Several values of a type: `TEXT[]`. That's JSON on SQLite and MySQL.
+    Array(Box<ColumnType>),
+    /// Any other type of the database, by its own name. Texts stand for these:
+    /// `t.column("address", "inet")`.
     Custom(String),
+}
+
+impl From<&str> for ColumnType {
+    fn from(name: &str) -> Self {
+        ColumnType::Custom(name.to_string())
+    }
 }
 
 impl ColumnType {
@@ -71,6 +84,9 @@ impl ColumnType {
     pub fn sql(&self, d: Dialect) -> String {
         use Dialect::{MySql, Postgres, Sqlite};
         let name = match (self, d) {
+            (ColumnType::Enum(name), Postgres) => return d.quote(name),
+            (ColumnType::Array(item), Postgres) => return format!("{}[]", item.sql(d)),
+            (ColumnType::Enum(_), _) => return ColumnType::String(None).sql(d),
             (ColumnType::String(limit), _) => return format!("VARCHAR({})", limit.unwrap_or(255)),
             (ColumnType::Text, MySql) => "LONGTEXT",
             (ColumnType::Text, _) => "TEXT",
@@ -95,7 +111,7 @@ impl ColumnType {
             (ColumnType::Binary, MySql) => "LONGBLOB",
             (ColumnType::Binary, Sqlite) => "BLOB",
             (ColumnType::Json, Postgres) => "JSONB",
-            (ColumnType::Json, _) => "JSON",
+            (ColumnType::Json | ColumnType::Array(_), _) => "JSON",
             (ColumnType::Uuid, Postgres) => "UUID",
             (ColumnType::Uuid, _) => "CHAR(36)",
             (ColumnType::Custom(name), _) => name,
@@ -106,6 +122,9 @@ impl ColumnType {
     /// The type that a database calls by this name, as [`Db::columns`](crate::record::Db::columns)
     /// tells it.
     pub(crate) fn from_database(name: &str, d: Dialect) -> ColumnType {
+        if let Some(item) = name.strip_suffix("[]").filter(|_| d == Dialect::Postgres) {
+            return ColumnType::Array(Box::new(Self::from_database(item, d)));
+        }
         let lower = name.to_ascii_lowercase();
         let (options, base) = match (lower.find('('), lower.find(')')) {
             (Some(open), Some(close)) if open < close => (&lower[open + 1..close], [&lower[..open], &lower[close + 1..]].concat()),
@@ -144,7 +163,7 @@ impl ColumnType {
             Option::<T>::from_value(value).map(|value| value.to_value())
         }
         match self {
-            ColumnType::String(_) | ColumnType::Text => typed::<String>(value),
+            ColumnType::String(_) | ColumnType::Text | ColumnType::Enum(_) => typed::<String>(value),
             ColumnType::SmallInt | ColumnType::Integer | ColumnType::BigInt => typed::<i64>(value),
             ColumnType::Float => typed::<f64>(value),
             ColumnType::Decimal(_) => typed::<Decimal>(value),
@@ -155,7 +174,8 @@ impl ColumnType {
             ColumnType::Binary => typed::<Vec<u8>>(value),
             ColumnType::Json => typed::<serde_json::Value>(value),
             ColumnType::Uuid => typed::<Uuid>(value),
-            ColumnType::Custom(_) => Ok(value),
+            // A text can say an array, too: `{a,b}`.
+            ColumnType::Array(_) | ColumnType::Custom(_) => Ok(value),
         }
     }
 
@@ -164,6 +184,7 @@ impl ColumnType {
     pub(super) fn shown_by(&self, d: Dialect) -> String {
         let name = match (self, d) {
             (_, Dialect::Sqlite) | (ColumnType::Custom(_), _) => return self.sql(d),
+            (ColumnType::Array(item), Dialect::Postgres) => return format!("{}[]", item.shown_by(d)),
             (ColumnType::String(limit), Dialect::Postgres) => return format!("character varying({})", limit.unwrap_or(255)),
             (ColumnType::Decimal(Some((precision, scale))), Dialect::Postgres) => return format!("numeric({precision},{scale})"),
             (ColumnType::Decimal(None), Dialect::Postgres) => "numeric",
@@ -190,55 +211,15 @@ impl ColumnType {
 
     /// MySQL accepts only expressions as defaults for these.
     fn is_large(&self) -> bool {
-        matches!(self, ColumnType::Text | ColumnType::Binary | ColumnType::Json)
+        matches!(self, ColumnType::Text | ColumnType::Binary | ColumnType::Json | ColumnType::Array(_))
     }
-}
 
-/// What happens to a row when the one it refers to is deleted (or gets another key).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum OnDelete {
-    /// It is deleted (or changed) as well.
-    Cascade,
-    /// Its foreign key becomes NULL.
-    Nullify,
-    /// The database refuses.
-    Restrict,
-}
-
-impl OnDelete {
-    fn sql(self) -> &'static str {
+    /// The type of one value.
+    fn of_item(&mut self) -> &mut ColumnType {
         match self {
-            OnDelete::Cascade => "CASCADE",
-            OnDelete::Nullify => "SET NULL",
-            OnDelete::Restrict => "RESTRICT",
+            ColumnType::Array(item) => item.of_item(),
+            ty => ty,
         }
-    }
-}
-
-/// The other end of a foreign key.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Reference {
-    pub table: String,
-    /// `id`, or a list such as `store_id, sku`.
-    pub column: String,
-    pub on_delete: Option<OnDelete>,
-    pub on_update: Option<OnDelete>,
-}
-
-impl Reference {
-    pub fn new(table: &str, column: &str) -> Self {
-        Reference { table: table.to_string(), column: columns::tidy(column), on_delete: None, on_update: None }
-    }
-
-    pub(super) fn sql(&self, d: Dialect) -> String {
-        let columns = columns::map(&self.column, |column| d.quote_ident(column));
-        let mut sql = format!("REFERENCES {}({columns})", d.quote_ident(&self.table));
-        for (event, action) in [("DELETE", self.on_delete), ("UPDATE", self.on_update)] {
-            if let Some(action) = action {
-                sql.push_str(&format!(" ON {event} {}", action.sql()));
-            }
-        }
-        sql
     }
 }
 
@@ -262,6 +243,8 @@ pub struct ColumnDef {
     pub is_virtual: bool,
     pub collation: Option<String>,
     pub comment: Option<String>,
+    /// The expression that makes a new value from the one before, when the type changes.
+    pub using: Option<String>,
 }
 
 /// The value of a column that isn't given one.
@@ -272,16 +255,27 @@ pub enum ColumnDefault {
     Sql(String),
 }
 
+impl<T: ToValue> From<T> for ColumnDefault {
+    fn from(value: T) -> Self {
+        ColumnDefault::Value(value.to_value())
+    }
+}
+
 impl ColumnDefault {
     pub(super) fn sql(&self, d: Dialect, ty: Option<&ColumnType>) -> String {
         match self {
             ColumnDefault::Value(value) if d == Dialect::MySql && !value.is_null() && ty.is_some_and(ColumnType::is_large) => {
                 format!("({})", d.literal(value))
             }
-            ColumnDefault::Value(value) => d.literal(value),
+            ColumnDefault::Value(value) => d.literal(&fitted(value, ty, d)),
             ColumnDefault::Sql(sql) if d == Dialect::MySql && is_time_of_change(sql, ty) => sql.clone(),
             ColumnDefault::Sql(sql) => format!("({sql})"),
         }
+    }
+
+    /// NULL stands for no default, where there may have been one before.
+    pub(super) fn is_none(&self) -> bool {
+        matches!(self, ColumnDefault::Value(Value::Null))
     }
 }
 
@@ -297,16 +291,6 @@ fn is_time_of_change(sql: &str, ty: Option<&ColumnType>) -> bool {
         ["CURRENT_TIMESTAMP"] => same_precision(""),
         ["CURRENT_TIMESTAMP", digits] => same_precision(digits),
         _ => words.windows(2).any(|pair| pair == ["ON", "UPDATE"]),
-    }
-}
-
-/// A default for a column that exists already; NULL stands for none.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct AddedDefault(pub Value);
-
-impl AddedDefault {
-    pub fn sql(&self, d: Dialect) -> Option<String> {
-        (!self.0.is_null()).then(|| d.literal(&self.0))
     }
 }
 
@@ -333,6 +317,7 @@ impl ColumnDef {
             is_virtual: false,
             collation: None,
             comment: None,
+            using: None,
         }
     }
 
@@ -391,24 +376,43 @@ impl ColumnDef {
     }
 
     /// Another type than the usual one, for `t.references("product").of_type(ColumnType::Uuid)`.
-    pub fn of_type(&mut self, ty: ColumnType) -> &mut Self {
-        self.ty = ty;
+    pub fn of_type(&mut self, ty: impl Into<ColumnType>) -> &mut Self {
+        self.ty = ty.into();
+        self
+    }
+
+    /// Several of these values in one column (`array: true`), which is a `Vec` in the model:
+    /// `t.string("tags").array().not_null().default(json!([]))`. That's an array on PostgreSQL, and
+    /// JSON on SQLite and MySQL.
+    pub fn array(&mut self) -> &mut Self {
+        if !matches!(self.ty, ColumnType::Array(_)) {
+            let item = std::mem::replace(&mut self.ty, ColumnType::Json);
+            self.ty = ColumnType::Array(Box::new(item));
+        }
         self
     }
 
     /// `limit: n` for string columns.
     pub fn limit(&mut self, n: u32) -> &mut Self {
-        if let ColumnType::String(_) = self.ty {
-            self.ty = ColumnType::String(Some(n));
+        if let ty @ ColumnType::String(_) = self.ty.of_item() {
+            *ty = ColumnType::String(Some(n));
         }
         self
     }
 
     /// `precision: 10, scale: 2` for decimal columns.
     pub fn precision(&mut self, precision: u32, scale: u32) -> &mut Self {
-        if let ColumnType::Decimal(_) = self.ty {
-            self.ty = ColumnType::Decimal(Some((precision, scale)));
+        if let ty @ ColumnType::Decimal(_) = self.ty.of_item() {
+            *ty = ColumnType::Decimal(Some((precision, scale)));
         }
+        self
+    }
+
+    /// How [`change_column`](super::Schema::change_column) makes the new value from the one before,
+    /// if PostgreSQL doesn't know it: `.using("string_to_array(tags, ', ')")`. The others convert
+    /// values in their own way.
+    pub fn using(&mut self, expression: &str) -> &mut Self {
+        self.using = Some(expression.to_string());
         self
     }
 
@@ -454,6 +458,14 @@ impl ColumnDef {
     pub fn on_update(&mut self, action: OnDelete) -> &mut Self {
         if let Some(reference) = &mut self.references {
             reference.on_update = Some(action);
+        }
+        self
+    }
+
+    /// `foreign_key: { deferrable: :deferred }`
+    pub fn deferrable(&mut self, when: Deferrable) -> &mut Self {
+        if let Some(reference) = &mut self.references {
+            reference.deferrable = Some(when);
         }
         self
     }

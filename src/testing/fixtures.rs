@@ -125,7 +125,7 @@ fn identify_as(label: &str, ty: &ColumnType) -> Value {
             let digest = hex::decode(&sha256_hex(label)[..32]).unwrap_or_default();
             Value::Uuid(uuid::Builder::from_random_bytes(digest.try_into().unwrap_or_default()).into_uuid())
         }
-        ColumnType::String(_) | ColumnType::Text | ColumnType::Custom(_) => Value::Text(label.to_string()),
+        ColumnType::String(_) | ColumnType::Text | ColumnType::Enum(_) | ColumnType::Custom(_) => Value::Text(label.to_string()),
         _ => Value::Int(identify(label)),
     }
 }

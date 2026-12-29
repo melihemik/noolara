@@ -1,9 +1,12 @@
 //! Making the changes of a migration, including those that depend on what is in the database.
 
+use super::column::{ColumnDefault, ColumnType};
+use super::constraint::{ForeignKeyDef, UniqueDef};
 use super::definition::{ColumnSql, Definition};
 use super::index::{IndexDef, index_name};
+use super::literal::fitted;
 use super::schema::Op;
-use super::table::{AddedColumn, ForeignKeyDef};
+use super::table::AddedColumn;
 use crate::error::{Error, Result};
 use crate::record::BoxFuture;
 use crate::record::columns::{qualified, split};
@@ -45,14 +48,32 @@ pub(super) fn apply<'a>(db: &'a Db, op: &'a Op) -> BoxFuture<'a, Result<()>> {
                 }
                 run(db, op).await?;
             }
-            Op::RemoveForeignKey(key) if key.name.is_none() => {
-                let keys = db.foreign_keys(&key.table).await?;
-                match keys.iter().find(|k| k.column == key.column && k.to_table == key.references.table) {
-                    Some(found) => run(db, &Op::RemoveForeignKey(ForeignKeyDef::existing(&key.table, found))).await?,
-                    None => return failed(no_foreign_key(key)),
+            Op::RemoveForeignKey(key) => run(db, &Op::RemoveForeignKey(named(db, key).await?)).await?,
+            Op::ValidateForeignKey(key) if d == Dialect::Postgres => run(db, &Op::ValidateForeignKey(named(db, key).await?)).await?,
+            Op::RemoveUnique(unique) => {
+                let indexes = db.indexes(&unique.table).await?;
+                let columns: Vec<&str> = unique.columns.iter().map(String::as_str).collect();
+                let has_usual_name = unique.name == UniqueDef::new(&unique.table, &columns).name;
+                let mut known = indexes.iter().filter(|index| if d == Dialect::Postgres { index.constraint } else { index.unique });
+                let named = known.clone().find(|index| index.name == unique.name);
+                match named.or_else(|| known.find(|index| has_usual_name && index.columns == unique.columns)) {
+                    Some(found) => run(db, &Op::RemoveUnique(UniqueDef { name: found.name.clone(), ..unique.clone() })).await?,
+                    None => return failed(format!("`{}` has no unique constraint `{}`", unique.table, unique.name)),
                 }
             }
-            Op::ChangeColumn(table, _) | Op::ChangeNull(table, ..) | Op::ChangeColumnComment(table, ..) if d == Dialect::MySql => {
+            Op::ChangeDefault(table, name, from, to) if d == Dialect::Postgres && !to.is_none() => {
+                // The same list is written in one way for an array, and in another one for JSON.
+                let column = db.columns(table).await?.into_iter().find(|column| column.name == *name);
+                let ty = column.map(|column| ColumnType::from_database(&column.sql_type, d));
+                let to = match to {
+                    ColumnDefault::Value(value) => ColumnDefault::Value(fitted(value, ty.as_ref(), d).into_owned()),
+                    sql => sql.clone(),
+                };
+                run(db, &Op::ChangeDefault(table.clone(), name.clone(), from.clone(), to)).await?;
+            }
+            Op::ChangeColumn(table, _) | Op::ChangeNull(table, ..) | Op::ChangeDefault(table, ..) | Op::ChangeColumnComment(table, ..)
+                if d == Dialect::MySql =>
+            {
                 let row = db.fetch_one(&format!("SHOW CREATE TABLE {}", d.quote_ident(table)), &[]).await?;
                 let sql = row.into_values().into_iter().nth(1).unwrap_or_default().to_string();
                 let mut definition = Definition::parse(&sql, d).ok_or_else(|| Error::Migration(format!("can't read `{sql}`")))?;
@@ -63,6 +84,18 @@ pub(super) fn apply<'a>(db: &'a Db, op: &'a Op) -> BoxFuture<'a, Result<()>> {
         }
         Ok(())
     })
+}
+
+/// The foreign key with the name that it has in the database.
+async fn named(db: &Db, key: &ForeignKeyDef) -> Result<ForeignKeyDef> {
+    if key.name.is_some() {
+        return Ok(key.clone());
+    }
+    let keys = db.foreign_keys(&key.table).await?;
+    match keys.iter().find(|other| other.column == key.column && other.to_table == key.references.table) {
+        Some(found) => Ok(ForeignKeyDef::existing(&key.table, found)),
+        None => failed(no_foreign_key(key)),
+    }
 }
 
 fn no_foreign_key(key: &ForeignKeyDef) -> String {
@@ -112,7 +145,10 @@ fn change<'d>(definition: &'d mut Definition, op: &Op, d: Dialect) -> Result<&'d
         }
         Op::ChangeColumnComment(_, _, _, to) => column.set_comment(to.as_deref()),
         Op::ChangeNull(_, _, allowed) => column.set_null(*allowed),
-        Op::ChangeDefault(_, _, _, to) => column.set_default(to.sql(d)),
+        Op::ChangeDefault(_, _, _, to) => {
+            let ty = ColumnType::from_database(&column.ty, d);
+            column.set_default((!to.is_none()).then(|| to.sql(d, Some(&ty))));
+        }
         _ => {}
     }
     Ok(column)
@@ -179,7 +215,7 @@ async fn rebuild(db: &Db, op: &Op) -> Result<()> {
                 new.remove_column(&column.name);
             }
         }
-        Op::AddForeignKey(key) => new.add_foreign_key(key),
+        Op::AddForeignKey(key) => new.add_foreign_key(key)?,
         Op::RemoveForeignKey(key) => {
             if !new.remove_foreign_key(&key.column, Some(&key.references.table)) {
                 return failed(no_foreign_key(key));

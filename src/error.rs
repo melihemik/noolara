@@ -112,6 +112,10 @@ pub enum Error {
     #[error("Check constraint violated: {0}")]
     CheckViolation(String),
 
+    /// Another row excludes this one, on PostgreSQL (`ActiveRecord::ExclusionViolation`) -> 409
+    #[error("Another row is in the way: {0}")]
+    ExclusionViolation(String),
+
     /// `ActiveRecord::StaleObjectError`: someone else changed the record first -> 409
     #[error("Attempted to {0} a stale object: {1}")]
     StaleObject(&'static str, String),
@@ -187,7 +191,7 @@ impl Error {
             Error::Forbidden => 403,
             Error::MethodNotAllowed(..) => 405,
             Error::UnsupportedBrowser(_) => 406,
-            Error::RecordNotUnique(_) | Error::InvalidForeignKey(_) | Error::StaleObject(..) => 409,
+            Error::RecordNotUnique(_) | Error::ExclusionViolation(_) | Error::InvalidForeignKey(_) | Error::StaleObject(..) => 409,
             Error::TooManyRequests => 429,
             Error::Halt(r) => r.status,
             Error::AfterCommit(error) => error.status(),
@@ -249,6 +253,7 @@ impl Error {
             Error::InvalidForeignKey(_) => "invalid_foreign_key",
             Error::NotNullViolation(_) => "not_null_violation",
             Error::CheckViolation(_) => "check_violation",
+            Error::ExclusionViolation(_) => "exclusion_violation",
             Error::StaleObject(..) => "stale_object",
             Error::AfterCommit(_) => "after_commit",
             Error::StatementInvalid { .. } => "statement_invalid",
@@ -297,6 +302,7 @@ impl From<sqlx::Error> for Error {
                 ErrorKind::ForeignKeyViolation => return Error::InvalidForeignKey(message),
                 ErrorKind::NotNullViolation => return Error::NotNullViolation(message),
                 ErrorKind::CheckViolation => return Error::CheckViolation(message),
+                _ if e.code().as_deref() == Some("23P01") => return Error::ExclusionViolation(message),
                 _ => {}
             }
         }

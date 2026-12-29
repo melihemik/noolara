@@ -1,6 +1,15 @@
 //! Database connections for SQLite, PostgreSQL and MySQL: queries with `?` placeholders on
 //! every database, native column types, transactions with savepoints and after-commit hooks.
 //!
+//! # Types that only one database has
+//!
+//! PostgreSQL has types for addresses, ranges, enumerations, documents to search in, and extensions
+//! bring more. In an application they are texts, or JSON if they consist of several things, and
+//! become what the column needs: `where_eq("address", "10.0.0.7")`, or
+//! `filter("address << ?", ["10.0.0.0/8"])`. If an operator goes with several types, the statement
+//! has to say which one is meant: `filter("nights && ?::daterange", ["[2026-07-01,2026-07-08)"])`.
+//! Some of them have [types in Rust](super::value#the-types-of-fields), too.
+//!
 //! # Replicas
 //!
 //! PostgreSQL and MySQL can keep copies of a database on other servers, which follow it with a
@@ -88,6 +97,7 @@ mod introspection;
 pub(crate) mod lexer;
 mod replicas;
 mod row;
+mod statement;
 mod transaction;
 
 pub(crate) use admin::{name_of, numbered, sibling};
@@ -107,6 +117,7 @@ use crate::monitoring;
 use crate::support::{current, lock};
 use driver::{Command, Pool, Reply};
 use replicas::{Replicas, Role, is_question};
+use statement::Statement;
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Instant;
@@ -356,24 +367,21 @@ impl Db {
             true => Cow::Owned(self.encryption_or_err()?.encrypt_all(params)?),
             false => Cow::Borrowed(params),
         };
-        let (prepared, values) = match command {
-            Command::Script => (Cow::Borrowed(sql), Cow::Borrowed(params)),
-            _ => {
-                let (prepared, values) = self.dialect.prepare(sql, &encrypted)?;
-                (Cow::Owned(prepared), values)
-            }
+        let statement = match command {
+            Command::Script => Statement::script(sql),
+            _ => Statement::new(self.dialect, command, sql, &encrypted)?,
         };
         let started = Instant::now();
         let (transaction, replicas) = (self.open_transaction(), self.replicas_for(command, sql)?);
         let answer = match replicas.filter(|_| transaction.is_none()) {
-            Some(replicas) => replicas.ask(command, &prepared, &values).await,
+            Some(replicas) => replicas.ask(&statement).await,
             None => None,
         };
         let was_replica = answer.is_some();
         let result = match (answer, transaction) {
             (Some(answer), _) => answer,
-            (None, Some(transaction)) => transaction.run(command, &prepared, &values).await,
-            (None, None) => self.pool.run(command, &prepared, &values).await,
+            (None, Some(transaction)) => transaction.run(&statement).await,
+            (None, None) => self.pool.run(&statement).await,
         };
         let result = result.map_err(|e| e.in_statement(sql));
         current::count_query(started.elapsed());

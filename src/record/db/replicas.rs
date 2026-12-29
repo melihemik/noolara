@@ -1,9 +1,9 @@
 //! Copies of a database that answer questions, so that the database itself has less to do.
 
 use super::driver::{Command, Pool, PoolOptions, Reply};
+use super::statement::Statement;
 use super::{Dialect, redact_url};
 use crate::error::{Error, Result};
-use crate::record::value::Value;
 use crate::support::time::instant;
 use crate::support::{current, lock};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -80,7 +80,7 @@ impl Replicas {
     }
 
     /// Ask one of them, each in turn. `None` if there is none that can answer.
-    pub async fn ask(&self, command: Command, sql: &str, params: &[Value]) -> Option<Result<Reply>> {
+    pub async fn ask(&self, statement: &Statement<'_>) -> Option<Result<Reply>> {
         let first = self.next.fetch_add(1, Ordering::Relaxed);
         for i in 0..self.all.len() {
             let replica = &self.all[(first.wrapping_add(i)) % self.all.len()];
@@ -88,7 +88,7 @@ impl Replicas {
                 continue;
             }
             let answered = replica.state().answered;
-            let answer = replica.pool.run(command, sql, params).await;
+            let answer = replica.pool.run(statement).await;
             let mut state = replica.state();
             match answer {
                 // It only has too much to do.

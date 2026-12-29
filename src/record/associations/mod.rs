@@ -293,7 +293,12 @@ impl Target {
             columns: M::column_names,
             associations: M::associations,
             parent_links: M::parent_links,
-            cast: |column, value| M::cast(column, M::normalize_value(column, value)?, true),
+            cast: |column, value| {
+                // The texts of a query are as people write them. A list isn't: only in one that a
+                // form has sent, a blank entry means nothing.
+                let is_param = !matches!(value, Value::Json(_));
+                M::cast(column, M::normalize_value(column, value)?, is_param)
+            },
             encrypted: M::encrypted_columns,
             new_key: || M::Key::generate().map(|k| k.to_value()),
         }

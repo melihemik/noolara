@@ -1,10 +1,34 @@
-//! What databases say about the defaults of columns, as the values that migrations write.
+//! The defaults of columns: as databases want them, and as migrations write them.
 
 use super::column::{ColumnDefault, ColumnType};
 use crate::record::db::Dialect;
-use crate::record::db::lexer::{is, tokens, unquoted};
+use crate::record::db::lexer::{in_quotes, is, tokens, unquoted};
 use crate::record::value::Value;
 use rust_decimal::Decimal;
+use serde_json::Value as Json;
+use std::borrow::Cow;
+
+/// The value as it's written for a column of this type.
+pub(super) fn fitted<'v>(value: &'v Value, ty: Option<&ColumnType>, d: Dialect) -> Cow<'v, Value> {
+    match (value, ty) {
+        (Value::Json(Json::Array(items)), Some(ColumnType::Array(item))) if d == Dialect::Postgres => {
+            Cow::Owned(Value::Text(array(items, item)))
+        }
+        _ => Cow::Borrowed(value),
+    }
+}
+
+/// A list in PostgreSQL's words: `{"a","b c",NULL}`.
+fn array(items: &[Json], ty: &ColumnType) -> String {
+    let is_json = *ty == ColumnType::Json;
+    let item = |item: &Json| match item {
+        Json::Null => "NULL".to_string(),
+        Json::Array(items) if !is_json => array(items, ty),
+        Json::String(text) if !is_json => in_quotes(text),
+        other => in_quotes(&other.to_string()),
+    };
+    format!("{{{}}}", items.iter().map(item).collect::<Vec<_>>().join(","))
+}
 
 /// An expression without the parentheses around all of it.
 pub(super) fn bare(sql: &str, d: Dialect) -> &str {
@@ -117,7 +141,7 @@ fn number(sql: &str) -> Option<Value> {
 
 /// The value as someone would write it for a column of this type.
 fn typed(value: Value, ty: &ColumnType, d: Dialect) -> Value {
-    use ColumnType::{BigInt, Boolean, Decimal, Float, Integer, Json, SmallInt};
+    use ColumnType::{Array, BigInt, Boolean, Decimal, Float, Integer, Json, SmallInt};
     match (ty, value) {
         (Boolean, Value::Int(number @ (0 | 1))) => Value::Bool(number == 1),
         // MySQL puts all of them in quotes.
@@ -129,6 +153,7 @@ fn typed(value: Value, ty: &ColumnType, d: Dialect) -> Value {
             Ok(json) if !serde_json::Value::is_null(&json) => Value::Json(json),
             _ => Value::Text(text),
         },
+        (Array(_), Value::Text(text)) if text == "{}" => Value::Json(serde_json::Value::Array(Vec::new())),
         (_, value) => value,
     }
 }
@@ -169,8 +194,11 @@ mod tests {
         assert_eq!(read(&format!("'{time}'::timestamp with time zone"), ColumnType::DateTime), value(time));
         assert_eq!(read("'{\"a\": [1]}'::jsonb", ColumnType::Json), value(json!({ "a": [1] })));
         assert_eq!(read("'null'::jsonb", ColumnType::Json), value("null"));
-        assert_eq!(read("'{}'::text[]", custom("text[]")), value("{}"));
-        assert_eq!(read("'{}'::character varying[]", custom("character varying(20)[]")), value("{}"));
+        let list = |item: ColumnType| ColumnType::Array(Box::new(item));
+        assert_eq!(read("'{}'::text[]", list(ColumnType::Text)), value(json!([])));
+        assert_eq!(read("'{}'::character varying[]", list(ColumnType::String(Some(20)))), value(json!([])));
+        assert_eq!(read("'{a,\"b c\"}'::text[]", list(ColumnType::Text)), value("{a,\"b c\"}"));
+        assert_eq!(read("'{}'::mood[]", list(custom("mood"))), value(json!([])));
         assert_eq!(read("'draft'::\"Status\"", custom("\"Status\"")), value("draft"));
         let time = "2026-01-01 00:00:00";
         assert_eq!(read(&format!("'{time}'::timestamp without time zone"), custom("timestamp(3) without time zone")), value(time));
@@ -180,6 +208,19 @@ mod tests {
         }
         assert_eq!(read("(now() + '1 day'::interval)", ColumnType::DateTime), sql("now() + '1 day'::interval"));
         assert_eq!(read("'10:00:00'::time without time zone", ColumnType::Text), sql("'10:00:00'::time without time zone"));
+    }
+
+    #[test]
+    fn lists_for_arrays() {
+        let written = |value: serde_json::Value, ty: ColumnType, d: Dialect| {
+            d.literal(&fitted(&value.into(), Some(&ColumnType::Array(Box::new(ty))), d))
+        };
+        let list = || json!(["a", "it's \"b\", \\", null]);
+        assert_eq!(written(list(), ColumnType::Text, Dialect::Postgres), r#"'{"a","it''s \"b\", \\",NULL}'"#);
+        assert_eq!(written(list(), ColumnType::Text, Dialect::Sqlite), r#"'["a","it''s \"b\", \\",null]'"#);
+        assert_eq!(written(json!([[1, 2], [3, 4]]), ColumnType::Integer, Dialect::Postgres), r#"'{{"1","2"},{"3","4"}}'"#);
+        assert_eq!(written(json!([[1], "x"]), ColumnType::Json, Dialect::Postgres), r#"'{"[1]","\"x\""}'"#);
+        assert_eq!(written(json!([]), ColumnType::Uuid, Dialect::Postgres), "'{}'");
     }
 
     #[test]

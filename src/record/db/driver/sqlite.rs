@@ -43,11 +43,11 @@ fn settings(url: &str, options: &PoolOptions) -> Result<(sqlx::sqlite::SqlitePoo
     Ok((pool_options::<Sqlite>(options), connect))
 }
 
-fn query<'q>(sql: &'q str, params: &'q [Value]) -> sqlx::query::Query<'q, Sqlite, SqliteArguments<'q>> {
+fn query<'q>(statement: &'q Statement<'q>) -> sqlx::query::Query<'q, Sqlite, SqliteArguments<'q>> {
     // Prepared again each time, which takes about 15 µs: a statement that sqlx keeps doesn't notice
     // when its table gets another column, and then loses rows without a word.
-    let mut q = sqlx::query::<Sqlite>(sql).persistent(false);
-    for p in params {
+    let mut q = sqlx::query::<Sqlite>(&statement.sql).persistent(false);
+    for p in statement.values.iter() {
         q = match p {
             Value::Null => q.bind(None::<String>),
             Value::Bool(b) => q.bind(*b),

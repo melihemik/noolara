@@ -1,11 +1,13 @@
 //! The native sqlx drivers behind one dynamically typed interface.
 //!
-//! Each database module knows how to bind a [`Value`] and how to read any column of a row back
-//! into one, using the database's own types.
+//! Each database module knows how to bind a [`Value`](crate::record::Value) and how to read any
+//! column of a row back into one, using the database's own types.
 
 use super::dialect::Dialect;
 use super::row::{ExecResult, Row};
+use super::statement::Statement;
 use crate::error::Result;
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 use crate::record::value::Value;
 use std::future::Future;
 use std::pin::Pin;
@@ -17,16 +19,16 @@ macro_rules! driver {
     ($database:ty, $row:ty) => {
         /// The result is boxed on purpose: sqlx's own futures only count as `Send` as long as the
         /// compiler can see their exact lifetimes, which it can't inside a caller's `async` block.
-        pub fn run<'a, E>(executor: E, command: Command, sql: &'a str, params: &'a [Value]) -> BoxFuture<'a, Result<Reply>>
+        pub fn run<'a, E>(executor: E, statement: &'a Statement<'a>) -> BoxFuture<'a, Result<Reply>>
         where
             E: sqlx::Executor<'a, Database = $database> + 'a,
         {
             Box::pin(async move {
-                Ok(match command {
-                    Command::Execute => Reply::done(exec_result(executor.execute(query(sql, params)).await?)),
-                    Command::Script => Reply::done(exec_result(executor.execute(sqlx::raw_sql(sql)).await?)),
-                    Command::FetchAll => Reply::rows(convert(&executor.fetch_all(query(sql, params)).await?)?),
-                    Command::FetchOptional => Reply::rows(convert(executor.fetch_optional(query(sql, params)).await?.as_slice())?),
+                Ok(match statement.command {
+                    Command::Execute => Reply::done(exec_result(executor.execute(query(statement)).await?)),
+                    Command::Script => Reply::done(exec_result(executor.execute(sqlx::raw_sql(&statement.sql)).await?)),
+                    Command::FetchAll => Reply::rows(convert(&executor.fetch_all(query(statement)).await?)?),
+                    Command::FetchOptional => Reply::rows(convert(executor.fetch_optional(query(statement)).await?.as_slice())?),
                 })
             })
         }
@@ -193,12 +195,12 @@ impl Pool {
         }
     }
 
-    pub(super) fn run<'a>(&'a self, command: Command, sql: &'a str, params: &'a [Value]) -> BoxFuture<'a, Result<Reply>> {
+    pub(super) fn run<'a>(&'a self, statement: &'a Statement<'a>) -> BoxFuture<'a, Result<Reply>> {
         #[cfg(feature = "postgres")]
         if let Pool::Postgres(pool) = self {
-            return Box::pin(async move { postgres::run_prepared(&mut *pool.acquire().await?, command, sql, params, true).await });
+            return Box::pin(async move { postgres::run_prepared(&mut *pool.acquire().await?, statement, true).await });
         }
-        with_driver!(Pool, self, pool => driver::run(pool, command, sql, params))
+        with_driver!(Pool, self, pool => driver::run(pool, statement))
     }
 
     pub(super) async fn begin(&self) -> Result<Tx> {
@@ -227,13 +229,37 @@ impl Pool {
 
 #[allow(unused_variables)]
 impl Tx {
-    pub(super) fn run<'a>(&'a mut self, command: Command, sql: &'a str, params: &'a [Value]) -> BoxFuture<'a, Result<Reply>> {
+    pub(super) fn run<'a>(&'a mut self, statement: &'a Statement<'a>) -> BoxFuture<'a, Result<Reply>> {
         #[cfg(feature = "postgres")]
         if let Tx::Postgres(tx) = self {
             // The error has already ended the transaction, but the next one will work.
-            return Box::pin(postgres::run_prepared(tx, command, sql, params, false));
+            return Box::pin(postgres::run_prepared(tx, statement, false));
         }
-        with_driver!(Tx, self, tx => driver::run(&mut **tx, command, sql, params))
+        with_driver!(Tx, self, tx => driver::run(&mut **tx, statement))
+    }
+
+    /// Look at the constraints that wait for the end of the transaction.
+    pub(super) async fn check_deferred(&mut self) -> Result<()> {
+        match self {
+            #[cfg(feature = "sqlite")]
+            Tx::Sqlite(_) => {
+                // Reading all tables is only worth it if there is such a constraint.
+                let sql = "SELECT 1 FROM sqlite_master CROSS JOIN pragma_foreign_keys CROSS JOIN pragma_foreign_key_check \
+                           WHERE sql LIKE '%DEFERRABLE%' AND foreign_keys LIMIT 1";
+                let wrong = self.run(&Statement::new(Dialect::Sqlite, Command::FetchOptional, sql, &[])?).await?;
+                if !wrong.rows.is_empty() {
+                    return Err(crate::Error::InvalidForeignKey("FOREIGN KEY constraint failed".into()));
+                }
+            }
+            #[cfg(feature = "postgres")]
+            Tx::Postgres(_) => {
+                let sql = "SAVEPOINT noolara_check; SET CONSTRAINTS ALL IMMEDIATE; \
+                           ROLLBACK TO SAVEPOINT noolara_check; RELEASE SAVEPOINT noolara_check";
+                self.run(&Statement::script(sql)).await?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     pub(super) async fn commit(self) -> Result<()> {

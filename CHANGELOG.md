@@ -17,8 +17,8 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
 - **New:** a parent can be of several models: `#[derive(Polymorphic)] enum Commentable { Post(Post),
   Photo(Photo) }` for `commentable: BelongsTo<Commentable>`. It can also be destroyed with the record
   and have its fields in the same form, which makes it what Rails calls a delegated type.
-- Keys are numbers, UUIDs or texts. Columns are exact decimals, times, dates, JSON, UUIDs, lists,
-  time zones or enums of their own.
+- Keys are numbers, UUIDs or texts. Columns are exact decimals, times, dates, JSON, UUIDs, addresses,
+  time zones, enums of their own, ranges (`nights: Range<NaiveDate>`), or lists of all of them.
 - **New:** keys of several columns: `#[model(primary_key = "store_id, sku")] id: Id<(i64, String)>`.
   `Product::find(db, (3, "T-1"))` finds the record, `/products/3_T-1` is its address, and
   associations, forms, files and fixtures know such keys, too. Each table of an application for many
@@ -33,16 +33,20 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
 ### Queries and databases
 
 - Several columns can be compared together: `where_in("title, year", [("Dune", 1984), ("Dune", 2021)])`.
+- `where_has_any("tags", ["rust", "web"])` and `where_has_all` look into lists.
 - Conditions are values instead of texts: `or`, `not`, `merge`, subqueries, common table expressions,
   `where_missing`, batches, grouped calculations, bulk inserts and upserts, locks. Pages of records
   that are equal in their order never repeat or skip one.
 - The databases' own drivers are used, so that sums, decimals and times are exact everywhere.
+- **New:** all types of PostgreSQL can be read and written: enumerations, arrays, ranges, addresses,
+  composite types, and those of extensions such as `citext`, `hstore` and `vector`. A value becomes what
+  its column needs, so `where_eq("address", "10.0.0.7")` needs no cast.
 - Transactions within transactions, `after_commit`, `after_rollback`, and `Db::rehearse` for work that
   is never kept. All handles belong to a transaction that is open, not only the one it gives.
 - Several databases (`[databases.animals]`) with migrations of their own, and copies that answer
   the questions of requests that change nothing (`replicas`).
-- Errors say what is wrong: a row that isn't unique, a missing parent, a server that can't be
-  reached, and which statement it was.
+- Errors say what is wrong: a row that isn't unique or that another one excludes, a missing parent, a
+  server that can't be reached, and which statement it was.
 
 ### Migrations
 
@@ -56,6 +60,10 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
   `db:migrate` writes it, and new databases are made from it, those of tests too. Old migrations can
   be deleted. It describes all that migrations can make, and views, functions, triggers and more.
 - Comments, collations, computed columns that aren't stored, keys and foreign keys of several columns.
+- **New:** `create_enum`, `enable_extension`, arrays (`t.string("tags").array()`) and all other types of
+  PostgreSQL (`t.column("address", "inet")`), unique and exclusion constraints, constraints that are
+  checked when the transaction ends (`deferrable`), and those that are added without looking at the
+  rows of a large table (`validate(false)`). SQLite and MySQL get what comes closest.
 - New commands: `db:migrate:up`, `:down`, `:redo` and `:reset`, `db:forward`, `db:schema:dump` and
   `:load`, `db:version`, `db:abort_if_pending_migrations`. Migrations tell what they do and how long it
   takes.

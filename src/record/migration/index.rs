@@ -1,6 +1,6 @@
 //! Indexes.
 
-use super::table::limited;
+use super::constraint::limited;
 use crate::error::{Error, Result};
 use crate::record::db::lexer::{expression_length, source, tokens, unquoted};
 use crate::record::db::{Dialect, IndexInfo};
@@ -142,6 +142,9 @@ impl IndexDef {
     pub(super) fn find<'i>(&self, indexes: &'i [IndexInfo], d: Dialect) -> Result<Option<&'i IndexInfo>> {
         let columns: Vec<&str> = self.columns.iter().map(String::as_str).collect();
         let named = indexes.iter().find(|index| index.name == self.name);
+        if named.is_some_and(|index| index.constraint) {
+            return Err(Error::Migration(format!("the index `{}` belongs to a constraint of `{}`: remove that", self.name, self.table)));
+        }
         if named.is_some() || self.name != index_name(&self.table, &columns) {
             return Ok(named);
         }
@@ -150,7 +153,7 @@ impl IndexDef {
             let same = move |index: &&IndexInfo| {
                 index.columns.len() == self.columns.len() && index.columns.iter().zip(&self.columns).all(|(a, b)| same(a, b))
             };
-            indexes.iter().filter(same).collect::<Vec<_>>()
+            indexes.iter().filter(|index| !index.constraint).filter(same).collect::<Vec<_>>()
         };
         let exactly = about(true);
         match if exactly.is_empty() { about(false) } else { exactly }[..] {
@@ -273,15 +276,7 @@ mod tests {
 
     #[test]
     fn the_index_that_is_meant() {
-        let index = |name: &str, columns: &[&str]| IndexInfo {
-            name: name.into(),
-            columns: columns.iter().map(|c| c.to_string()).collect(),
-            unique: false,
-            filter: None,
-            using: None,
-            include: Vec::new(),
-            nulls_not_distinct: false,
-        };
+        let index = |name: &str, columns: &[&str]| IndexInfo::new(name.into(), false, columns.iter().map(|c| c.to_string()).collect());
         let all = [
             index("index_posts_on_title", &["title"]),
             index("by_title", &["title"]),
@@ -291,6 +286,7 @@ mod tests {
             index("a", &["user_id"]),
             index("b", &["user_id"]),
             index("last", &["seen_at DESC"]),
+            IndexInfo { constraint: true, ..index("unique_posts_on_slug", &["slug"]) },
         ];
         let find = |columns: &[&str]| {
             let found = IndexDef::new("posts", columns, false).find(&all, Dialect::Postgres);
@@ -303,7 +299,10 @@ mod tests {
         assert_eq!(find(&["LOWER(email)", "id"]).unwrap().as_deref(), Some("lower"));
         assert_eq!(find(&["email"]).unwrap(), None);
         assert!(find(&["user_id"]).unwrap_err().contains("several indexes on user_id: `a` and `b`"));
-        let named = IndexDef::new("posts", &["title"], false).name("nobody").clone();
-        assert_eq!(named.find(&all, Dialect::Postgres).unwrap(), None);
+        let named = |name: &str| IndexDef::new("posts", &["title"], false).name(name).clone();
+        assert_eq!(named("nobody").find(&all, Dialect::Postgres).unwrap(), None);
+        assert_eq!(find(&["slug"]).unwrap(), None);
+        let error = named("unique_posts_on_slug").find(&all, Dialect::Postgres).unwrap_err().to_string();
+        assert!(error.contains("`unique_posts_on_slug` belongs to a constraint of `posts`"), "{error}");
     }
 }

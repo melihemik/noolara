@@ -18,9 +18,9 @@ pub fn prepare(url: &str, options: &PoolOptions) -> Result<MySqlPool> {
     Ok(pool_options::<MySql>(options).connect_lazy_with(MySqlConnectOptions::from_str(url)?))
 }
 
-fn query<'q>(sql: &'q str, params: &'q [Value]) -> sqlx::query::Query<'q, MySql, MySqlArguments> {
-    let mut q = sqlx::query::<MySql>(sql);
-    for p in params {
+fn query<'q>(statement: &'q Statement<'q>) -> sqlx::query::Query<'q, MySql, MySqlArguments> {
+    let mut q = sqlx::query::<MySql>(&statement.sql);
+    for p in statement.values.iter() {
         q = match p {
             Value::Null => q.bind(None::<String>),
             Value::Bool(b) => q.bind(*b),

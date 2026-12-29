@@ -2,7 +2,7 @@
 
 use super::TimeExt;
 use crate::error::{Error, Result};
-use crate::record::{FromValue, ToValue, Value};
+use crate::record::{FromValue, ListItem, ToValue, Value};
 use crate::support::{current, similar};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone, Utc};
 use chrono_tz::{GapInfo, OffsetComponents, TZ_VARIANTS, Tz};
@@ -263,6 +263,7 @@ impl ToValue for Tz {
     }
 }
 
+impl ListItem for Tz {}
 impl FromValue for Tz {
     fn from_value(value: Value) -> Result<Self> {
         let name = value.as_str().filter(|name| !name.trim().is_empty());

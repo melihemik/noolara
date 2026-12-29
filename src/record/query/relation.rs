@@ -261,6 +261,23 @@ impl Relation {
         Condition::In { column: self.resolve(column), values, negated }
     }
 
+    /// Look for values in the list of a column. One that can't be in such a list isn't.
+    pub fn has(&mut self, column: &str, values: impl Iterator<Item = Value>, all: bool) -> Condition {
+        self.check_encryption(column, false);
+        let mut found = Vec::new();
+        for value in values {
+            let list = Value::Json([value.to_json()].into_iter().collect());
+            let list = self.field(column).map_or(Ok(list.clone()), |(model, name)| (model.cast)(name, list));
+            match list {
+                Ok(Value::Json(serde_json::Value::Array(items))) => found.extend(items),
+                Ok(Value::Null) => {}
+                _ if all => return Condition::Never,
+                _ => {}
+            }
+        }
+        Condition::Has { column: self.resolve(column), values: found, all }
+    }
+
     pub fn like(&mut self, column: &str, pattern: String, ignore_case: bool, negated: bool) -> Condition {
         self.check_encryption(column, false);
         Condition::Like { column: self.resolve(column), pattern, ignore_case, negated }

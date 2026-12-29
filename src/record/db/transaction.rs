@@ -5,12 +5,13 @@
 //! tasks started with `tokio::spawn` have connections of their own.
 
 use super::Db;
-use super::driver::{Command, Reply, Tx};
+use super::driver::{Reply, Tx};
+use super::statement::Statement;
 use crate::app::App;
 use crate::error::{Error, Result};
 use crate::monitoring::fault;
 use crate::record::key::LookupKey;
-use crate::record::{BoxFuture, ModelSchema, Value, boxed};
+use crate::record::{BoxFuture, ModelSchema, boxed};
 use crate::support::lock;
 use std::any::TypeId;
 use std::collections::HashMap;
@@ -101,12 +102,12 @@ impl Connection {
         }
     }
 
-    async fn run(&mut self, command: Command, sql: &str, params: &[Value]) -> Result<Reply> {
+    async fn run(&mut self, statement: &Statement<'_>) -> Result<Reply> {
         if let Some(savepoint) = self.lent.take() {
             // Its future was dropped in the middle of the work.
-            self.tx()?.run(Command::Script, &undo(&savepoint), &[]).await?;
+            self.tx()?.run(&Statement::script(undo(&savepoint))).await?;
         }
-        self.tx()?.run(command, sql, params).await
+        self.tx()?.run(statement).await
     }
 
     async fn finish(self, keep: bool) -> Result<()> {
@@ -116,8 +117,12 @@ impl Connection {
             Source::Rehearsal(mut lender) => {
                 let lender = lender.as_mut().ok_or_else(finished)?;
                 let Some(savepoint) = lender.lent.clone() else { return Ok(()) };
-                let sql = if keep { release(&savepoint) } else { undo(&savepoint) };
-                lender.tx()?.run(Command::Script, &sql, &[]).await?;
+                if keep {
+                    // Nobody will commit this, but it has to fail where a commit would.
+                    lender.tx()?.check_deferred().await?;
+                }
+                let end = if keep { release(&savepoint) } else { undo(&savepoint) };
+                lender.tx()?.run(&Statement::script(end)).await?;
                 lender.lent = None;
                 Ok(())
             }
@@ -147,7 +152,7 @@ impl Transaction {
                 let mut connection = rehearsal.connection().await?;
                 let lender = connection.as_mut().ok_or_else(finished)?;
                 let savepoint = savepoint_name();
-                lender.run(Command::Script, &format!("SAVEPOINT {savepoint}"), &[]).await?;
+                lender.run(&Statement::script(format!("SAVEPOINT {savepoint}"))).await?;
                 lender.lent = Some(savepoint);
                 Source::Rehearsal(connection)
             }
@@ -165,19 +170,19 @@ impl Transaction {
         tokio::time::timeout(Duration::from_secs(10), connection).await.map_err(too_long)
     }
 
-    pub async fn run(&self, command: Command, sql: &str, params: &[Value]) -> Result<Reply> {
+    pub async fn run(&self, statement: &Statement<'_>) -> Result<Reply> {
         let mut connection = self.connection().await?;
         let connection = connection.as_mut().ok_or_else(finished)?;
         #[cfg(feature = "postgres")]
         if self.is_rehearsal && matches!(connection.tx()?, Tx::Postgres(_)) {
             // There, a statement that fails is the end of the transaction. But nobody knows of one.
-            connection.run(Command::Script, "SAVEPOINT noolara_statement", &[]).await?;
-            let reply = connection.run(command, sql, params).await;
+            connection.run(&Statement::script("SAVEPOINT noolara_statement")).await?;
+            let reply = connection.run(statement).await;
             let done = if reply.is_err() { undo("noolara_statement") } else { release("noolara_statement") };
-            connection.run(Command::Script, &done, &[]).await?;
+            connection.run(&Statement::script(done)).await?;
             return reply;
         }
-        connection.run(command, sql, params).await
+        connection.run(statement).await
     }
 
     fn hooks(&self) -> MutexGuard<'_, Vec<Hook>> {
@@ -429,8 +434,9 @@ impl Db {
     /// ```
     ///
     /// Requests of a [`TestClient`](crate::testing::TestClient) are part of it too. Transactions
-    /// inside work as usual, and so does what is to happen after them. MySQL can't undo changes
-    /// to tables, only to rows.
+    /// inside work as usual, and so does what is to happen after them. When one ends, the constraints
+    /// that [wait](crate::record::Deferrable) for that are checked. MySQL can't undo changes to
+    /// tables, only to rows.
     ///
     /// With a database on a server, [`TestClient::build`](crate::testing::TestClient::build) does
     /// this for the whole test.

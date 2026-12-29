@@ -33,11 +33,14 @@ pub struct IndexInfo {
     pub include: Vec<String>,
     /// Whether NULL counts as a value like others (PostgreSQL).
     pub nulls_not_distinct: bool,
+    /// Whether it's a part of a constraint, and only goes with it.
+    pub constraint: bool,
 }
 
 impl IndexInfo {
-    fn new(name: String, unique: bool, columns: Vec<String>) -> Self {
-        IndexInfo { name, columns, unique, filter: None, using: None, include: Vec::new(), nulls_not_distinct: false }
+    pub(crate) fn new(name: String, unique: bool, columns: Vec<String>) -> Self {
+        let (filter, using, include) = (None, None, Vec::new());
+        IndexInfo { name, columns, unique, filter, using, include, nulls_not_distinct: false, constraint: false }
     }
 
     /// Read the statement that creates an index, which is all that SQLite and PostgreSQL say.
@@ -195,12 +198,14 @@ impl Db {
         let sql = match d {
             // Those of UNIQUE constraints have no statement.
             Dialect::Sqlite => {
-                "SELECT l.name, l.\"unique\", m.sql, (SELECT group_concat(i.name, ',') FROM pragma_index_info(l.name) i) \
+                "SELECT l.name, l.\"unique\", l.origin = 'u', m.sql, (SELECT group_concat(i.name, ',') FROM pragma_index_info(l.name) i) \
                  FROM pragma_index_list(?) l LEFT JOIN sqlite_master m ON m.type = 'index' AND m.name = l.name \
                  WHERE l.origin <> 'pk' ORDER BY l.name"
             }
             Dialect::Postgres => {
-                "SELECT ic.relname::text, i.indisunique, pg_get_indexdef(i.indexrelid), NULL::text \
+                "SELECT ic.relname::text, i.indisunique, \
+                 EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.indexrelid AND c.conrelid = i.indrelid AND c.contype <> 'f'), \
+                 pg_get_indexdef(i.indexrelid), NULL::text \
                  FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid \
                  WHERE i.indrelid = to_regclass(quote_ident(current_schema()) || '.' || quote_ident(?)) AND NOT i.indisprimary \
                  ORDER BY ic.relname"
@@ -208,10 +213,10 @@ impl Db {
             Dialect::MySql => return self.indexes_of_mysql(table).await,
         };
         let index = |row: Row| {
-            let (name, unique, sql, columns) = <(String, bool, Option<String>, Option<String>)>::from_row(row)?;
+            let (name, unique, constraint, sql, columns) = <(String, bool, bool, Option<String>, Option<String>)>::from_row(row)?;
             let columns = || columns.unwrap_or_default().split(',').filter(|c| !c.is_empty()).map(String::from).collect();
             let parsed = sql.and_then(|sql| IndexInfo::parse(name.clone(), unique, &sql, d));
-            Ok(parsed.unwrap_or_else(|| IndexInfo::new(name, unique, columns())))
+            Ok(IndexInfo { constraint, ..parsed.unwrap_or_else(|| IndexInfo::new(name, unique, columns())) })
         };
         self.fetch_all(sql, &[table.into()]).await?.into_iter().map(index).collect()
     }

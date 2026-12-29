@@ -58,6 +58,19 @@ impl Sql {
         self.push(before).name(name).push(after)
     }
 
+    /// Compare a column with a value.
+    fn comparison(&mut self, column: &str, op: &str, value: &Value) -> &mut Self {
+        if self.is_unlike_text(value) {
+            return self.push("CAST(").name(column).push(&format!(" AS JSON) {op} CAST(")).bind(value).push(" AS JSON)");
+        }
+        self.name(column).push(&format!(" {op} ")).bind(value)
+    }
+
+    /// MySQL takes a parameter for a text, which JSON is never equal to. It also has no `IN` for JSON.
+    fn is_unlike_text(&self, value: &Value) -> bool {
+        self.dialect == Dialect::MySql && matches!(value, Value::Json(_))
+    }
+
     /// A placeholder and its value.
     pub fn bind(&mut self, value: &Value) -> &mut Self {
         if value.is_null() {
@@ -346,6 +359,12 @@ pub(crate) enum Condition {
         values: Vec<Value>,
         negated: bool,
     },
+    /// The column has a list, and all of these values are in it, or at least one.
+    Has {
+        column: String,
+        values: Vec<serde_json::Value>,
+        all: bool,
+    },
     InQuery {
         column: String,
         query: Box<Relation>,
@@ -379,6 +398,7 @@ impl Condition {
             Condition::Compare { column, .. }
             | Condition::Like { column, .. }
             | Condition::In { column, .. }
+            | Condition::Has { column, .. }
             | Condition::InQuery { column, .. } => Some(column),
             _ => None,
         }
@@ -447,8 +467,41 @@ impl Condition {
         }
     }
 
+    /// Look for values in a list, which is an array or JSON.
+    fn write_has(column: &str, values: &[serde_json::Value], all: bool, sql: &mut Sql) {
+        let list = |values: &[serde_json::Value]| Value::Json(values.iter().cloned().collect());
+        let word = if all { " AND " } else { " OR " };
+        match sql.dialect {
+            _ if values.is_empty() => {
+                sql.push(if all { "1=1" } else { "1=0" });
+            }
+            Dialect::MySql => {
+                sql.push(if all { "JSON_CONTAINS(" } else { "JSON_OVERLAPS(" }).name(column).push(", ").bind(&list(values)).push(")");
+            }
+            // An index can only help with this operator, whether it's an array or JSON.
+            Dialect::Postgres if all => {
+                sql.name(column).push(" @> ").bind(&list(values));
+            }
+            Dialect::Postgres => {
+                sql.push("(").list(values.chunks(1), word, |sql, value| {
+                    sql.name(column).push(" @> ").bind(&list(value));
+                });
+                sql.push(")");
+            }
+            // There is no answer for NULL in the others.
+            Dialect::Sqlite => {
+                sql.push("CASE WHEN ").name(column).push(" IS NOT NULL THEN ").list(values, word, |sql, value| {
+                    sql.push("EXISTS (SELECT 1 FROM json_each(").name(column).push(") AS item WHERE item.value = ");
+                    sql.bind(&Value::from_json(value)).push(")");
+                });
+                sql.push(" END");
+            }
+        }
+    }
+
     fn write(&self, sql: &mut Sql) {
         match self {
+            Condition::Has { column, values, all } => Self::write_has(column, values, *all, sql),
             Condition::Compare { column, op, value } if is_list(column) => Self::write_list(column, op, value, sql),
             Condition::Compare { column, op, value: Value::Null } => {
                 match *op {
@@ -466,7 +519,7 @@ impl Condition {
                 sql.push(")");
             }
             Condition::Compare { column, op, value } => {
-                sql.name(column).push(&format!(" {op} ")).bind(value);
+                sql.comparison(column, op, value);
             }
             Condition::Like { column, pattern, ignore_case, negated } => {
                 let like = if *ignore_case { sql.dialect.ilike() } else { "LIKE" };
@@ -476,21 +529,22 @@ impl Condition {
             }
             Condition::In { column, values, negated } => {
                 // `x IN (1, NULL)` never matches NULL, and `x NOT IN (1, NULL)` matches nothing.
-                let (mut nulls, values): (Vec<&Value>, Vec<&Value>) = values.iter().partition(|v| v.is_incomplete());
-                nulls.dedup();
+                let is_single = |value: &&Value| value.is_incomplete() || sql.is_unlike_text(value);
+                let (mut singles, values): (Vec<&Value>, Vec<&Value>) = values.iter().partition(is_single);
+                singles.dedup();
                 let (op, and, not) = if *negated { ("!=", " AND ", "NOT ") } else { ("=", " OR ", "") };
-                let is_group = nulls.len() + usize::from(!values.is_empty()) > 1;
-                if nulls.is_empty() && values.is_empty() {
+                let is_group = singles.len() + usize::from(!values.is_empty()) > 1;
+                if singles.is_empty() && values.is_empty() {
                     sql.push(if *negated { "1=1" } else { "1=0" });
                 }
-                sql.push(if is_group { "(" } else { "" }).list(&nulls, and, |sql, value| {
+                sql.push(if is_group { "(" } else { "" }).list(&singles, and, |sql, value| {
                     Condition::Compare { column: column.clone(), op, value: (*value).clone() }.write(sql);
                 });
                 if !values.is_empty() {
                     let forms: Vec<Value> = values.into_iter().flat_map(|value| sql.forms(value)).collect();
                     // SQLite looks for rows only among other rows, not in a list of them.
                     let rows = if is_list(column) && sql.dialect == Dialect::Sqlite { "VALUES " } else { "" };
-                    sql.push(if nulls.is_empty() { "" } else { and });
+                    sql.push(if singles.is_empty() { "" } else { and });
                     sql.columns(column).push(&format!(" {not}IN ({rows}")).list(&forms, ", ", |sql, form| {
                         sql.values(form);
                     });

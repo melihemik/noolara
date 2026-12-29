@@ -13,6 +13,7 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::cmp::Ordering;
+use std::net::IpAddr;
 use uuid::Uuid;
 
 macro_rules! never_blank {
@@ -20,7 +21,7 @@ macro_rules! never_blank {
         impl Blank for $t { fn is_blank(&self) -> bool { false } }
     )*};
 }
-never_blank!(DateTime<Utc>, NaiveDateTime, NaiveDate, NaiveTime, Tz, Decimal, Uuid);
+never_blank!(DateTime<Utc>, NaiveDateTime, NaiveDate, NaiveTime, Tz, Decimal, Uuid, IpAddr);
 
 impl<K> Blank for Id<K> {
     fn is_blank(&self) -> bool {
@@ -140,7 +141,7 @@ macro_rules! as_text {
         impl AsText for $t { fn as_text(&self) -> Option<String> { Some(self.to_string()) } }
     )*};
 }
-as_text!(i8, i16, i32, i64, u8, u16, u32, u64, isize, usize, f32, f64, bool, char, Decimal, Uuid, NaiveDate, Tz);
+as_text!(i8, i16, i32, i64, u8, u16, u32, u64, isize, usize, f32, f64, bool, char, Decimal, Uuid, NaiveDate, Tz, IpAddr);
 
 /// Options for a `length` validation.
 #[derive(Debug, Default, Clone)]

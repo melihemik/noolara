@@ -205,6 +205,25 @@ impl<M> Query<M> {
         self.condition(|r| r.compare_list(column, values.into_iter().map(|v| v.to_value()), true))
     }
 
+    /// Rows whose [list](super::ListItem) in a column has at least one of the values.
+    ///
+    /// ```
+    /// # use noolara::record::{Dialect, Query};
+    /// let q: Query<()> = Query::table("posts").where_has_any("tags", ["rust", "web"]);
+    /// assert!(q.to_sql(Dialect::Postgres).0.ends_with(r#"WHERE ("tags" @> ? OR "tags" @> ?)"#));
+    /// assert!(q.to_sql(Dialect::MySql).0.ends_with("WHERE JSON_OVERLAPS(`tags`, ?)"));
+    /// ```
+    ///
+    /// On PostgreSQL, an [index](super::Schema::add_index) with `.using("gin")` makes this fast.
+    pub fn where_has_any<V: ToValue>(self, column: &str, values: impl IntoIterator<Item = V>) -> Self {
+        self.condition(|r| r.has(column, values.into_iter().map(|v| v.to_value()), false))
+    }
+
+    /// Rows whose list in a column has all of the values, among others.
+    pub fn where_has_all<V: ToValue>(self, column: &str, values: impl IntoIterator<Item = V>) -> Self {
+        self.condition(|r| r.has(column, values.into_iter().map(|v| v.to_value()), true))
+    }
+
     pub fn where_null(self, column: &str) -> Self {
         self.where_eq(column, Value::Null)
     }
