@@ -107,7 +107,7 @@ const FILES: [(&str, &str); 3] = [
     (
         "events/form.html",
         "{% call(f) form_with(model=event) %}{{ f.error_messages() }}{{ f.datetime_field('starts_at', min=event.announced_at) }}{{ f.date_field('starts_at') }}\
-         {{ f.time_zone_select('time_zone', priority=['Europe/Istanbul', 'Asia/Tokyo']) }}{% endcall %}",
+         {{ f.time_zone_select('time_zone', priority=['Europe/Istanbul', 'Asia/Tokyo']) }}{{ f.date_select('day', prompt=true) }}{% endcall %}",
     ),
     ("event_mailer/news.text", "It starts at {{ l(event.starts_at, '%H:%M') }} in {{ time_zone }}."),
 ];
@@ -201,6 +201,29 @@ async fn forms() {
     );
     assert_eq!(written.count(client.db()).await.unwrap(), 1, "queries take what forms do");
     assert_eq!(last.starts_at, Some(at("2026-12-24T23:30:15Z")), "scripts may say which zone they mean");
+
+    // Chosen piece by piece.
+    let create = async |day: [&str; 3]| {
+        let day = day.iter().enumerate().map(|(i, text)| (format!("event[day({}i)]", i + 1), *text));
+        let time = [("1d", "2026"), ("2d", "12"), ("3d", "24"), ("4i", "09"), ("5i", "30")];
+        let time = time.map(|(piece, text)| (format!("event[starts_at({piece})]"), text));
+        let fields: Vec<(String, &str)> = day.chain(time).chain([("event[time_zone]".to_string(), "Asia/Tokyo")]).collect();
+        client.post_form("/events", &fields.iter().map(|(name, text)| (name.as_str(), *text)).collect::<Vec<_>>()).await
+    };
+    create(["2026", "12", "9"]).await.assert_redirect();
+    create(["", "", ""]).await.assert_redirect();
+    let last: Vec<(Option<NaiveDate>, Option<DateTime<Utc>>)> =
+        Event::query().order("id DESC").limit(2).pluck(client.db(), "day, starts_at").await.unwrap();
+    let starts_at = Some(at("2026-12-24T06:30:00Z"));
+    assert_eq!(last, [(None, starts_at), (NaiveDate::from_ymd_opt(2026, 12, 9), starts_at)]);
+    for (day, chosen) in [(["2026", "2", "31"], ["2026", "February", "31"]), (["2026", "", "9"], ["2026", "Month", "9"])] {
+        let page = create(day).await.assert_status(422).assert_contains("Day is invalid");
+        for (piece, text) in ["Year", "Month", "Day"].iter().zip(chosen) {
+            let list = page.body.split(&format!("aria-label=\"Day: {piece}\">")).nth(1).unwrap().split("</select>").next().unwrap();
+            let shown = list.split(" selected>").nth(1).or(list.split('>').nth(1)).unwrap().split('<').next().unwrap();
+            assert_eq!(shown, text, "{piece} in {list}");
+        }
+    }
 
     let form = client.get("/events/new").await;
     let first = "<option value=\"Europe/Istanbul\">(GMT+03:00) Europe/Istanbul</option><option value=\"Asia/Tokyo\">(GMT+09:00) Asia/Tokyo</option>";

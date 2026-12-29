@@ -130,11 +130,10 @@ impl App {
         let level = self.log_level(&request);
         let mut problem = readable.err();
         let is_unread = self.storage().receives(&request) || self.mailboxes().receives(&request);
-        let (mut params, body) = read_params(&request, is_unread, &mut problem).await;
+        let (mut params, mut body) = read_params(&request, is_unread, &mut problem).await;
         if let Some(method) = overridden_method(&request, &body) {
             Arc::make_mut(&mut request).method = method;
         }
-        params.merge(body);
         let filters = &self.config().security.filter_parameters;
         log::log!(
             level,
@@ -145,10 +144,18 @@ impl App {
             chrono::Local::now().format("%Y-%m-%d %H:%M:%S %z")
         );
 
+        let mut of_path = Params::new();
         let (target, action) = match problem {
             Some(error) => (Target::default(), failing(error)),
-            None => self.find_action(&request, &mut params),
+            None => self.find_action(&request, &mut of_path),
         };
+        if request.is_json()
+            && let Some(name) = target.subject().filter(|name| !params.contains_key(name))
+        {
+            body.wrap(name);
+        }
+        params.merge(body);
+        params.merge(of_path);
         let c = Context::for_target(self.clone(), request, params, target);
         for (key, value) in [("request_id", c.request_id()), ("method", c.method()), ("path", c.path())] {
             current::add_context(key, value.into());
@@ -180,8 +187,8 @@ impl App {
         if is_migrating { Ok(()) } else { session }
     }
 
-    /// The action for a request, whose path may have more parameters. If there is none, an action
-    /// that fails takes its place, so that middleware sees such requests too.
+    /// The action for a request, and the parameters in its path. If there is none, an action that
+    /// fails takes its place, so that middleware sees such requests too.
     fn find_action(&self, request: &Request, params: &mut Params) -> (Target, Handler) {
         if let Some(action) = self.storage().find(request) {
             return action;

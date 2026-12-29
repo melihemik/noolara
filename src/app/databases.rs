@@ -85,7 +85,8 @@ impl Databases {
                 let settings = config.database_of(name)?;
                 let options = settings.pool_options();
                 let db = Db::connect_with(&settings.url, options.clone()).await?;
-                self.insert(name, db.with_replicas(&settings.replicas, &options)?.with_query_logging(settings.log_queries));
+                let db = db.with_replicas(&settings.replicas, &options)?.with_query_logging(settings.log_queries);
+                self.insert(name, db.with_query_tags(&config.app_name, &settings.query_tags));
             }
         }
         let with_replicas = self.all().filter(|(_, db)| db.has_replicas());

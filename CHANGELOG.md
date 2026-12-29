@@ -29,6 +29,8 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
 - `#[encrypts]` keeps a column encrypted; `#[encrypts(deterministic)]` still finds records by it.
 - `signed_id` and `find_signed` for links that expire, and global ids (`gid://blog/User/1`).
 - What a form sends and doesn't fit a field is reported with the other validation errors.
+- `Post::no_touching(..)` and `record::no_touching(..)` leave timestamps alone while something runs, and
+  `Notification::suppress(..)` doesn't save the records that others make in their callbacks.
 
 ### Queries and databases
 
@@ -45,6 +47,8 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
   is never kept. All handles belong to a transaction that is open, not only the one it gives.
 - Several databases (`[databases.animals]`) with migrations of their own, and copies that answer
   the questions of requests that change nothing (`replicas`).
+- `query_tags = ["controller", "action", "job"]` lets every statement say where it comes from, for the
+  lists of slow ones that databases have. `optimizer_hints` tells them how to find rows.
 - Errors say what is wrong: a row that isn't unique or that another one excludes, a missing parent, a
   deadlock, a lock that somebody else has, a server that can't be reached, and which statement it was.
 - A statement that the database gives up because of a deadlock is done again, unless it's part of a
@@ -79,6 +83,8 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
 - Signed and encrypted cookies that expire, sessions in cookies, in the cache or in the database, and
   rate limits that several servers share.
 - `params.slice(&["q", "order"])` and `params.except(&["page"])`.
+- JSON may leave out what it's about: `{"title": "Hi"}` for the `PostsController` means the same as
+  `{"post": {"title": "Hi"}}`.
 - `fresh_when`, ranges, streams, server-sent events, files that are compressed beforehand, content
   security policies with nonces, `allow_browser`, trusted proxies.
 - An error page for development with the lines around the mistake, and hints for misspelled settings.
@@ -91,6 +97,8 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
 - Templates know their records: `link_to(post.title, post)`, `render(posts)`, `form_with(model=post)`.
 - Forms with all kinds of fields and nested records keep what visitors have typed, even if it
   doesn't fit.
+- `f.date_select("born_on")`, `time_select` and `datetime_select` let visitors choose dates and times
+  piece by piece, in the order of their language.
 - Partials with collections, spacers, layouts and a cache, `content_for`, cached fragments,
   templates for languages and devices (`about.tr+phone.html`), helpers of the application.
 - Numbers, dates and lists in the language of the page; `sanitize` for HTML from visitors.

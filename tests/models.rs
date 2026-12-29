@@ -478,6 +478,48 @@ async fn counters_touching_and_dependents() {
     bob.destroy(&db).await.unwrap(); // Somebody was faster: no reason to fail.
 }
 
+#[tokio::test]
+async fn what_is_left_out_for_a_while() {
+    let db = blog("m_left_out").await;
+    let ada = author(&db, "Ada").await;
+    let long_ago = now() - 5.days();
+    // Whether the author was touched since the last question.
+    let was_touched = async || {
+        let was_touched = Author::query().where_gt("updated_at", long_ago + 1.days()).exists(&db).await.unwrap();
+        Author::query().update_all(&db, &[("updated_at", long_ago.into())]).await.unwrap();
+        was_touched
+    };
+    assert!(was_touched().await, "it's new");
+
+    // Nobody touches the author, but the articles are counted all the same.
+    let mut first = Author::no_touching(article(&db, &ada, "First")).await;
+    assert!(!was_touched().await);
+    noolara::record::no_touching(async {
+        first.touch(&db).await.unwrap();
+        Comment::no_touching(async { ada.clone().touch(&db).await.unwrap() }).await;
+    })
+    .await;
+    assert!(!was_touched().await);
+    Comment::no_touching(async { first.touch(&db).await.unwrap() }).await;
+    assert!(was_touched().await, "that was about others");
+    assert_eq!(Author::find(&db, 1).await.unwrap().articles_count, 1);
+
+    // Tags are neither saved nor checked, and everything else is.
+    let mut unsaved = Tag::suppress(async {
+        let mut tag = Tag::create(&db, Tag::default()).await.unwrap();
+        tag.save(&db).await.unwrap();
+        tag.save_without_validation(&db).await.unwrap();
+        first.title = "Changed".into();
+        first.tags.push(Tag { name: "rust".into(), ..Default::default() });
+        first.save(&db).await.unwrap();
+        tag
+    })
+    .await;
+    assert!(unsaved.is_new_record() && unsaved.id.is_none());
+    assert_eq!((Tag::count(&db).await.unwrap(), Article::find(&db, 1).await.unwrap().title), (0, "Changed".to_string()));
+    assert!(matches!(unsaved.save(&db).await, Err(Error::RecordInvalid(_))), "that is over");
+}
+
 #[derive(Model, Debug, Clone, Default, Serialize)]
 pub struct Category {
     pub id: Id,

@@ -392,6 +392,84 @@ async fn forms() {
     check(context! { post }, &fields).await;
 }
 
+/// `<select>` for a piece of a date or time of a post.
+fn piece(attribute: &str, id: &str, label: &str, blank: &str, choices: &[(String, String)], chosen: &str) -> String {
+    let selected = |value: &str| if value == chosen { " selected" } else { "" };
+    let options = choices.iter().map(|(value, text)| format!("<option value=\"{value}\"{}>{text}</option>", selected(value)));
+    let options: String = options.collect();
+    format!("<select name=\"post[{attribute}]\" id=\"post_{id}\" aria-label=\"{label}\">{blank}{options}</select>")
+}
+
+#[tokio::test]
+async fn dates_piece_by_piece() {
+    let numbers = |numbers: &[u32]| numbers.iter().map(|n| (n.to_string(), n.to_string())).collect::<Vec<_>>();
+    let digits = |numbers: &[u32]| numbers.iter().map(|n| (format!("{n:02}"), format!("{n:02}"))).collect::<Vec<_>>();
+    let range = |start: u32, end: u32| (start..=end).collect::<Vec<_>>();
+    let names = "January February March April May June July August September October November December";
+    let months: Vec<_> = names.split(' ').enumerate().map(|(i, name)| ((i + 1).to_string(), name.to_string())).collect();
+    let days = numbers(&range(1, 31));
+
+    // The label leads to the first of them.
+    let date = [
+        "<label for=\"post_released_on\">Released on</label>".to_string(),
+        piece("released_on(1i)", "released_on", "Released on: Year", "", &numbers(&range(2021, 2031)), "2026"),
+        "\n".into(),
+        piece("released_on(2i)", "released_on_2i", "Released on: Month", "", &months, "3"),
+        "\n".into(),
+        piece("released_on(3i)", "released_on_3i", "Released on: Day", "", &days, "1"),
+    ];
+    let hidden = |name: &str, value: &str| format!("<input type=\"hidden\" name=\"{name}\" value=\"{value}\" autocomplete=\"off\">");
+    let day = [("1d", "2026"), ("2d", "12"), ("3d", "22")];
+    let day: String = day.iter().map(|(number, value)| hidden(&format!("post[starts_at({number})]"), value)).collect();
+    let short_months: Vec<_> = months.iter().map(|(number, name)| (number.clone(), format!("{number} - {}", &name[..3]))).collect();
+    let hours: Vec<_> = [(9, "09 am"), (10, "10 am"), (11, "11 am"), (12, "12 pm"), (13, "01 pm")]
+        .map(|(n, text)| (format!("{n:02}"), text.to_string()))
+        .into();
+    let time = [
+        day,
+        piece("starts_at(4i)", "starts_at", "Starts at: Hour", "", &hours, "10"),
+        " : ".into(),
+        // It was at 10:15.
+        piece("starts_at(5i)", "starts_at_5i", "Starts at: Minute", "", &digits(&[0, 10, 15, 20, 30, 40, 50]), "15"),
+    ];
+    // Nobody has chosen anything here.
+    let prompt = |text: &str| format!("<option value=\"\">{text}</option>");
+    let month = [
+        hidden("from(3d)", "1"),
+        piece("from(2i)", "from", "From: Month", &prompt("Month"), &short_months, ""),
+        "/".into(),
+        piece("from(1i)", "from_1i", "From: Year", &prompt("Which?"), &numbers(&[2027, 2026, 2025]), ""),
+    ];
+    let month = month.concat().replace("post[from(2i)]", "from(2i)").replace("post[from(1i)]", "from(1i)").replace("post_from", "from");
+    let cases = [
+        ("{{ f.label('released_on') }}{{ f.date_select('released_on') }}", date.concat()),
+        ("{{ f.time_select('starts_at', start_hour=9, end_hour=13, minute_step=10, ampm=true) }}", time.concat()),
+        (
+            "{{ date_select_tag('from', none, order=['month', 'year'], start_year=2027, end_year=2025, use_short_month=true, \
+             add_month_numbers=true, date_separator='/', prompt={'month': 'Month', 'year': 'Which?'}) }}",
+            month,
+        ),
+    ];
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(source, html)| (*source, html.as_str())).collect();
+    let mut post = self::post();
+    post.starts_at = Some("2026-12-22T10:15:00Z".parse().unwrap());
+    check_fields(context! { post }, &cases).await;
+
+    // Today, if there is no empty choice. What isn't among the choices is added, or saving the
+    // form would change it.
+    let shown = render("{{ datetime_select_tag('t', none, include_seconds=true) }}", context! {}).await;
+    let chosen: Vec<&str> = shown.split(" selected>").skip(1).map(|rest| rest.split('<').next().unwrap()).collect();
+    let now = Utc::now();
+    assert_eq!((chosen.len(), chosen[0]), (6, now.format("%Y").to_string().as_str()), "{shown}");
+    assert!(shown.contains("</select> — <select name=\"t(4i)\"") && !shown.contains("hidden"), "{shown}");
+    let shown =
+        render("{{ date_select_tag('t', '1994-05-31', start_year=2020, end_year=2021, class='c', required=true) }}", context! {}).await;
+    let years = "<option value=\"1994\" selected>1994</option><option value=\"2020\">2020</option><option value=\"2021\">2021</option>";
+    assert!(shown.contains(years) && shown.matches(" class=\"c\" required").count() == 3, "{shown}");
+    let shown = render("{{ time_select_tag('t', '10:30', ignore_date=true) }}", context! {}).await;
+    assert!(shown.starts_with("<select name=\"t(4i)\"") && shown.contains("<option value=\"30\" selected>"), "{shown}");
+}
+
 /// Fields of `post` by themselves. The variable `f` is there for all of them.
 async fn check_fields(page: Data, cases: &[(&str, &str)]) {
     let mut cases: Vec<(String, &str)> = cases.iter().map(|(source, html)| (source.to_string(), *html)).collect();

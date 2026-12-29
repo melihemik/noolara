@@ -226,6 +226,10 @@ pub(crate) fn context() -> Map<String, Value> {
     with(|c| c.surroundings.context.clone()).unwrap_or_default()
 }
 
+pub(crate) fn from_context(key: &str) -> Option<Value> {
+    with(|c| c.surroundings.context.get(key).cloned()).flatten()
+}
+
 pub(crate) fn set_reported(error: &Error) {
     with(|c| c.reported = Some(error.to_string()));
 }

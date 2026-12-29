@@ -157,6 +157,7 @@ async fn forms() {
           <input name="amount" type="number" step="any" aria-label="Amount">
           <label>Day <input name="day" type="date"></label>
           <label>Time <input name="time" type="datetime-local"></label>
+          <label for="born_on">Born on</label> {{ date_select_tag("born_on", prompt=true, start_year=1990, end_year=2000) }}
           <label>Color <input name="color" type="color"></label>
           <label>Category <select name="category"><option value="">None</option><option value="r">Rust</option><option>Ruby</option></select></label>
           <label>Tags <select name="tags[]" multiple><option>a</option><option selected>b</option><option>c</option></select></label>
@@ -179,6 +180,10 @@ async fn forms() {
     page.fill_in("Amount", "1.5").await;
     page.fill_in("Day", "2026-12-31").await;
     page.fill_in("Time", "2026-12-31T23:59").await;
+    // The label leads to the first of the three.
+    for (field, choice) in [("Born on", "1994"), ("Born on: Month", "May"), ("Born on: Day", "31")] {
+        page.select(field, choice).await;
+    }
     page.fill_in("Color", "#ff8800").await;
     page.select("Category", "Rust").await;
     page.select("Tags", "c").await;
@@ -196,7 +201,7 @@ async fn forms() {
     let sent: Value = serde_json::from_str(&page.within("[role=status]").text().await).unwrap();
     let expected = json!({
         "title": "Hello wörld", "text": "One\r\nTwo", "email": "ada@example.com", "amount": "1.5", "day": "2026-12-31",
-        "time": "2026-12-31T23:59", "color": "#ff8800", "category": "r", "tags": ["c"], "published": "1", "size": "l",
+        "time": "2026-12-31T23:59", "born_on": "1994-05-31", "color": "#ff8800", "category": "r", "tags": ["c"], "published": "1", "size": "l",
         "picture": "new.html", "notes": ["new.html", "application.html"],
     });
     assert_eq!(sent, expected);

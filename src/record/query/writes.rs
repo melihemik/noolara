@@ -222,6 +222,10 @@ impl<M: Model> Query<M> {
             if record.is_new_record() || record.has_changes() {
                 record.save(&tx).await?;
             }
+            // Somebody has suppressed it.
+            if record.is_new_record() {
+                return Ok(());
+            }
             link(&tx, owner, &record.id_value()).await
         })
         .await

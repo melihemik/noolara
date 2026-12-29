@@ -8,6 +8,7 @@ use noolara::config::{Config, Environment};
 use noolara::jobs::Retry;
 use noolara::monitoring::{self, ErrorReport, Event, Severity};
 use noolara::prelude::*;
+use noolara::record::Dialect;
 use noolara::storage::{Memory, PurgeJob};
 use noolara::support::current;
 use noolara::testing::TestClient;
@@ -89,6 +90,17 @@ impl PostsController {
         c.app().mailer().deliver(Mail::new().to("ada@example.com").from("blog@example.com").subject(&post.title).text("Look")).await?;
         c.app().cable().broadcast("posts", &post).await?;
         Ok(c.redirect_to("/posts"))
+    }
+
+    /// What the database sees of this statement.
+    async fn statement(c: Context) -> Result<Response> {
+        let db = c.db()?;
+        let sql = match db.dialect() {
+            Dialect::Postgres => "SELECT current_query()",
+            Dialect::MySql => "SELECT info FROM information_schema.processlist WHERE id = CONNECTION_ID()",
+            Dialect::Sqlite => "SELECT 'SQLite does not tell'",
+        };
+        Ok(Response::text(db.scalar::<String>(sql, &[]).await?))
     }
 
     async fn limited(c: Context) -> Result<Response> {
@@ -598,6 +610,33 @@ async fn what_belongs_to_a_request() {
     assert_eq!(events.iter().map(|event| event.context.clone()).collect::<Vec<_>>(), [json!({ "order": 7 }), json!({ "order": 7 })]);
     let (_, events) = site.capture_events("shop", async { monitoring::notify("sent.shop", ()) }).await;
     assert_eq!(events[0].context, json!({}));
+}
+
+#[tokio::test]
+async fn statements_say_where_they_come_from() {
+    let mut config = Config::defaults(Environment::Test);
+    config.app_name = "Blog".into();
+    config.database.url = support::database("monitoring_query_tags").await.url().to_string();
+    config.database.query_tags = ["application", "controller", "action", "visitor", "tenant"].map(String::from).into();
+    let app = Application::with_config(config).routes(|r| {
+        r.controller::<PostsController>(|r| {
+            r.get("/statement", PostsController::statement);
+        });
+    });
+    let client = TestClient::new(app.build().await.unwrap());
+    let (page, events) = client.capture_events("sql.record", client.get("/statement?visitor=Ada%20*/")).await;
+    let tags = " /*application='Blog',controller='posts',action='statement',visitor='Ada%20%2A%2F'*/";
+    let page = page.assert_ok();
+    assert!(page.body.ends_with(if support::is_server() { tags } else { "tell" }), "{}", page.body);
+    // Everybody else knows it anyway.
+    let sql = one(&events, "sql.record").payload["sql"].to_string();
+    assert!(sql.starts_with("\"SELECT ") && !sql.contains("Blog"), "{sql}");
+
+    // Nothing comes after a semicolon, and scripts are left alone.
+    let db = client.db();
+    assert_eq!(db.scalar::<i64>("SELECT 1;", &[]).await.unwrap(), 1);
+    db.execute_batch("CREATE TABLE a (b INTEGER); INSERT INTO a (b) VALUES (7);").await.unwrap();
+    assert_eq!(db.scalar::<i64>("SELECT b FROM a -- there is one\n", &[]).await.unwrap(), 7);
 }
 
 #[tokio::test]

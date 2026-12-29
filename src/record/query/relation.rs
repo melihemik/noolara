@@ -43,6 +43,7 @@ pub(crate) struct Relation {
     pub limit: Option<u64>,
     pub offset: Option<u64>,
     pub lock: Option<String>,
+    pub hints: Vec<String>,
     pub comments: Vec<String>,
     /// Associations to load with the records.
     pub includes: Vec<String>,
@@ -76,6 +77,7 @@ impl Relation {
             limit: None,
             offset: None,
             lock: None,
+            hints: Vec::new(),
             comments: Vec::new(),
             includes: Vec::new(),
             owner: None,
@@ -396,6 +398,7 @@ impl Relation {
         self.limit = other.limit.or(self.limit);
         self.offset = other.offset.or(self.offset);
         self.lock = other.lock.or(self.lock.take());
+        self.hints.extend(other.hints);
         self.comments.extend(other.comments);
         if self.table == other.table {
             self.select.extend(other.select);
@@ -419,7 +422,13 @@ impl Relation {
 
     pub fn write_select(&self, sql: &mut Sql) {
         self.write_with(sql);
-        sql.push(if self.distinct { "SELECT DISTINCT " } else { "SELECT " });
+        sql.push("SELECT ");
+        if !self.hints.is_empty() {
+            sql.push("/*+ ").push(&in_comment(&self.hints.join(" "))).push(" */ ");
+        }
+        if self.distinct {
+            sql.push("DISTINCT ");
+        }
         if self.select.is_empty() {
             sql.name(&self.table).push(".*");
         } else {
@@ -440,7 +449,7 @@ impl Relation {
             sql.push(" ").push(lock);
         }
         for comment in &self.comments {
-            sql.push(" /* ").push(&comment.replace("*/", "").replace("/*", "").replace('?', "??")).push(" */");
+            sql.push(" /* ").push(&in_comment(comment)).push(" */");
         }
     }
 
@@ -532,6 +541,7 @@ impl Relation {
         let limited = keys.limit.is_some() || keys.offset.is_some();
         keys.select = self.primary_key_expressions();
         keys.comments.clear();
+        keys.hints.clear();
         keys.lock = None;
         if !limited {
             keys.order.clear();
@@ -663,6 +673,11 @@ impl Relation {
         }
         unreachable!("the aliased join is always added")
     }
+}
+
+/// Text that can neither end the comment that it's in nor begin another one.
+fn in_comment(text: &str) -> String {
+    text.replace("*/", "* /").replace("/*", "/ *")
 }
 
 /// One side of a join: the name its table goes by, and its model.

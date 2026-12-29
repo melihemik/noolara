@@ -69,6 +69,13 @@ pub struct DatabaseConfig {
     /// Seconds after which an idle connection is closed (0 keeps them open).
     pub idle_timeout: u64,
     pub log_queries: bool,
+    /// What every statement says in a comment about where it comes from, for the lists of slow or
+    /// current ones that databases have: `["application", "controller", "action", "job"]`.
+    ///
+    /// Apart from the name of the application, this is what is known about the current request or
+    /// job. [`monitoring::set_context`](crate::monitoring::set_context) can add more. It shouldn't be
+    /// different for each request, though: the database would have to plan every statement anew.
+    pub query_tags: Vec<String>,
     /// Copies of the database that answer questions, see [replicas](crate::record::db#replicas).
     pub replicas: Vec<String>,
     /// For so many seconds after a change, the same browser doesn't ask them.
@@ -83,6 +90,7 @@ impl Default for DatabaseConfig {
             checkout_timeout: 5,
             idle_timeout: 300,
             log_queries: false,
+            query_tags: Vec::new(),
             replicas: Vec::new(),
             replica_delay: 2.0,
         }

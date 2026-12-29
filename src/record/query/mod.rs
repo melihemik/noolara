@@ -475,6 +475,11 @@ impl<M> Query<M> {
         })
     }
 
+    /// Replace the columns to group by.
+    pub fn regroup(self, columns: &str) -> Self {
+        self.unscope(Clause::Group).group(columns)
+    }
+
     /// `.group("user_id").having("COUNT(*) > ?", [5])`
     pub fn having(self, sql: &str, params: impl IntoValues) -> Self {
         self.edit(|r| r.having.push(Condition::Raw(sql.to_string(), params.into_values())))
@@ -614,9 +619,17 @@ impl<M> Query<M> {
         })
     }
 
-    /// Add a comment to the statement, to recognize it in the database's logs.
+    /// Add a comment to the statement, to recognize it in the database's logs. The setting
+    /// `database.query_tags` says something about every statement.
     pub fn annotate(self, comment: &str) -> Self {
         self.edit(|r| r.comments.push(comment.to_string()))
+    }
+
+    /// Tell the database how to find the rows, or how long that may take:
+    /// `.optimizer_hints("MAX_EXECUTION_TIME(5000) NO_INDEX_MERGE(posts)")`. MySQL listens to them,
+    /// and PostgreSQL does with the extension `pg_hint_plan`.
+    pub fn optimizer_hints(self, hints: &str) -> Self {
+        self.edit(|r| r.hints.push(hints.to_string()))
     }
 }
 
@@ -716,7 +729,11 @@ mod tests {
             tail(posts().in_order_of("s", ["x", "y"])),
             r#"WHERE "s" IN (?, ?) ORDER BY CASE "s" WHEN ? THEN 0 WHEN ? THEN 1 ELSE 2 END ASC"#
         );
-        assert_eq!(tail(posts().annotate("why? */ DROP TABLE posts")), "/* why??  DROP TABLE posts */");
+        assert_eq!(tail(posts().annotate("why? */ DROP TABLE posts")), "/* why? * / DROP TABLE posts */");
+        assert_eq!(tail(posts().annotate("**// DROP TABLE posts").annotate("/*/")), "/* ** // DROP TABLE posts */ /* / * / */");
+        let hinted = posts().distinct().optimizer_hints("SeqScan(posts)").optimizer_hints("*/ Parallel(posts 4)");
+        assert_eq!(sql(hinted), r#"SELECT /*+ SeqScan(posts) * / Parallel(posts 4) */ DISTINCT "posts".* FROM "posts""#);
         assert_eq!(sql(posts().select("id").select("title")), r#"SELECT "id", "title" FROM "posts""#);
+        assert_eq!(tail(posts().group("a, b").regroup("c")), r#"GROUP BY "c""#);
     }
 }

@@ -7,6 +7,7 @@ use crate::http::{Browsers, CookieOptions, Format, Params, Request, SetCookie, U
 use crate::monitoring::{self, fault};
 use crate::record::{Db, FromValue, Model};
 use crate::routing::{PathArgs, Route};
+use crate::support::StringExt;
 use crate::support::current::{self, Region};
 use crate::support::lock;
 use crate::support::time::{self, Tz};
@@ -66,6 +67,14 @@ pub(crate) struct Target {
     pub route_name: Option<String>,
     pub layout: Layout,
     pub skip_csrf: bool,
+}
+
+impl Target {
+    /// What the controller is about: `post` for `posts` and for `admin/posts`.
+    pub fn subject(&self) -> Option<String> {
+        let name = self.controller.rsplit('/').next().filter(|name| !matches!(*name, "" | "-"))?;
+        Some(name.singularize())
+    }
 }
 
 impl From<&Route> for Target {

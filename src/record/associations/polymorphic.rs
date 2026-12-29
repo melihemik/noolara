@@ -9,6 +9,7 @@ use crate::http::Param;
 use crate::record::BoxFuture;
 use crate::record::db::Db;
 use crate::record::errors::Errors;
+use crate::record::exceptions::is_touched;
 use crate::record::key::Presence;
 use crate::record::model::Model;
 use crate::record::persistence::{self, Record, cache_key, changed_at};
@@ -287,7 +288,7 @@ fn add_to_counter<'a, T: Model>(db: &'a Db, key: Value, column: &'a str, by: i64
 
 fn touch<'a, T: Model>(db: &'a Db, key: Value, column: &'a str, trail: &'a Trail<'a>) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
-        if trail.has::<T>(&key) {
+        if trail.has::<T>(&key) || !is_touched::<T>() {
             return Ok(());
         }
         // Loaded, because touching it goes on to its own parents.

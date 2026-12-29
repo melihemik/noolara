@@ -34,12 +34,14 @@
 
 mod calendar;
 mod clock;
+mod pieces;
 mod zone;
 
 pub use calendar::*;
 pub use chrono_tz::Tz;
 pub use clock::now;
 pub(crate) use clock::{Clock, instant};
+pub(crate) use pieces::{PIECES, Pieces};
 pub use zone::*;
 
 use super::current;

@@ -20,6 +20,7 @@
 use super::super::engine::RenderState;
 use super::super::tags::{Attributes, block, element, error, hidden_input, html_of, is_nothing, safe, text_of, void_element};
 use super::super::value::{Struct, Unloaded};
+use super::date_selects::{date_selects, pieces_of};
 use super::dates::Moment;
 use super::options::{self, Choices, collection, pluck};
 use super::urls::{direct_uploads_url, file_url_template, url_of};
@@ -114,6 +115,13 @@ pub(super) fn register(env: &mut Environment<'static>) {
         let choices = Choices::of(state, choices.as_ref(), &kwargs)?;
         select(state, name.trim_end_matches("[]"), &id_for(&name), choices, &Value::UNDEFINED, &kwargs).map(safe)
     });
+    for helper in ["date_select", "time_select", "datetime_select"] {
+        let pieces = pieces_of(helper).unwrap_or_default();
+        env.add_function(format!("{helper}_tag"), move |state: &State, name: String, value: Option<Value>, kwargs: Kwargs| {
+            let (id, about) = (id_for(&name), humanize(&name));
+            date_selects(state, pieces.clone(), (&name, &id, &about), &value.unwrap_or_default(), &kwargs).map(safe)
+        });
+    }
     env.add_function("label_tag", |state: &State, args: Rest<Value>| -> Result<Value, Error> {
         let (name, text, kwargs): (String, Option<Value>, Kwargs) = from_args(&args)?;
         let content = block(state, &kwargs, &[])?.or(text.as_ref().map(html_of)).unwrap_or_else(|| escape_html(&humanize(&name)));
@@ -727,6 +735,12 @@ impl Object for FormBuilder {
         if let Some((_, kind)) = INPUTS.iter().find(|(name, _)| *name == method) {
             return self.input(page, kind, args);
         }
+        if let Some(pieces) = pieces_of(method) {
+            let (attribute, kwargs): (String, Kwargs) = from_args(args)?;
+            let (name, id, about) = (self.name(&attribute), self.id(&attribute), self.text_for(page, "label", &attribute));
+            let html = date_selects(state, pieces, (&name, &id, &about), &self.value(&attribute)?, &kwargs)?;
+            return Ok(self.mark(page, &attribute, html));
+        }
         match method {
             "start" | "open" => Ok(safe(self.form.start())),
             "end" | "close" => Ok(safe("</form>")),
@@ -980,7 +994,7 @@ fn button_of(kind: &str, name: &str, id: &str, value: &Value, is_checked: bool, 
 /// What a `<select>` uses itself. `disabled` can be a list of choices.
 const SELECT_OPTIONS: [&str; 8] = ["prompt", "include_blank", "include_hidden", "selected", "disabled", "multiple", "start", "priority"];
 
-fn select(state: &State, name: &str, id: &str, choices: Choices, value: &Value, kwargs: &Kwargs) -> Result<String, Error> {
+pub(super) fn select(state: &State, name: &str, id: &str, choices: Choices, value: &Value, kwargs: &Kwargs) -> Result<String, Error> {
     let is_multiple = kwargs.get::<Option<bool>>("multiple")?.unwrap_or_default();
     let selected = kwargs.get::<Option<Value>>("selected")?.unwrap_or_else(|| value.clone());
     let disabled: Option<Value> = kwargs.get("disabled")?;

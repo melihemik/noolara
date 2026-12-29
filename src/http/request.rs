@@ -168,7 +168,7 @@ impl Request {
         content_type.starts_with("application/x-www-form-urlencoded") || content_type.starts_with("multipart/form-data")
     }
 
-    fn is_json(&self) -> bool {
+    pub(crate) fn is_json(&self) -> bool {
         Format::from_mime(self.content_type()) == Some(Format::Json)
     }
 
@@ -278,7 +278,7 @@ impl Request {
             params.insert_nested(&file.field, file.describe(files.len()));
             files.push(file);
         }
-        Ok(params.with_files(files))
+        Ok(params.with_joined_dates().with_files(files))
     }
 }
 

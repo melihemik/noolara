@@ -27,7 +27,7 @@
 //! | --- | --- |
 //! | Pages | `render`, `content_for`, `provide`, `has_content_for`, `cache`, `cache_if`, `cycle`, `debug` |
 //! | Links | `post_path(post)`, `post_url(post)`, `url_for`, `link_to`, `link_to_if`, `link_to_unless`, `link_to_unless_current`, `button_to`, `mail_to`, `phone_to`, `sms_to`, `current_page`, `back_url` |
-//! | Forms | `form_with`, `fields`, `fields_for`, `options_for_select`, `text_field_tag` and the like |
+//! | Forms | `form_with`, `fields`, `fields_for`, `options_for_select`, `text_field_tag`, `date_select_tag` and the like |
 //! | Tags | `tag.div("...", class="...")`, `class_names`, `dom_id`, `dom_class` |
 //! | Assets | `stylesheet_link_tag`, `javascript_importmap_tags`, `javascript_include_tag`, `javascript_tag`, `image_tag`, `picture_tag`, `video_tag`, `audio_tag`, `favicon_link_tag`, `preload_link_tag`, `auto_discovery_link_tag`, `asset_path`, `asset_url` |
 //! | Text | `truncate`, `truncate_words`, `simple_format`, `highlight`, `excerpt`, `word_wrap`, `sanitize`, `strip_tags`, `strip_links`, `to_sentence`, `pluralize`, `safe_join`, `escape_once`, `forceescape` |
@@ -42,6 +42,34 @@
 //!
 //! Times are shown, and expected in forms, as [the clocks of the reader](crate::support::time#time-zones)
 //! have them.
+//!
+//! # Dates and times, piece by piece
+//!
+//! `f.date_field("starts_on")` leaves it to the browser how to choose a date. That's fine for next
+//! week, and tedious for the day that somebody was born. `date_select`, `time_select` and
+//! `datetime_select` have a list for each piece, in the order and with the months of the language:
+//!
+//! ```text
+//! {{ f.label("born_on") }}
+//! {{ f.date_select("born_on", start_year=2026, end_year=1900, prompt=true) }}
+//! {{ f.time_select("opens_at", minute_step=15) }}
+//! {{ date_select_tag("from", params.from, order=["month", "year"]) }}
+//! ```
+//!
+//! | Argument | |
+//! | --- | --- |
+//! | `start_year`, `end_year` | five years before and after the one that is chosen, or this one |
+//! | `order` | other than usual, or without a piece: of a month, it's the first day then |
+//! | `include_blank`, `prompt` | an empty choice in each list, with a text of your own for all or for some: `{"day": "Day?"}` |
+//! | `default` | what is chosen if there is no date yet; it's now if there is no empty choice |
+//! | `use_month_numbers`, `add_month_numbers`, `use_short_month` | `12`, `12 - December` or `Dec` |
+//! | `start_hour`, `end_hour`, `ampm`, `minute_step`, `include_seconds` | which times there are |
+//! | `ignore_date` | `time_select` keeps the date of a time, or takes today's, unless this is `true` |
+//! | `date_separator`, `time_separator`, `datetime_separator` | what is between the lists |
+//!
+//! All others are attributes of each `<select>`. The controller gets a date like any other,
+//! `born_on` with `1994-05-31`, so there is nothing to put together. The 31st of February is a
+//! validation error, and still chosen when the form is shown again.
 //!
 //! # Variables
 //!

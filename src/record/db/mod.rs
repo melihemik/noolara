@@ -98,6 +98,7 @@ pub(crate) mod lexer;
 mod replicas;
 mod row;
 mod statement;
+mod tags;
 mod transaction;
 
 pub(crate) use admin::{name_of, numbered, sibling};
@@ -121,6 +122,7 @@ use statement::Statement;
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Instant;
+use tags::Tags;
 use transaction::Transaction;
 
 /// A database handle: a connection pool, or a transaction when obtained through
@@ -135,6 +137,7 @@ pub struct Db {
     dialect: Dialect,
     url: Arc<str>,
     log_queries: bool,
+    tags: Option<Arc<Tags>>,
     /// Whether nobody hears about its statements.
     is_quiet: bool,
     owner: Arc<Mutex<Owner>>,
@@ -212,6 +215,7 @@ impl Db {
             dialect,
             url: url.into(),
             log_queries: false,
+            tags: None,
             is_quiet: false,
             owner: Arc::default(),
         })
@@ -259,6 +263,12 @@ impl Db {
     /// Log every statement at `debug` level (`log_queries = true` in config).
     pub fn with_query_logging(mut self, enabled: bool) -> Self {
         self.log_queries = enabled;
+        self
+    }
+
+    /// Let every statement say in a comment where it comes from (`database.query_tags` in config).
+    pub fn with_query_tags(mut self, application: &str, names: &[String]) -> Self {
+        self.tags = (!names.is_empty()).then(|| Arc::new(Tags::new(application, names)));
         self
     }
 
@@ -310,7 +320,7 @@ impl Db {
         self.pool.stats()
     }
 
-    /// Close the pool.
+    /// Close all connections, as soon as those that are in use are given back.
     pub async fn close(&self) {
         self.pool.close().await;
         if let Some(replicas) = &self.replicas {
@@ -367,10 +377,15 @@ impl Db {
             true => Cow::Owned(self.encryption_or_err()?.encrypt_all(params)?),
             false => Cow::Borrowed(params),
         };
-        let statement = match command {
+        let mut statement = match command {
             Command::Script => Statement::script(sql),
             _ => Statement::new(self.dialect, command, sql, &encrypted)?,
         };
+        // MySQL takes what comes after a semicolon for another statement.
+        let has_room = command != Command::Script && !sql.trim_end().ends_with(';');
+        if let Some(comment) = self.tags.as_ref().filter(|_| has_room).and_then(|tags| tags.comment()) {
+            statement.sql.to_mut().push_str(&comment);
+        }
         let started = Instant::now();
         let (transaction, replicas) = (self.open_transaction(), self.replicas_for(command, sql)?);
         let answer = match replicas.filter(|_| transaction.is_none()) {

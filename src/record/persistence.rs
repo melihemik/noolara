@@ -7,6 +7,7 @@ use super::db::{Db, RecordEvent, Row};
 use super::dirty::{self, LOCK_VERSION, overwrite};
 use super::encryption::conceal;
 use super::errors::Errors;
+use super::exceptions;
 use super::global_id::GlobalId;
 use super::insert::{Conflict, insert, insert_all};
 use super::key::{Change, IntoKey, Presence, saved_key};
@@ -114,9 +115,11 @@ pub trait Record: Model {
     /// Validate and insert a new record. A key that you set yourself is kept.
     fn create(db: &Db, mut record: Self) -> impl Future<Output = Result<Self>> + Send {
         async move {
-            let validation = Validation { context: Some("create"), ..Default::default() };
-            validated(&mut record, db, validation).await?;
-            save(&mut record, db, true).await?;
+            if exceptions::is_saved::<Self>() {
+                let validation = Validation { context: Some("create"), ..Default::default() };
+                validated(&mut record, db, validation).await?;
+                save(&mut record, db, true).await?;
+            }
             Ok(record)
         }
     }
@@ -211,6 +214,9 @@ pub trait Record: Model {
     /// When saving fails, the record is what it was before.
     fn save(&mut self, db: &Db) -> impl Future<Output = Result<()>> + Send {
         async move {
+            if !exceptions::is_saved::<Self>() {
+                return Ok(());
+            }
             validated(self, db, Validation::default()).await?;
             save(self, db, dirty::is_new(self)).await
         }
@@ -219,6 +225,9 @@ pub trait Record: Model {
     /// Save with a validation context of your own (`save(context: :publish)`).
     fn save_in(&mut self, db: &Db, context: &str) -> impl Future<Output = Result<()>> + Send {
         async move {
+            if !exceptions::is_saved::<Self>() {
+                return Ok(());
+            }
             validated(self, db, Validation { context: Some(context), ..Default::default() }).await?;
             save(self, db, dirty::is_new(self)).await
         }
@@ -227,9 +236,35 @@ pub trait Record: Model {
     /// `save(validate: false)`; callbacks run as usual.
     fn save_without_validation(&mut self, db: &Db) -> impl Future<Output = Result<()>> + Send {
         async move {
+            if !exceptions::is_saved::<Self>() {
+                return Ok(());
+            }
             hash_passwords(self).await?;
             save(self, db, dirty::is_new(self)).await
         }
+    }
+
+    /// While this runs, these records aren't saved, as if there was nothing to do
+    /// (`Notification.suppress`). That's for records that others make in their callbacks:
+    ///
+    /// ```no_run
+    /// # use noolara::prelude::*;
+    /// # #[derive(Model, Clone, Default)] struct Comment { id: Id, post_id: i64 }
+    /// # #[derive(Model, Clone, Default)] struct Notification { id: Id }
+    /// # impl Model for Comment {} impl Model for Notification {}
+    /// # async fn demo(db: &Db, copies: Vec<Comment>) -> Result<()> {
+    /// // Nobody hears about comments that are only copied.
+    /// Notification::suppress(async {
+    ///     for comment in copies {
+    ///         Comment::create(db, comment).await?;
+    ///     }
+    ///     Ok(())
+    /// })
+    /// .await
+    /// # }
+    /// ```
+    fn suppress<F: Future + Send>(work: F) -> impl Future<Output = F::Output> + Send {
+        exceptions::without_saving::<Self, F>(work)
     }
 
     /// Assign request parameters and save.
@@ -310,6 +345,13 @@ pub trait Record: Model {
     /// Set further columns to the current time along with `updated_at`: `touch(:last_seen_at)`.
     fn touch_columns(&mut self, db: &Db, columns: &[&str]) -> impl Future<Output = Result<()>> + Send {
         async move { touch(self, db, columns, None).await }
+    }
+
+    /// While this runs, nobody touches these records, neither directly nor by changing what belongs
+    /// to them (`Post.no_touching`). [`record::no_touching`](super::no_touching) is about the
+    /// records of all models, and has an example.
+    fn no_touching<F: Future + Send>(work: F) -> impl Future<Output = F::Output> + Send {
+        exceptions::without_touching::<Self, F>(work)
     }
 
     /// Write the [encrypted](super::encryption) attributes that the database has again, with the
@@ -909,6 +951,9 @@ fn set_presence<M: ModelSchema>(record: &M, presence: Presence) {
 
 /// The trail are those whose change has led to this one.
 pub(crate) async fn touch<M: Model>(record: &mut M, db: &Db, columns: &[&str], trail: Option<&Trail<'_>>) -> Result<()> {
+    if !exceptions::is_touched::<M>() {
+        return Ok(());
+    }
     let row = row_of(record, "touch")?;
     if let Some(unknown) = columns.iter().find(|column| !M::column_names().contains(column)) {
         return Err(no_column::<M>(unknown));

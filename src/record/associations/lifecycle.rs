@@ -10,6 +10,7 @@ use crate::record::columns::{pairs, split};
 use crate::record::db::{Db, Row};
 use crate::record::dirty;
 use crate::record::errors::{ErrorEntry, Errors};
+use crate::record::exceptions::is_touched;
 use crate::record::key::LookupKey;
 use crate::record::model::{Model, ModelSchema};
 use crate::record::persistence::{Record, Validation, validate};
@@ -135,6 +136,9 @@ pub fn touch_child<'a, O: ModelSchema, T: Model>(
     trail: &'a Trail<'a>,
 ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
+        if !is_touched::<T>() {
+            return Ok(());
+        }
         match related::<O, T>(owner, name, scope).first(db).await? {
             Some(mut child) if !trail.has::<T>(&child.id_value()) => touch_record(db, &mut child, column, trail).await,
             _ => Ok(()),

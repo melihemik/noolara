@@ -109,7 +109,8 @@ async fn occupy(
     let config = application.config();
     let connect = async || {
         let options = PoolOptions { max_connections: 1, ..settings.pool_options() };
-        Db::connect_with(url, options).await?.with_query_logging(settings.log_queries).for_rehearsals().await
+        let db = Db::connect_with(url, options).await?.with_query_logging(settings.log_queries);
+        db.with_query_tags(&config.app_name, &settings.query_tags).for_rehearsals().await
     };
     let key = (url.to_string(), config.root.clone());
     let (tables, is_known) = places(|places| (places.ready.get(&key).cloned(), places.ready.keys().any(|(known, _)| known == url)));

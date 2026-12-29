@@ -581,10 +581,13 @@ impl FromValue for NaiveTime {
         match &value {
             Value::Time(t) => Ok(*t),
             Value::DateTime(t) => Ok(t.time()),
-            Value::Text(s) => ["%H:%M:%S%.f", "%H:%M"]
-                .iter()
-                .find_map(|f| NaiveTime::parse_from_str(s.trim(), f).ok())
-                .ok_or_else(|| type_error("NaiveTime", &value)),
+            Value::Text(s) => {
+                // Of a date with a time, only the time counts.
+                let is_date = |text: &str| NaiveDate::parse_from_str(text, "%Y-%m-%d").is_ok();
+                let clock = s.trim().split_once(['T', ' ']).filter(|(date, _)| is_date(date)).map_or(s.trim(), |(_, clock)| clock);
+                let parsed = ["%H:%M:%S%.f", "%H:%M"].iter().find_map(|format| NaiveTime::parse_from_str(clock, format).ok());
+                parsed.ok_or_else(|| type_error("NaiveTime", &value))
+            }
             _ => Err(type_error("NaiveTime", &value)),
         }
     }

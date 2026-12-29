@@ -6,8 +6,10 @@ use crate::error::{Error, Result};
 use crate::monitoring;
 use crate::record::FromValue;
 use crate::support::Blank;
+use crate::support::time::Pieces;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -156,13 +158,25 @@ impl Params {
         Params { values, files: self.files.clone() }
     }
 
-    /// Parse a URL-encoded string (`a=1&post[title]=x&tags[]=a`).
+    /// Parse a URL-encoded string (`a=1&post[title]=x&tags[]=a`). The pieces of a date, from the
+    /// helper [`date_select`](crate::view#dates-and-times-piece-by-piece), are a single parameter:
+    ///
+    /// ```
+    /// use noolara::http::Params;
+    /// let params = Params::parse_query("user[born_on(1i)]=1994&user[born_on(2i)]=5&user[born_on(3i)]=31");
+    /// assert_eq!(params.get("user[born_on]").unwrap(), "1994-05-31");
+    /// ```
     pub fn parse_query(query: &str) -> Self {
         let mut root = Value::Object(Map::new());
         for (k, v) in form_urlencoded::parse(query.as_bytes()) {
             insert_nested(&mut root, &k, Value::String(v.into_owned()));
         }
-        Params::from_value(root)
+        Params::from_value(root).with_joined_dates()
+    }
+
+    pub(super) fn with_joined_dates(mut self) -> Self {
+        join_dates(&mut self.values);
+        self
     }
 
     /// Insert a value under a (possibly nested) key like `post[title]`.
@@ -346,7 +360,22 @@ impl Params {
         self.inside(permit_map(&self.values, &rules, &self.files))
     }
 
+    /// Let JSON leave out what it's about: `{"title": "Hi"}` becomes `{"title": "Hi", "post": {"title": "Hi"}}`.
+    pub(crate) fn wrap(&mut self, name: String) {
+        if self.contains_key(&name) || self.contains_key("_json") {
+            return;
+        }
+        let Value::Object(mut all) = self.to_value() else { return };
+        all.retain(|key, _| !matches!(key.as_str(), "authenticity_token" | "_method"));
+        if !all.is_empty() {
+            self.insert(name, Value::Object(all));
+        }
+    }
+
     /// `params.expect(post: [:title, :body])` (Rails 8): require + permit in one call.
+    ///
+    /// JSON for an action of the `PostsController` may leave out that it's about a post
+    /// (`wrap_parameters`): `{"title": "Hi"}` means the same as `{"post": {"title": "Hi"}}`.
     pub fn expect<P: Into<Permit> + Clone>(&self, key: &str, keys: &[P]) -> Result<Params> {
         Ok(self.require(key)?.permit(keys))
     }
@@ -560,6 +589,31 @@ fn has_path(value: &Value, path: &[Segment]) -> bool {
     }
 }
 
+/// Make one parameter of the pieces of a date, here and further inside.
+fn join_dates(values: &mut Map<String, Value>) {
+    fn inside(value: &mut Value) {
+        match value {
+            Value::Object(values) => join_dates(values),
+            Value::Array(items) => items.iter_mut().for_each(inside),
+            _ => {}
+        }
+    }
+    values.values_mut().for_each(inside);
+    if !values.keys().any(|key| Pieces::of_param(key).is_some()) {
+        return;
+    }
+    let mut dates: BTreeMap<String, Pieces> = BTreeMap::new();
+    for (key, value) in std::mem::take(values) {
+        if let Some((name, piece, is_implied)) = Pieces::of_param(&key) {
+            let text = value_to_string(&value).unwrap_or_default();
+            dates.entry(name.to_string()).or_default().set(piece, is_implied, &text);
+        } else {
+            values.insert(key, value);
+        }
+    }
+    values.extend(dates.into_iter().map(|(name, pieces)| (name, pieces.join().into())));
+}
+
 fn insert_nested(root: &mut Value, key: &str, value: Value) {
     insert_at(root, &parse_key(key), value);
 }
@@ -638,6 +692,35 @@ mod tests {
         let list = Params::from_value(json!({"comments": [{"body": "Hi", "admin": true}, 5], "settings": {"a": {"b": 1}}, "x": [1, {}]}));
         let permitted = list.permit(&["comments[][body]", "settings{}", "x[]"]);
         assert_eq!(permitted.to_value(), json!({"comments": [{"body": "Hi"}], "settings": {"a": {"b": 1}}, "x": [1]}));
+    }
+
+    #[test]
+    fn pieces_of_dates() {
+        let p = Params::parse_query(
+            "e[on(3i)]=9&e[on(1i)]=2026&e[title]=x&e[on(2i)]=2&e[at(4i)]=10&e[at(1d)]=2026&e[at(2d)]=12&e[at(3d)]=29&e[at(5i)]=5\
+             &e[none(1i)]=&e[none(2i)]=&e[some(1i)]=2026&e[some(2i)]=&d[][on(1i)]=1&d[][on(2i)]=2&d[][on(3i)]=3&d[][on(1i)]=4&f(1i)[]=5&g(7i)=8",
+        );
+        let event = json!({"title": "x", "at": "2026-12-29T10:05", "none": "", "on": "2026-02-09", "some": "2026-"});
+        assert_eq!(p.to_value(), json!({"e": event, "d": [{"on": "01-02-03"}, {"on": "04"}], "g(7i)": "8", "f": ""}));
+        assert_eq!(p.expect("e", &["on"]).unwrap().to_value(), json!({"on": "2026-02-09"}));
+        // JSON says what it means.
+        let json = json!({"on(1i)": 2026});
+        assert_eq!(Params::from_value(json.clone()).to_value(), json);
+    }
+
+    #[test]
+    fn json_that_leaves_out_what_it_is_about() {
+        let wrapped = |value: Value| {
+            let mut params = Params::from_value(value);
+            params.wrap("post".into());
+            params.to_value()
+        };
+        assert_eq!(wrapped(json!({"title": "Hi", "a": [1]})), json!({"title": "Hi", "a": [1], "post": {"title": "Hi", "a": [1]}}));
+        for value in
+            [json!({}), json!({"title": "Hi", "post": {"title": "Yo"}}), json!({"post": null}), json!({"_json": [{"title": "Hi"}]})]
+        {
+            assert_eq!(wrapped(value.clone()), value);
+        }
     }
 
     #[test]

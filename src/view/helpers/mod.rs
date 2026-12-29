@@ -2,6 +2,7 @@
 
 mod assets;
 mod capture;
+mod date_selects;
 mod dates;
 mod form;
 mod numbers;

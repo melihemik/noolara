@@ -5,6 +5,7 @@ use noolara::controller::Event;
 use noolara::http::Browsers;
 use noolara::prelude::*;
 use noolara::testing::{TestClient, TestResponse};
+use serde_json::Value as Json;
 use std::path::Path;
 use tempfile::TempDir;
 
@@ -836,6 +837,52 @@ async fn controllers_around_controllers() {
     halted.assert_header("x-ran", "outer before, outer around, inner before, inner after, outer after");
     site.get("/inner/missing").await.assert_status(404).assert_contains("inner rescued: it");
     site.get("/inner/1").await.assert_status(403).assert_contains("outer rescued: Forbidden");
+}
+
+struct NewsController;
+impl Controller for NewsController {
+    fn controller_name() -> String {
+        "admin/posts".into()
+    }
+}
+impl NewsController {
+    async fn show(c: Context) -> noolara::Result<Response> {
+        Ok(Response::json(&c.params().to_value()))
+    }
+}
+
+#[tokio::test]
+async fn json_that_leaves_out_what_it_is_about() {
+    let routes = |r: &mut Router| {
+        r.controller::<NewsController>(|r| {
+            r.put("/posts/:id", NewsController::show);
+        });
+        r.put("/other/:id", |c: Context| async move { Ok(Response::json(&c.params().to_value())) });
+    };
+    let site = site(&[], |_| {}, routes).await;
+    let put = async |path: &str, kind: &str, body: &str| {
+        let request = Request::new("PUT", path).with_header("content-type", kind).with_body(body.to_string());
+        site.request(request).await.assert_ok().json::<Json>()
+    };
+    let json = "application/json; charset=utf-8";
+    let title = json!({ "title": "Hi", "id": 9 });
+    assert_eq!(put("/posts/1?a=b", json, &title.to_string()).await, json!({ "a": "b", "title": "Hi", "id": "1", "post": title }));
+    let api = put("/posts/1", "application/vnd.api+json", &title.to_string()).await;
+    assert_eq!(api["post"], title);
+
+    // Only if it's missing, and in JSON that has something to say.
+    for (path, kind, body, params) in [
+        ("/posts/1", json, r#"{"post": {"title": "Hi"}}"#, json!({ "post": { "title": "Hi" }, "id": "1" })),
+        ("/posts/1", json, r#"{"post": null, "a": 1}"#, json!({ "post": null, "a": 1, "id": "1" })),
+        ("/posts/1?post=x", json, r#"{"a": 1}"#, json!({ "post": "x", "a": 1, "id": "1" })),
+        ("/posts/1", json, "{}", json!({ "id": "1" })),
+        ("/posts/1", json, "[1]", json!({ "_json": [1], "id": "1" })),
+        ("/posts/1", json, r#"{"_method": "put"}"#, json!({ "_method": "put", "id": "1" })),
+        ("/posts/1", "application/x-www-form-urlencoded", "a=1", json!({ "a": "1", "id": "1" })),
+        ("/other/1", json, r#"{"a": 1}"#, json!({ "a": 1, "id": "1" })),
+    ] {
+        assert_eq!(put(path, kind, body).await, params, "{path} {body}");
+    }
 }
 
 #[tokio::test]

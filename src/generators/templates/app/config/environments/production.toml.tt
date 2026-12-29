@@ -10,6 +10,8 @@ url = "<%= urls.production %>"
 <% if database != "sqlite" %>
 # Copies of it that answer the questions of those who don't change anything.
 # replicas = ["<%= urls.production|replace("localhost", "copy.example.com") %>"]
+# In the database's list of slow statements, each of them can say where it comes from.
+# query_tags = ["controller", "action", "job"]
 <% endif %>
 
 [security]
