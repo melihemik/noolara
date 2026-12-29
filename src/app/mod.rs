@@ -97,6 +97,8 @@ pub(crate) struct AppInner {
     routes: Arc<RouteTable>,
     views: ViewEngine,
     assets: Arc<Assets>,
+    /// The files in `public`.
+    public: Root,
     translations: Arc<Translations>,
     cache: Cache,
     /// Counts for rate limits.
@@ -179,6 +181,10 @@ impl App {
 
     pub fn assets(&self) -> &Assets {
         &self.0.assets
+    }
+
+    fn public(&self) -> &Root {
+        &self.0.public
     }
 
     /// The [translations](crate::i18n) as they are now.

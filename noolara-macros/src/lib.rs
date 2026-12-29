@@ -1,4 +1,5 @@
-//! Derive macros for the noolara web framework, and `files!`.
+//! Derive macros for the noolara web framework, and those for the files of a program: `files!` and
+//! `run!`.
 
 mod associations;
 mod attachments;
@@ -217,8 +218,10 @@ pub fn derive_polymorphic(input: TokenStream) -> TokenStream {
 /// A program that is built with `--release` contains them, so nothing else has to be on the server.
 /// Others read them from the directory of the crate, and whatever you change is there at once.
 ///
+/// For an application, [`run!`] does the same.
+///
 /// Cargo doesn't know which files these are. It notices new ones with a `build.rs`, which the
-/// generator of engines writes:
+/// generators write:
 ///
 /// ```ignore
 /// fn main() {
@@ -228,8 +231,60 @@ pub fn derive_polymorphic(input: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro]
 pub fn files(input: TokenStream) -> TokenStream {
-    if !input.is_empty() {
-        return syn::Error::new(proc_macro2::Span::call_site(), "files!() takes no arguments").to_compile_error().into();
-    }
-    files::expand().unwrap_or_else(|e| e.to_compile_error()).into()
+    files::expand(input.into()).unwrap_or_else(|e| e.to_compile_error()).into()
+}
+
+/// The program of an application, like `noolara::run`. If it's built with `--release`, it contains
+/// the files of the application, and is all that has to be on a server:
+///
+/// ```ignore
+/// use std::process::ExitCode;
+///
+/// fn main() -> ExitCode {
+///     noolara::run!(blog::application)
+/// }
+/// ```
+///
+/// ```text
+/// cargo build --release
+/// scp target/release/blog example.com:
+/// ssh example.com
+/// export SECRET_KEY_BASE=...      # ./blog secret makes one up
+/// ./blog db:prepare
+/// ./blog
+/// ```
+///
+/// # What is in there
+///
+/// * templates, styles, scripts, pictures and translations: `app/views`, `app/assets`,
+///   `app/javascript`, `vendor/assets`, `vendor/javascript`, `config/locales` and
+///   `config/importmap.toml`,
+/// * everything in `public`,
+/// * the settings: `config/settings.toml` and those of all environments in `config/environments`,
+/// * the encrypted credentials. The key isn't in there. The program gets it from
+///   `NOOLARA_MASTER_KEY`, or from `config/master.key` in its directory.
+///
+/// Whoever has the program can read all of this, so passwords belong in the credentials, or in
+/// environment variables. What the application reads itself has to be there, unless it uses
+/// `include_str!`.
+///
+/// # Where it runs
+///
+/// * In the environment `production`, as long as neither `NOOLARA_ENV` nor `-e` name another one.
+/// * In the current directory, or the one that `NOOLARA_ROOT` names. `storage` and `tmp` are there,
+///   so it has to be the same one every time, also for commands: `cd /srv/blog && ./blog cleanup`.
+/// * A file in this directory takes the place of the one in the program. For example, there can be
+///   another `config/settings.toml`, `public/robots.txt` or `app/views/pages/home.html`.
+///
+/// # While you work on it
+///
+/// Without `--release`, the program reads all files from the directory of the crate, wherever you
+/// start it, and whatever you change is there at once. For release builds, Cargo notices new files
+/// with a `build.rs`, see [`files!`].
+///
+/// Large files make a large program. `noolara::run(blog::application)`, without the exclamation
+/// mark, never contains any, and needs the directory of the application on the server.
+#[proc_macro]
+pub fn run(input: TokenStream) -> TokenStream {
+    files::run(input.into()).unwrap_or_else(|e| e.to_compile_error()).into()
 }

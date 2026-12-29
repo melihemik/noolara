@@ -1,7 +1,7 @@
 //! Stylesheets, scripts and images (Propshaft's role).
 
 use super::engine::Installed;
-use super::files::{Content, Root, relative};
+use super::files::{Content, Files, Root, relative};
 use crate::config::{AssetsConfig, Config};
 use crate::security::sha256_hex;
 use crate::support::lock;
@@ -29,7 +29,7 @@ const BUILT_IN: &[(&str, &[u8])] = &[
 /// content, so that browsers can keep them.
 pub struct Assets {
     /// Those of the app come first, and those of the framework last.
-    roots: Vec<Root>,
+    files: Root,
     host: String,
     /// Whether files may change while the app runs.
     reload: bool,
@@ -38,11 +38,11 @@ pub struct Assets {
 
 impl Assets {
     pub(crate) fn new(config: &Config, engines: &[Installed]) -> Self {
-        let own = config.assets.paths.iter().map(|dir| Root::Dir(config.path(dir)));
+        let own = config.assets.paths.iter().map(|dir| config.files_in(dir));
         let usual = AssetsConfig::default().paths;
         let of_engines = engines.iter().rev().flat_map(|engine| usual.iter().map(|dir| engine.files.root(dir)));
         Assets {
-            roots: own.chain(of_engines).chain([Root::Program(BUILT_IN, String::new())]).collect(),
+            files: Root::Layers(own.chain(of_engines).chain([Files::embedded(BUILT_IN).root("")]).collect()),
             host: config.assets.host.trim_end_matches('/').to_string(),
             reload: config.views.reload,
             digests: Mutex::default(),
@@ -50,7 +50,7 @@ impl Assets {
     }
 
     /// The file of an asset: `find("application.css")`. Some are in the program itself, and not in a
-    /// file: those of the framework, and in release builds those of engines.
+    /// file: those of the framework, and in release builds often all others too.
     pub fn find(&self, name: &str) -> Option<PathBuf> {
         match self.content(name)? {
             Content::File(path) => Some(path),
@@ -59,7 +59,11 @@ impl Assets {
     }
 
     pub(crate) fn content(&self, name: &str) -> Option<Content> {
-        self.roots.iter().find_map(|root| root.find(name))
+        self.files.find(name)
+    }
+
+    pub(super) fn files(&self) -> &Root {
+        &self.files
     }
 
     /// `asset_path("application.css")`: `/assets/application.css?v=1a2b3c4d`. Paths from the root

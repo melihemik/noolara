@@ -396,17 +396,27 @@ The features of the crate are chosen in `Cargo.toml`:
 
 ## Production
 
-`noolara new` writes a `Dockerfile` and a workflow for GitHub Actions:
+`cargo build --release` puts everything into one file: the code, the templates, styles, scripts and
+translations, the settings, and what is in `public`. Copy `target/release/blog` to a server, and start
+it there:
+
+```sh
+export SECRET_KEY_BASE=...    # ./blog secret makes one up
+./blog db:prepare             # creates the database or brings it up to date
+./blog                        # listens at port 3000, in the environment production
+```
+
+A file next to the program, such as `config/settings.toml`, takes the place of the one in it. Keys are
+never in there. `noolara new` also writes a workflow for GitHub Actions and a `Dockerfile`:
 
 ```sh
 docker build -t blog .
 docker run -d -p 80:3000 -e SECRET_KEY_BASE=... -v blog_storage:/app/storage blog
 ```
 
-`noolara secret` makes up a value for `SECRET_KEY_BASE`. The server does the jobs as well, and jobs,
-live updates and the cache go through the database, so there is nothing else to run. That's also
-true for several servers, as long as they share the files, for example in S3. `GET /up` tells load
-balancers that all is well.
+The server does the jobs as well, and jobs, live updates and the cache go through the database, so
+there is nothing else to run. That's also true for several servers, as long as they share the files,
+for example in S3. `GET /up` tells load balancers that all is well.
 
 ## Working on noolara
 

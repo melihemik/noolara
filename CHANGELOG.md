@@ -202,6 +202,14 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
 - Settings can come from the encrypted credentials and from variables
   (`NOOLARA__MAILER__SMTP__PASSWORD`).
 
+### Production
+
+- **New:** `cargo build --release` makes one file that is all a server needs. With
+  `noolara::run!(blog::application)` in `src/main.rs`, a program contains its templates, styles, scripts,
+  translations and settings, and what is in `public`. Files next to it take the place of those in it.
+  Keys are never in there. `noolara::run(blog::application)` works as before.
+- Images for Docker consist of this one file.
+
 ### Upgrading from 0.2
 
 These steps were tried with the example application of 0.2 and its databases. It needed changes in 13
@@ -263,6 +271,10 @@ fn up(&self, s: &mut Schema) {
 
 For the file with the schema run `cargo run -- db:schema:dump`, which also says how to register it. An
 application works without one as before.
+
+**One file for production.** Write `noolara::run!(blog::application)` in `src/main.rs`, and copy
+[`build.rs`](examples/blog/build.rs) next to `Cargo.toml`. Then the `Dockerfile` has to copy nothing but
+the program. If `CONFIG_PATH` names a file that isn't there, that's an error now.
 
 **Visitors** have to sign in again, because cookies are encrypted in another way.
 

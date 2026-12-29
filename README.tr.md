@@ -395,17 +395,29 @@ Crate'in özellikleri `Cargo.toml` içinde seçilir:
 
 ## Yayına alma
 
-`noolara new`, bir `Dockerfile` ve GitHub Actions için bir iş akışı da yazar:
+`cargo build --release` her şeyi tek bir dosyada toplar: kodu, şablonları, stilleri, betikleri ve
+çevirileri, ayarları ve `public` dizinindekileri. `target/release/blog` dosyasını bir sunucuya
+kopyalayıp orada başlatmak yeter:
+
+```sh
+export SECRET_KEY_BASE=...    # değerini ./blog secret üretir
+./blog db:prepare             # veritabanını oluşturur ya da günceller
+./blog                        # production ortamında 3000 numaralı kapıyı dinler
+```
+
+Programın yanındaki bir dosya, örneğin `config/settings.toml`, içindekinin yerine geçer. Anahtarlar
+programa hiçbir zaman girmez. `noolara new`, GitHub Actions için bir iş akışı ve bir `Dockerfile` da
+yazar:
 
 ```sh
 docker build -t blog .
 docker run -d -p 80:3000 -e SECRET_KEY_BASE=... -v blog_storage:/app/storage blog
 ```
 
-`SECRET_KEY_BASE` için değeri `noolara secret` üretir. Arka plan işlerini de sunucu yapar; işler, canlı
-güncellemeler ve önbellek veritabanı üzerinden yürür, yani ayrıca çalıştırılacak bir şey yoktur.
-Dosyaları ortak bir yerde, örneğin S3'te tuttukları sürece bu birden çok sunucu için de geçerlidir.
-`GET /up`, yük dengeleyicilere her şeyin yolunda olduğunu söyler.
+Arka plan işlerini de sunucu yapar; işler, canlı güncellemeler ve önbellek veritabanı üzerinden yürür,
+yani ayrıca çalıştırılacak bir şey yoktur. Dosyaları ortak bir yerde, örneğin S3'te tuttukları sürece
+bu birden çok sunucu için de geçerlidir. `GET /up`, yük dengeleyicilere her şeyin yolunda olduğunu
+söyler.
 
 ## noolara'yı geliştirmek
 

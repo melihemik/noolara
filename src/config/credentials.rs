@@ -1,6 +1,7 @@
 //! Secrets in the repository, but encrypted.
 
 use super::Environment;
+use crate::app::{Content, Files};
 use crate::error::{Error, Result};
 use crate::security::MessageEncryptor;
 use std::io::Write;
@@ -13,31 +14,48 @@ pub struct Credentials {
     root: PathBuf,
     pub content_path: PathBuf,
     pub key_path: PathBuf,
+    /// Those in the program, which count as long as there is no file.
+    built_in: Option<Content>,
 }
 
 impl Credentials {
     /// The credentials for an environment: its own if it has some, and the shared ones otherwise.
     pub fn new(root: &Path, env: Environment) -> Self {
-        let own = Self::only_for(root, env);
-        if own.content_path.exists() { own } else { Self::shared(root) }
+        Self::find(root, env, &Files::default())
+    }
+
+    /// The same for a program that may contain them.
+    pub(crate) fn find(root: &Path, env: Environment, files: &Files) -> Self {
+        let own = Self::only_for(root, env).or_in(files);
+        if own.content_path.exists() || own.built_in.is_some() { own } else { Self::shared(root).or_in(files) }
     }
 
     /// Those that all environments without their own use.
     pub fn shared(root: &Path) -> Self {
-        Credentials {
-            root: root.to_path_buf(),
-            content_path: root.join("config/credentials.toml.enc"),
-            key_path: root.join("config/master.key"),
-        }
+        Self::at(root, "config/credentials.toml.enc", "config/master.key")
     }
 
     /// Those of one environment, whether they exist or not.
     pub fn only_for(root: &Path, env: Environment) -> Self {
-        let dir = root.join("config/credentials");
-        Credentials {
-            root: root.to_path_buf(),
-            content_path: dir.join(format!("{env}.toml.enc")),
-            key_path: dir.join(format!("{env}.key")),
+        Self::at(root, &format!("config/credentials/{env}.toml.enc"), &format!("config/credentials/{env}.key"))
+    }
+
+    fn at(root: &Path, content: &str, key: &str) -> Self {
+        Credentials { root: root.to_path_buf(), content_path: root.join(content), key_path: root.join(key), built_in: None }
+    }
+
+    /// Take them from the program if there is no file.
+    pub(crate) fn or_in(mut self, files: &Files) -> Self {
+        let name = self.content_path.strip_prefix(&self.root).ok().and_then(Path::to_str);
+        self.built_in = name.and_then(|name| files.root("").find(name));
+        self
+    }
+
+    fn content(&self) -> Result<Option<String>> {
+        match &self.built_in {
+            _ if self.content_path.exists() => Ok(Some(std::fs::read_to_string(&self.content_path)?)),
+            Some(content) => Ok(Some(content.read_text()?)),
+            None => Ok(None),
         }
     }
 
@@ -57,13 +75,11 @@ impl Credentials {
 
     /// Decrypted TOML text.
     pub fn read_plaintext(&self) -> Result<Option<String>> {
-        if !self.content_path.exists() {
-            return Ok(None);
-        }
+        let Some(content) = self.content()? else { return Ok(None) };
         let file = self.content_path.display();
         let missing = || Error::Config(format!("{file} needs {} or NOOLARA_MASTER_KEY", self.key_path.display()));
         let encryptor = MessageEncryptor::from_hex_key(&self.key()?.ok_or_else(missing)?)?;
-        let decrypted = encryptor.decrypt_bytes(std::fs::read_to_string(&self.content_path)?.trim());
+        let decrypted = encryptor.decrypt_bytes(content.trim());
         let decrypted = decrypted.ok_or_else(|| Error::Config(format!("the master key doesn't fit {file}")))?;
         String::from_utf8(decrypted).map(Some).map_err(|e| Error::Config(e.to_string()))
     }

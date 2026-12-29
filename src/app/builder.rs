@@ -2,7 +2,7 @@
 
 use super::databases::{AllMigrations, Databases, PRIMARY, migrator};
 use super::hosts::AllowedHosts;
-use super::{App, AppInner, Assets, Engine, ImportMap, Installed, Middleware, Next, Root, SeedFn};
+use super::{App, AppInner, Assets, Engine, ImportMap, Installed, Middleware, Next, SeedFn};
 use crate::cache::{Cache, CacheStore};
 use crate::config::Config;
 use crate::controller::Context;
@@ -635,7 +635,7 @@ impl Application {
         let (engines, of_engines): (Vec<Installed>, Vec<Additions>) = self.engines.into_iter().unzip();
         let (mut texts, mut helpers, mut state) = (Vec::new(), Vec::new(), HashMap::new());
         let locales = engines.iter().map(|engine| engine.files.root("config/locales"));
-        let locales = locales.chain([Root::Dir(config.path("config/locales"))]);
+        let locales = locales.chain([config.files_in("config/locales")]);
         for (files, added) in locales.zip(of_engines.into_iter().chain([self.additions])) {
             texts.push((files, added.i18n));
             helpers.extend(added.helpers);
@@ -683,6 +683,7 @@ impl Application {
             routes,
             views,
             assets,
+            public: config.files_in("public"),
             translations,
             cache,
             limits: kept.with_namespace("rate-limit"),

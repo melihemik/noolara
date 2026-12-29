@@ -93,7 +93,8 @@ impl Context {
     ///
     /// Don't build the path from parameters.
     pub async fn send_file(&self, path: impl AsRef<Path>) -> Result<Response> {
-        file::send(self.request(), &self.config().path(path)).await
+        let path = self.config().path(path);
+        file::send_file(self.request(), &path, &path.to_string_lossy()).await
     }
 
     /// Answer with a file of a record. That's for files that not everyone may see: whoever knows

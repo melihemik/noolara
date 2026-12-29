@@ -89,7 +89,7 @@ pub mod view;
 
 pub use cli::main as run;
 pub use error::{Error, Result};
-pub use noolara_macros::{Model, Polymorphic, files};
+pub use noolara_macros::{Model, Polymorphic, files, run};
 
 /// The template engine, for [helpers of your own](app::Application::helpers).
 pub use minijinja;

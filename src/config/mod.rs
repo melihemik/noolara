@@ -3,7 +3,7 @@
 //! Settings are layered like Rails' `config/environments/*`:
 //!
 //! 1. built-in defaults for the current environment,
-//! 2. `config/settings.toml`,
+//! 2. `config/settings.toml`, or the file that `CONFIG_PATH` names,
 //! 3. `config/environments/<env>.toml`,
 //! 4. the encrypted [`Credentials`], where a `password` in the section `[mailer.smtp]` is that of
 //!    the settings,
@@ -12,6 +12,9 @@
 //!    `mailer.smtp.password`, as for all others.
 //!
 //! Sections that noolara doesn't know are yours, see [`Config::get`] and [`Config::credential`].
+//!
+//! A program that was built with `--release` contains the files, so they don't have to be on the
+//! server: see [`run!`](crate::run!). One that is there takes the place of that in the program.
 
 mod credentials;
 mod environment;
@@ -22,6 +25,7 @@ pub use environment::Environment;
 pub use settings::*;
 
 use crate::app::databases::PRIMARY;
+use crate::app::{Content, Files, Root};
 use crate::error::{Error, Result};
 use crate::mailer::DeliveryMethod;
 use crate::record::db::sibling;
@@ -95,6 +99,8 @@ pub struct Config {
     pub raw: toml::Value,
     /// Decrypted credentials, if any.
     pub credentials: toml::Value,
+    /// What the program contains, see [`run!`](crate::run!).
+    pub(crate) files: Files,
     /// What is odd about the settings. Logged when the app starts, because there is no log yet
     /// when they are read.
     pub(crate) warnings: Vec<String>,
@@ -195,13 +201,8 @@ pub fn merge_toml(base: &mut toml::Value, overlay: toml::Value) {
     }
 }
 
-fn read_toml(path: &Path) -> Result<Option<toml::Value>> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let raw = std::fs::read_to_string(path)?;
-    let v: toml::Value = toml::from_str(&raw).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
-    Ok(Some(v))
+fn read_toml(file: &Content, name: &str) -> Result<toml::Value> {
+    toml::from_str(&file.read_text()?).map_err(|e| Error::Config(format!("{}: {e}", file.place(name))))
 }
 
 fn set_path(doc: &mut toml::Value, path: &[&str], value: toml::Value) {
@@ -228,15 +229,25 @@ impl Config {
 
     /// Load configuration rooted at `root` for `env`.
     pub fn load_from(root: &Path, env: Environment) -> Result<Config> {
+        Self::load_with(Files::default(), root, env)
+    }
+
+    /// The same for a program that contains these files. Those below `root` take their place.
+    pub(crate) fn load_with(files: Files, root: &Path, env: Environment) -> Result<Config> {
         let mut doc = env_defaults(env);
-        let settings_path = std::env::var("CONFIG_PATH").map(PathBuf::from).unwrap_or_else(|_| root.join(DEFAULT_CONFIG_PATH));
-        if let Some(v) = read_toml(&settings_path)? {
-            merge_toml(&mut doc, v);
+        let all = files.root_in(root, "");
+        let settings = match std::env::var("CONFIG_PATH").ok().filter(|path| !path.is_empty()) {
+            Some(path) if !Path::new(&path).is_file() => return Err(Error::Config(format!("CONFIG_PATH: there is no file {path}"))),
+            Some(path) => Some(Content::File(path.into())),
+            None => all.find(DEFAULT_CONFIG_PATH),
+        };
+        let of_env = format!("config/environments/{env}.toml");
+        for (file, name) in [(settings, DEFAULT_CONFIG_PATH), (all.find(&of_env), &of_env)] {
+            if let Some(file) = file {
+                merge_toml(&mut doc, read_toml(&file, name)?);
+            }
         }
-        if let Some(v) = read_toml(&root.join("config/environments").join(format!("{}.toml", env.as_str())))? {
-            merge_toml(&mut doc, v);
-        }
-        let (credentials, warning) = match Credentials::new(root, env).read() {
+        let (credentials, warning) = match Credentials::find(root, env, &files).read() {
             Ok(credentials) => (credentials, None),
             Err(e) => (None, Some(format!("could not read the credentials: {e}"))),
         };
@@ -252,6 +263,7 @@ impl Config {
         );
         let mut config = Self::from_toml(root, env, doc, credentials.unwrap_or(toml::Value::Table(Default::default())))?;
         config.warnings.extend(warning);
+        config.files = files;
         Ok(config)
     }
 
@@ -335,6 +347,7 @@ impl Config {
             warnings,
             raw: doc,
             credentials,
+            files: Files::default(),
         })
     }
 
@@ -342,7 +355,7 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         if !self.env.is_local() && self.secret_key_base.len() < 32 {
             return Err(Error::Config(
-                "secret_key_base is missing or too short: set SECRET_KEY_BASE or add it to the credentials (`cargo run -- secret` generates one)"
+                "secret_key_base is missing or too short: set SECRET_KEY_BASE or add it to the credentials (the command `secret` makes one up)"
                     .into(),
             ));
         }
@@ -405,6 +418,12 @@ impl Config {
     pub fn path(&self, relative: impl AsRef<Path>) -> PathBuf {
         let r = relative.as_ref();
         if r.is_absolute() { r.to_path_buf() } else { self.root.join(r) }
+    }
+
+    /// The files of the application in one of its directories, such as `app/views`: those that are
+    /// there, and those in the program.
+    pub(crate) fn files_in(&self, dir: &str) -> Root {
+        self.files.root_in(&self.root, dir)
     }
 
     /// Where URLs lead that aren't made for a request.

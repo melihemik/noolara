@@ -9,13 +9,14 @@ mod database;
 mod jobs;
 
 use crate::app::builder::Task;
-use crate::app::{App, Application};
-use crate::config::{Config, Environment, LogConfig};
+use crate::app::{App, Application, Files};
+use crate::config::{Config, DEFAULT_CONFIG_PATH, Environment, LogConfig};
 use crate::error::{Error, Result};
 use crate::routing::BoxFuture;
 use crate::support::{current, similar};
 use args::{Args, Opt};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 struct Command {
@@ -279,14 +280,30 @@ fn command(name: &str) -> Option<&'static Command> {
 ///
 /// `cargo run -- help` lists the commands, those of [`Application::task`] too. `-e production` runs
 /// one of them in another environment than `NOOLARA_ENV` says.
+///
+/// This program reads templates, settings and all other files from the directory of the
+/// application. With an exclamation mark, [`run!`](crate::run!), it can contain them.
 pub fn main(application: impl FnOnce(Config) -> Application) -> ExitCode {
-    start(application, std::env::args().skip(1).collect())
+    main_with(Files::default(), application)
+}
+
+#[doc(hidden)]
+pub fn main_with(files: Files, application: impl FnOnce(Config) -> Application) -> ExitCode {
+    start_with(files, application, std::env::args().skip(1).collect())
 }
 
 /// The same with these arguments instead of those of the process.
-pub fn start(application: impl FnOnce(Config) -> Application, mut args: Vec<String>) -> ExitCode {
+pub fn start(application: impl FnOnce(Config) -> Application, args: Vec<String>) -> ExitCode {
+    start_with(Files::default(), application, args)
+}
+
+#[doc(hidden)]
+pub fn start_with(files: Files, application: impl FnOnce(Config) -> Application, mut args: Vec<String>) -> ExitCode {
     let outcome = environment_in(&mut args).and_then(|env| {
-        let config = Config::load_from(&Config::find_root(), env.unwrap_or_else(Environment::current))?;
+        // Nobody works on a program that contains everything, so it's in use somewhere.
+        let usual = if files.in_program() > 0 { Environment::Production } else { Environment::Development };
+        let env = env.unwrap_or_else(|| Environment::current_or(usual));
+        let config = Config::load_with(files, &root_for(&files), env)?;
         // What the application does with files works the same from all of its directories.
         std::env::set_current_dir(&config.root)?;
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -299,6 +316,14 @@ pub fn start(application: impl FnOnce(Config) -> Application, mut args: Vec<Stri
             ExitCode::FAILURE
         }
     }
+}
+
+/// Someone who works on an application may start it from anywhere, such as the directory of another
+/// one that it's a part of.
+fn root_for(files: &Files) -> PathBuf {
+    let is_named = std::env::var_os("NOOLARA_ROOT").is_some_and(|root| !root.is_empty());
+    let own = files.dir().filter(|dir| !is_named && dir.join(DEFAULT_CONFIG_PATH).is_file());
+    own.map_or_else(Config::find_root, Path::to_path_buf)
 }
 
 /// Take `-e production` out of the arguments, or `NOOLARA_ENV=production`. It stays where it makes a
@@ -359,6 +384,7 @@ async fn in_app<Fut: Future<Output = Result<()>>>(application: Application, work
     let outcome = work(app.clone()).await;
     // Jobs in memory would get lost.
     app.jobs().stop().await;
+    app.databases().close().await;
     outcome
 }
 

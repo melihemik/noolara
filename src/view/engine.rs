@@ -5,7 +5,7 @@ use super::json::as_json;
 use super::tags::error;
 use super::value::{Unloaded, merge};
 use super::{helpers, to_value};
-use crate::app::{Assets, Content, ImportMap, Installed, Root};
+use crate::app::{Assets, Content, Files, ImportMap, Installed, Root};
 use crate::cache::MemoryStore;
 use crate::config::Config;
 use crate::controller::Context;
@@ -425,9 +425,9 @@ impl ViewEngine {
     pub(crate) fn new(config: &Config, services: Services) -> Self {
         let dir = config.path(&config.views.path);
         let of_engines = services.engines.iter().rev().map(|engine| engine.files.root("app/views"));
-        let of_framework = Root::Program(rich_text::TEMPLATES, String::new());
+        let of_framework = Files::embedded(rich_text::TEMPLATES).root("");
         ViewEngine {
-            roots: [Root::Dir(dir.clone())].into_iter().chain(of_engines).chain([of_framework]).collect(),
+            roots: [config.files_in(&config.views.path)].into_iter().chain(of_engines).chain([of_framework]).collect(),
             dir,
             reload: config.views.reload,
             templates: OnceLock::new(),

@@ -170,6 +170,24 @@ fn system_tests() {
     assert_eq!(app.read(".github/workflows/ci.yml"), workflow);
 }
 
+/// What is built for production contains the files of the application, so nothing else is copied.
+#[test]
+fn programs_contain_their_files() {
+    let app = App::called("blog", "");
+    app.contains("src/main.rs", &["\n    noolara::run!(blog::application)\n"]);
+    app.contains("build.rs", &["[\"app\", \"config\", \"public\", \"vendor\"]"]);
+    let docker = app.read("Dockerfile");
+    let copied: Vec<_> = docker.lines().filter(|line| line.starts_with("COPY --from")).collect();
+    assert_eq!(copied, ["COPY --from=build /app/target/release/blog /usr/local/bin/app"]);
+    assert!(docker.contains("\nENV NOOLARA_ENV=production\n"), "for what somebody starts in there by hand");
+    app.contains("README.md", &["\ntarget/release/blog db:prepare\n", "\ndocker build -t blog .\n"]);
+    assert!(!App::called("blog", "--skip-docker").read("README.md").contains("docker"));
+
+    for example in ["build.rs", "src/main.rs"] {
+        assert_eq!(std::fs::read_to_string(Path::new("examples/blog").join(example)).unwrap(), app.read(example), "{example}");
+    }
+}
+
 #[test]
 fn engines() {
     let engine = App::engine("");

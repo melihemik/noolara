@@ -98,6 +98,14 @@ impl Databases {
     pub fn replica_delay(&self) -> Option<Duration> {
         self.replica_delay
     }
+
+    /// Close all connections. A file of SQLite then has everything in it that was written, and
+    /// not only the one with the latest changes next to it.
+    pub async fn close(&self) {
+        let closed = futures_util::future::join_all(self.all().map(|(_, db)| db.close()));
+        // Something in the background may still use one, and ends with the program.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), closed).await;
+    }
 }
 
 /// A migrator for the database of this name, with the migrations of the application and those of

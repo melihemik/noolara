@@ -86,7 +86,7 @@ impl ImportMap {
             scripts: engine.files.root("app/javascript"),
             config: engine.files.root("config"),
         };
-        let own = Part { engine: None, scripts: Root::Dir(config.path("app/javascript")), config: Root::Dir(config.path("config")) };
+        let own = Part { engine: None, scripts: config.files_in("app/javascript"), config: config.files_in("config") };
         let parts: Vec<Part> = engines.iter().map(part).chain([own]).collect();
         for part in &parts {
             part.pins()?;

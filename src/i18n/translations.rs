@@ -137,7 +137,7 @@ mod tests {
             let mut config = Config::defaults(env);
             config.root = dir.path().into();
             let setup: Setup = Box::new(|i18n| i18n.add_translations("en", serde_json::json!({ "own": "always there" })));
-            Translations::new(&config, vec![(Root::Dir(config.path("config/locales")), vec![setup])])
+            Translations::new(&config, vec![(config.files_in("config/locales"), vec![setup])])
         };
         let say = |translations: &Translations, key: &str| translations.get().t("en", key, &[]);
 
@@ -181,7 +181,7 @@ mod tests {
         };
         let files = Files::embedded(&[("config/locales/en.yml", b"en:\n  a: engine file\n  b: engine file\n")]);
         let engine = (files.root("config/locales"), vec![setup(&["c"], "engine code")]);
-        let own = (Root::Dir(config.path("config/locales")), vec![setup(&["d"], "app code")]);
+        let own = (config.files_in("config/locales"), vec![setup(&["d"], "app code")]);
         let translations = Translations::new(&config, vec![engine, own]).unwrap();
         translations.refresh().unwrap();
         let all = ["a", "b", "c", "d"].map(|key| translations.get().t("en", key, &[]));

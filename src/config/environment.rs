@@ -17,8 +17,13 @@ pub enum Environment {
 impl Environment {
     /// Read `NOOLARA_ENV` (falls back to `APP_ENV`, then development).
     pub fn current() -> Environment {
-        let name = std::env::var("NOOLARA_ENV").or_else(|_| std::env::var("APP_ENV"));
-        Environment::parse(&name.unwrap_or_default())
+        Environment::current_or(Environment::Development)
+    }
+
+    /// The same with another one if nobody has said which.
+    pub(crate) fn current_or(usual: Environment) -> Environment {
+        let variable = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+        variable("NOOLARA_ENV").or_else(|| variable("APP_ENV")).map_or(usual, |name| Environment::parse(&name))
     }
 
     /// ```

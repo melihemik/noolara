@@ -3,21 +3,34 @@
 
 use super::freshness::{http_date, is_fresh, parse_http_date};
 use super::{Body, Request, Response, mime_for_path};
+use crate::app::Content;
 use crate::error::{Error, Result};
-use bytes::BytesMut;
+use crate::security::sha256_hex;
+use crate::support::lock;
+use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, SubsecRound, Utc};
 use futures_util::stream;
+use std::collections::BTreeMap;
 use std::io::SeekFrom;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 const CHUNK: usize = 64 * 1024;
 
-/// Answer a request with a file. Not found if there is none, or if it is a directory.
-pub(crate) async fn send(request: &Request, path: &Path) -> Result<Response> {
+/// Answer a request with a file, whose name tells the type. The content may be a compressed version.
+pub(crate) async fn send(request: &Request, content: &Content, name: &str) -> Result<Response> {
+    match content {
+        Content::File(path) => send_file(request, path, name).await,
+        Content::BuiltIn(content) => Ok(send_built_in(request, content, name)),
+    }
+}
+
+/// The same with a file at this place. Not found if there is none, or if it is a directory.
+pub(crate) async fn send_file(request: &Request, path: &Path, name: &str) -> Result<Response> {
     let missing = || Error::RecordNotFound(format!("the file {}", path.display()));
     let mut file = File::open(path).await.map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => missing(),
@@ -33,7 +46,7 @@ pub(crate) async fn send(request: &Request, path: &Path) -> Result<Response> {
     let etag = format!("\"{size:x}-{nanos:x}\"");
     let (mut response, wanted) = wanted(request, size, &etag, modified.map(DateTime::<Utc>::from));
     let Wanted::Bytes(range) = wanted else { return Ok(response) };
-    response.set_header("content-type", mime_for_path(&path.to_string_lossy()));
+    response.set_header("content-type", mime_for_path(name));
     if range.start > 0 {
         file.seek(SeekFrom::Start(range.start)).await?;
     }
@@ -41,14 +54,20 @@ pub(crate) async fn send(request: &Request, path: &Path) -> Result<Response> {
     Ok(response)
 }
 
-/// Answer with a file that is in the program itself, and changes with this version.
-pub(crate) fn send_built_in(request: &Request, content: &'static [u8], version: &str) -> Response {
-    let (mut response, wanted) = wanted(request, content.len() as u64, &format!("\"{version}\""), None);
+fn send_built_in(request: &Request, content: &'static [u8], name: &str) -> Response {
+    let (mut response, wanted) = wanted(request, content.len() as u64, &format!("\"{}\"", version_of(content)), None);
     if let Wanted::Bytes(range) = wanted {
-        response.set_header("content-type", mime_for_path(&request.path));
-        response.body = content[range.start as usize..range.end as usize].into();
+        response.set_header("content-type", mime_for_path(name));
+        response.body = Bytes::from_static(&content[range.start as usize..range.end as usize]).into();
     }
     response
+}
+
+/// The version of a file in the program, which stays the same for as long as that runs.
+fn version_of(content: &'static [u8]) -> String {
+    static KNOWN: Mutex<BTreeMap<(usize, usize), String>> = Mutex::new(BTreeMap::new());
+    let place = (content.as_ptr() as usize, content.len());
+    lock(&KNOWN).entry(place).or_insert_with(|| sha256_hex(content)[..16].to_string()).clone()
 }
 
 /// What a request for a file wants of its content.
@@ -162,31 +181,35 @@ mod tests {
         std::fs::write(&path, &content).unwrap();
         let request = Request::new("GET", "/");
 
-        let all = send(&request, &path).await.unwrap();
+        let all = send(&request, &Content::File(path.clone()), "video.mp4").await.unwrap();
         assert_eq!((all.status, all.content_type(), all.body.size()), (200, Some("video/mp4"), Some(200_000)));
         let etag = all.header("etag").unwrap().to_string();
         assert!(all.body.is_stream());
         assert_eq!(all.body.into_bytes().await.unwrap(), content);
 
-        let part = send(&request.clone().with_header("range", "bytes=100000-199998"), &path).await.unwrap();
+        let part = send_file(&request.clone().with_header("range", "bytes=100000-199998"), &path, "video.mp4").await.unwrap();
         assert_eq!((part.status, part.header("content-range")), (206, Some("bytes 100000-199998/200000")));
         assert_eq!(part.body.into_bytes().await.unwrap(), content[100_000..199_999]);
 
-        let known = send(&request.clone().with_header("if-none-match", etag), &path).await.unwrap();
+        let known = send_file(&request.clone().with_header("if-none-match", etag), &path, "video.mp4").await.unwrap();
         assert_eq!((known.status, known.body.is_empty()), (304, true));
-        assert_eq!(send(&request, dir.path()).await.unwrap_err().status(), 404);
-        assert_eq!(send(&request, &dir.path().join("none")).await.unwrap_err().status(), 404);
+        assert_eq!(send_file(&request, dir.path(), "").await.unwrap_err().status(), 404);
+        assert_eq!(send_file(&request, &dir.path().join("none"), "none").await.unwrap_err().status(), 404);
     }
 
     #[test]
     fn files_in_the_program() {
-        let request = Request::new("GET", "/assets/logo.svg");
-        let all = send_built_in(&request, b"0123456789", "a1");
-        assert_eq!((all.status, all.content_type(), all.header("etag")), (200, Some("image/svg+xml"), Some("\"a1\"")));
+        let send = |request: &Request| send_built_in(request, b"0123456789", "logo.svg");
+        // Its address may say nothing about the type.
+        let request = Request::new("GET", "/logo");
+        let all = send(&request);
+        assert_eq!((all.status, all.content_type()), (200, Some("image/svg+xml")));
         assert_eq!(all.body.as_bytes(), Some(&b"0123456789"[..]));
-        let part = send_built_in(&request.clone().with_header("range", "bytes=2-4"), b"0123456789", "a1");
+        let part = send(&request.clone().with_header("range", "bytes=2-4"));
         assert_eq!((part.status, part.body.as_bytes()), (206, Some(&b"234"[..])));
-        let known = send_built_in(&request.with_header("if-none-match", "\"a1\""), b"0123456789", "a1");
+        let version = all.header("etag").unwrap();
+        let known = send(&request.clone().with_header("if-none-match", version));
         assert_eq!((known.status, known.body.is_empty()), (304, true));
+        assert_ne!(send_built_in(&request, b"another", "logo.svg").header("etag"), Some(version));
     }
 }

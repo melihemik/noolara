@@ -14,8 +14,8 @@ pub(super) const OPTIONS: &[Opt] =
 /// Those of the environment that was asked for, and the ones in use otherwise.
 fn credentials(config: &Config, args: &Args) -> Credentials {
     match args.option("--environment") {
-        Some(name) => Credentials::only_for(&config.root, Environment::parse(name)),
-        None => Credentials::new(&config.root, config.env),
+        Some(name) => Credentials::only_for(&config.root, Environment::parse(name)).or_in(&config.files),
+        None => Credentials::find(&config.root, config.env, &config.files),
     }
 }
 

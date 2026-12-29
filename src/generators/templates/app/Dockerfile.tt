@@ -21,10 +21,8 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home app && mkdir storage tmp && chown app:app storage tmp
 
+# The program contains the settings, the templates and everything else that it needs.
 COPY --from=build /app/target/release/<%= app %> /usr/local/bin/app
-COPY --from=build /app/config config
-COPY --from=build /app/public public
-COPY --from=build /app/app app
 
 USER app
 ENV NOOLARA_ENV=production

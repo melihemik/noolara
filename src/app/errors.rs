@@ -83,8 +83,8 @@ impl App {
                 }
             }
         }
-        let files = [format!("public/{name}.{}.html", c.locale()), format!("public/{name}.html")];
-        files.iter().find_map(|file| std::fs::read_to_string(self.config().path(file)).ok()).map(Response::html)
+        let files = [format!("{name}.{}.html", c.locale()), format!("{name}.html")];
+        files.iter().find_map(|file| self.public().find(file)?.read_text().ok()).map(Response::html)
     }
 
     /// The page for developers.

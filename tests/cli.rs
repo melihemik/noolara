@@ -2,6 +2,7 @@
 
 mod support;
 
+use noolara::app::Files;
 use noolara::prelude::*;
 use noolara::record::Dialect;
 use std::io::Write;
@@ -152,9 +153,17 @@ fn application(config: Config) -> Application {
 fn program() -> ExitCode {
     let Ok(args) = std::env::var("PROGRAM_ARGS") else { return ExitCode::SUCCESS };
     println!("{START}");
-    let code = noolara::cli::start(application, args.lines().map(String::from).collect());
+    let code = noolara::cli::start_with(contained(), application, args.lines().map(String::from).collect());
     println!("{END}");
     code
+}
+
+/// What the program contains, as if it was built in the directory that this variable names.
+fn contained() -> Files {
+    let Some(dir) = std::env::var_os("PROGRAM_FILES").map(PathBuf::from) else { return Files::default() };
+    let names = ["config/credentials.toml.enc", "config/environments/production.toml", "config/settings.toml"];
+    let files = names.iter().filter_map(|name| Some((*name, &*std::fs::read(dir.join(name)).ok()?.leak())));
+    Files::embedded(files.collect::<Vec<_>>().leak())
 }
 
 const START: &str = "== output";
@@ -545,23 +554,24 @@ fn failed_jobs() {
     site.ok("db:drop");
 }
 
+/// An editor for the credentials that writes this into them, and keeps what was there in `before`.
+#[cfg(unix)]
+fn edit(site: &Site, content: &str, args: &[&str]) -> (bool, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let (editor, before, private) = (site.path("editor.sh"), site.path("before"), site.path("private"));
+    site.write("editor.sh", &format!("#!/bin/sh\ncp \"$2\" \"{}\"\ncat > \"$2\" <<'END'\n{content}\nEND\n", before.display()));
+    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(&private).unwrap();
+    let mut command = site.command(args);
+    command.env_remove("VISUAL").env("EDITOR", format!("{} --wait", editor.display())).env("TMPDIR", private).stdin(Stdio::null());
+    outcome(&mut command)
+}
+
 #[cfg(unix)]
 #[test]
 fn credentials() {
-    use std::os::unix::fs::PermissionsExt;
     let site = Site::new("credentials");
-    let editor = site.path("editor.sh");
-    let edit = |content: &str, args: &[&str]| {
-        site.write(
-            "editor.sh",
-            &format!("#!/bin/sh\ncp \"$2\" \"{}\"\ncat > \"$2\" <<'END'\n{content}\nEND\n", site.path("before").display()),
-        );
-        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut command = site.command(args);
-        command.env_remove("VISUAL").env("EDITOR", format!("{} --wait", editor.display())).stdin(std::process::Stdio::null());
-        outcome(command.env("TMPDIR", site.path("private")))
-    };
-    std::fs::create_dir(site.path("private")).unwrap();
+    let edit = |content: &str, args: &[&str]| edit(&site, content, args);
     assert!(site.fails("credentials:show").contains("`cargo run -- credentials:edit` makes one"));
     let (is_ok, output) = edit("[aws]\nkey = \"abc\"", &["credentials:edit"]);
     assert!(is_ok && output.contains("config/credentials.toml.enc is encrypted and saved.\nIts key is in config/master.key"), "{output}");
@@ -588,4 +598,48 @@ fn credentials() {
     assert_eq!(site.ok("credentials:fetch encryption.key").len(), 64);
     assert!(site.ok("db:encryption:init").contains("Move it to `previous_keys"));
     assert_eq!(std::fs::read_dir(site.path("private")).unwrap().count(), 0, "nothing readable is left");
+}
+
+/// One that contains its files needs nothing but the key to its credentials.
+#[cfg(unix)]
+#[test]
+fn a_program_alone() {
+    let site = Site::new("alone");
+    site.write("config/environments/production.toml", "app_name = \"The blog\"\n");
+    assert!(edit(&site, "[aws]\nkey = \"abc\"", &["credentials:edit"]).0);
+    let key = std::fs::read_to_string(site.path("config/master.key")).unwrap();
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let run = |line: &str, variables: &[(&str, &str)]| {
+        let mut command = site.command(&line.split_whitespace().collect::<Vec<_>>());
+        command.current_dir(elsewhere.path()).env("PROGRAM_FILES", site.dir.path()).env_remove("NOOLARA_ENV");
+        outcome(command.envs(variables.iter().copied()))
+    };
+    let ok = |line: &str| {
+        let (is_ok, text) = run(line, &[("NOOLARA_MASTER_KEY", key.as_str())]);
+        assert!(is_ok, "{line}: {text}");
+        text
+    };
+    ok("db:prepare");
+    assert_eq!(ok("posts:count"), "1");
+    // What was written isn't left in another file.
+    assert!(!elsewhere.path().join("storage/blog.sqlite3-wal").exists());
+    assert_eq!(ok("credentials:fetch aws.key"), "abc");
+    let about = ok("about");
+    for line in ["Application      The blog\n", "Environment      production\n", "In the program   3 files\n"] {
+        assert!(about.contains(line), "{about}");
+    }
+    assert!(ok("about -e development").contains("Application      Blog\n"));
+
+    // The key isn't in there.
+    let (is_ok, text) = run("credentials:show", &[]);
+    assert!(!is_ok && text.contains("needs ") && text.contains("NOOLARA_MASTER_KEY"), "{text}");
+
+    // What is there takes the place of what is in the program.
+    std::fs::create_dir_all(elsewhere.path().join("config/environments")).unwrap();
+    std::fs::write(elsewhere.path().join("config/environments/production.toml"), "app_name = \"Another blog\"\n").unwrap();
+    assert!(ok("about").contains("Application      Another blog\n"));
+    let (is_ok, text) = run("about", &[("CONFIG_PATH", "nowhere.toml")]);
+    assert!(!is_ok && text.contains("CONFIG_PATH: there is no file nowhere.toml"), "{text}");
+    ok("db:drop -e development");
 }

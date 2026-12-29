@@ -63,6 +63,7 @@ pub(super) async fn about(app: App) -> Result<()> {
         ("Application", c.app_name.clone()),
         ("Environment", c.env.to_string()),
         ("Directory", c.root.display().to_string()),
+        ("In the program", Some(c.files.in_program()).filter(|count| *count > 0).map(|count| format!("{count} files")).unwrap_or_default()),
         ("Database", database),
         ("Other databases", others.join(", ")),
         ("Last migration", newest.unwrap_or_else(|| "none".into())),
