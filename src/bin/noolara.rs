@@ -8,7 +8,7 @@
 //! ```
 
 use noolara::config::Config;
-use noolara::generators;
+use noolara::{cli, generators};
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
@@ -22,6 +22,7 @@ Usage: noolara COMMAND [arguments]
 
 All other commands are those of the application, as with `cargo run --`:
 
+  dev                            Start the server, and again whenever the code changes
   server, s                      Start the server
   test, t [NAME]                 Run the tests
   help                           List the others, such as routes and db:migrate
@@ -53,6 +54,8 @@ fn run(args: &[String]) -> noolara::Result<ExitCode> {
             return Err(noolara::Error::msg(format!("{command} is for applications, and this isn't the directory of one\n\n{HELP}")));
         }
         "test" | "t" => return cargo(&root, &["test"], rest),
+        // The application may have mistakes, so that it can't do this itself.
+        "dev" => cli::dev(&root, rest.to_vec())?,
         _ => return cargo(&root, &["run", "--quiet", "--"], args),
     }
     Ok(ExitCode::SUCCESS)

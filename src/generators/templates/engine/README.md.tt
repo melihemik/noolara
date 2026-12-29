@@ -32,7 +32,7 @@ There is a small application around it, which is at the end of `src/lib.rs`:
 
 ```sh
 cargo run -- db:prepare     # create the database and its tables
-cargo run                   # start the server: http://localhost:3000<% if not is_api %>/<%= library %><% endif %>
+cargo run -- dev            # start the server, and again when the code changes: http://localhost:3000<% if not is_api %>/<%= library %><% endif %>
 
 cargo test                  # run the tests
 ```

@@ -50,7 +50,7 @@ impl App {
         self.run(&self.root(), env!("CARGO"), args)
     }
 
-    fn run(&self, dir: &Path, program: &str, args: &str) -> String {
+    fn command(&self, dir: &Path, program: &str, args: &str) -> Command {
         let mut command = Command::new(program);
         command.args(args.split_whitespace()).current_dir(dir);
         command.env("CARGO_TARGET_DIR", format!("{ROOT}/target/generated")).env("CARGO_INCREMENTAL", "0");
@@ -60,7 +60,11 @@ impl App {
         for name in ["NOOLARA_ENV", "RUST_LOG", "VERSION", "STEP"] {
             command.env_remove(name);
         }
-        let output = command.output().unwrap();
+        command
+    }
+
+    fn run(&self, dir: &Path, program: &str, args: &str) -> String {
+        let output = self.command(dir, program, args).output().unwrap();
         let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         assert!(output.status.success(), "{args}:\n{text}");
         text
@@ -88,6 +92,37 @@ impl App {
         }
     }
 
+    /// With `noolara dev`, browsers get what a file of an engine says now, and what the compiler has
+    /// to say about it.
+    #[cfg(unix)]
+    fn check_dev(&self, engine: &str) {
+        self.cargo("run --quiet -- db:prepare");
+        let port = free_port();
+        let mut tool = self.command(&self.root(), env!("CARGO_BIN_EXE_noolara"), &format!("dev -p {port}"));
+        let mut tool = tool.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let file = self.root().join(format!("engines/{engine}/src/routes.rs"));
+        let (before, mark) = (std::fs::read_to_string(&file).unwrap(), "        // noolara:routes");
+        let mut answers = Vec::new();
+        for (words, status, content) in [("greeting", 500, "cannot find value `greeting`"), ("\"hello\"", 200, "\r\n\r\nhello")] {
+            let route = format!("        r.get(\"/hello\", |_c: Context| async {{ Ok(Response::text({words})) }});\n{mark}");
+            std::fs::write(&file, before.replace(mark, &route)).unwrap();
+            // It takes a moment until the change is noticed. From then on, requests wait.
+            let answer = (0..100).find_map(|_| {
+                std::thread::sleep(Duration::from_millis(100));
+                let answer = get(port, &format!("/{engine}/hello")).unwrap_or_default();
+                (answer.starts_with(&format!("HTTP/1.1 {status} ")) && answer.contains(content)).then_some(content)
+            });
+            answers.push(answer);
+        }
+        std::fs::write(&file, before).unwrap();
+        Command::new("sh").args(["-c", &format!("kill {}", tool.id())]).status().unwrap();
+        assert!(tool.wait().unwrap().success());
+        assert_eq!(answers, [Some("cannot find value `greeting`"), Some("\r\n\r\nhello")]);
+        if self.server.is_some() {
+            self.cargo("run --quiet -- db:drop");
+        }
+    }
+
     /// Built like for production, the program is all that a server needs. These are the pages that
     /// it shows, and something that has to be on each of them.
     fn check_program(&self, engines: &[&str], pages: &[(&str, &str)]) {
@@ -99,7 +134,7 @@ impl App {
         std::fs::copy(format!("{ROOT}/target/generated/debug/{}", self.name), server.join("program")).unwrap();
         std::fs::rename(self.root(), self.dir.path().join("away")).unwrap();
 
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = free_port();
         let command = |args: &str| {
             let mut command = Command::new(server.join("program"));
             command.args(args.split_whitespace()).current_dir(&server).env_remove("NOOLARA_ENV").env_remove("RUST_LOG");
@@ -120,17 +155,7 @@ impl App {
         assert!(about.contains("production\n") && about.contains("In the program"), "{about}");
 
         let mut child = command(&format!("server -p {port} -b 127.0.0.1")).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        let get = |path: &str| {
-            let mut stream = (0..100).find_map(|_| {
-                std::thread::sleep(Duration::from_millis(50));
-                TcpStream::connect(("127.0.0.1", port)).ok()
-            })?;
-            write!(stream, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").ok()?;
-            let mut answer = Vec::new();
-            stream.read_to_end(&mut answer).ok()?;
-            Some(String::from_utf8_lossy(&answer).into_owned())
-        };
-        let answers: Vec<_> = pages.iter().map(|(path, _)| get(path)).collect();
+        let answers: Vec<_> = pages.iter().map(|(path, _)| get(port, path)).collect();
         child.kill().unwrap();
         child.wait().unwrap();
         for ((path, content), answer) in pages.iter().zip(answers) {
@@ -143,6 +168,22 @@ impl App {
             self.cargo("run --quiet -- db:drop");
         }
     }
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// What the server at this port says, as soon as there is one.
+fn get(port: u16, path: &str) -> Option<String> {
+    let mut stream = (0..100).find_map(|_| {
+        std::thread::sleep(Duration::from_millis(50));
+        TcpStream::connect(("127.0.0.1", port)).ok()
+    })?;
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").ok()?;
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).ok()?;
+    Some(String::from_utf8_lossy(&answer).into_owned())
 }
 
 #[test]
@@ -258,6 +299,8 @@ fn application_with_engines() {
     app.generate_in("engines/shop", generators);
     app.generate_in("engines/stock-api", "scaffold Product title:string!\n job Cleanup");
     app.generate(generators);
+    #[cfg(unix)]
+    app.check_dev("shop");
     app.check_program(
         &["shop", "stock-api"],
         &[

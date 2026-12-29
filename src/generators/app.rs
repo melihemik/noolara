@@ -202,10 +202,10 @@ pub fn new_app(dir: &Path, args: &[String]) -> Result<()> {
     let first = if options.path == "." || host.is_some() { String::new() } else { format!("  cd {}\n", options.path) };
     let place = if options.is_engine && !options.is_api { format!("/{library}") } else { String::new() };
     println!(
-        "\nThis is what comes next:\n\n{first}  cargo run -- db:prepare\n  cargo run\n\nThen there is something to see at http://localhost:3000{place}"
+        "\nThis is what comes next:\n\n{first}  cargo run -- db:prepare\n  cargo run -- dev\n\nThen there is something to see at http://localhost:3000{place}"
     );
     if host.is_some() {
-        println!("What is generated in {} belongs to the engine, and `cargo run` starts it alone there.", options.path);
+        println!("What is generated in {} belongs to the engine, and `cargo run -- dev` starts it alone there.", options.path);
     }
     Ok(())
 }

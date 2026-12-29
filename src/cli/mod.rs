@@ -6,6 +6,7 @@ mod code;
 mod console;
 mod credentials;
 mod database;
+mod dev;
 mod jobs;
 
 use crate::app::builder::Task;
@@ -77,6 +78,21 @@ static COMMANDS: &[(&str, &[Command])] = &[
                 Run::App(|app, args| Box::pin(application::server(app, args))),
             )
             .short("s")
+            .options(&[
+                opt("-p", "--port", "PORT", "Listen here instead of at server.port"),
+                opt("-b", "--binding", "HOST", "Listen at this address instead of server.host"),
+            ]),
+            Command::new("dev", "", "Start the server, and again whenever the code changes", {
+                Run::Application(|app, args| {
+                    Box::pin(async move {
+                        if cfg!(windows) {
+                            let problem = "Windows can't replace a program that runs, such as this one: use `noolara dev` instead";
+                            return Err(Error::msg(problem));
+                        }
+                        dev::run(app.config(), &args).await
+                    })
+                })
+            })
             .options(&[
                 opt("-p", "--port", "PORT", "Listen here instead of at server.port"),
                 opt("-b", "--binding", "HOST", "Listen at this address instead of server.host"),
@@ -316,6 +332,24 @@ pub fn start_with(files: Files, application: impl FnOnce(Config) -> Application,
             ExitCode::FAILURE
         }
     }
+}
+
+/// Build the application in this directory and start its server, as `cargo run -- server` with these
+/// arguments does. Whenever the code changes, the program is built again and takes the place of the
+/// one before. While the code has mistakes, browsers get to see them.
+///
+/// This is `noolara dev`. Unlike `cargo run -- dev` it doesn't need a program that can be built. On
+/// Windows it's the only way, because a program can't be replaced there while it runs.
+pub fn dev(root: &Path, mut args: Vec<String>) -> Result<()> {
+    let env = environment_in(&mut args)?.unwrap_or_else(Environment::current);
+    let command = command("dev").ok_or_else(|| unknown("dev", &[]))?;
+    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        println!("{}", explain(command));
+        return Ok(());
+    }
+    let args = Args::parse(command, args)?;
+    let config = Config::load_with(Files::default(), root, env)?;
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(dev::run(&config, &args))
 }
 
 /// Someone who works on an application may start it from anywhere, such as the directory of another

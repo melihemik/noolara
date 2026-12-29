@@ -15,6 +15,8 @@ use actix_web::{HttpRequest, HttpResponse, HttpResponseBuilder, web};
 use bytes::{Bytes, BytesMut};
 use futures_util::{StreamExt, stream};
 use std::future::pending;
+use std::net::TcpListener;
+use std::time::Duration;
 
 /// Start the server and block until it stops.
 pub async fn serve(app: App) -> Result<()> {
@@ -24,12 +26,29 @@ pub async fn serve(app: App) -> Result<()> {
 
 /// Start the server on a specific address.
 pub async fn serve_on(app: App, host: &str, port: u16) -> Result<()> {
+    serve_at(app, Place::Address(host, port)).await
+}
+
+/// Where a server listens.
+pub(crate) enum Place<'a> {
+    /// At this port of a host.
+    Address(&'a str, u16),
+    /// At a socket that isn't its own: `noolara dev` has lent it. When the code has changed, this
+    /// program ends, and the next one goes on with the requests that wait there.
+    Lent(TcpListener),
+}
+
+pub(crate) async fn serve_at(app: App, place: Place<'_>) -> Result<()> {
+    let address = match &place {
+        Place::Address(host, port) => format!("{host}:{port}"),
+        Place::Lent(socket) => socket.local_addr()?.to_string(),
+    };
     log::info!(
-        "=> Booting noolara {} ({} environment)\n* Listening on http://{host}:{port}\nUse Ctrl-C to stop",
+        "=> Booting noolara {} ({} environment)\n* Listening on http://{address}\nUse Ctrl-C to stop",
         env!("CARGO_PKG_VERSION"),
         app.config().env,
     );
-    let (_, server) = bind(&app, host, port, app.config().server.workers, || {})?;
+    let (_, server) = bind(&app, place, app.config().server.workers, || {})?;
     // These run here instead of between the requests of one of the server's threads.
     app.jobs().start_in_server();
     app.cable().start_in_server();
@@ -42,13 +61,7 @@ pub async fn serve_on(app: App, host: &str, port: u16) -> Result<()> {
 
 /// A server that starts to answer when it's awaited, and its port: a free one instead of 0. Each of
 /// its threads does something at its start.
-pub(crate) fn bind(
-    app: &App,
-    host: &str,
-    port: u16,
-    workers: usize,
-    on_start: impl Fn() + Clone + Send + 'static,
-) -> Result<(u16, Server)> {
+pub(crate) fn bind(app: &App, place: Place<'_>, workers: usize, on_start: impl Fn() + Clone + Send + 'static) -> Result<(u16, Server)> {
     let config = app.config().server.clone();
     let data = web::Data::new(app.clone());
     let server = actix_web::HttpServer::new(move || {
@@ -58,12 +71,20 @@ pub(crate) fn bind(
             .wrap(Condition::new(config.compress, Compress::default()))
             .default_service(web::to(dispatch))
     });
-    let server = server.workers(workers.max(1)).bind((host, port)).map_err(|e| {
-        let reason = if e.kind() == std::io::ErrorKind::AddrInUse { "another program is using this port".into() } else { e.to_string() };
-        Error::Config(format!("can't listen on {host}:{port}: {reason}"))
-    })?;
-    let port = server.addrs().first().map_or(port, |address| address.port());
-    Ok((port, server.disable_signals().shutdown_timeout(app.config().server.shutdown_timeout).run()))
+    let server = server.workers(workers.max(1)).disable_signals().shutdown_timeout(config.shutdown_timeout);
+    let server = match place {
+        Place::Address(host, port) => server.bind((host, port)).map_err(|e| cannot_listen(host, port, &e))?,
+        // Somebody is waiting for the next program.
+        Place::Lent(socket) => server.shutdown_timeout(config.shutdown_timeout.min(2)).listen(socket)?,
+    };
+    let port = server.addrs().first().map_or(0, |address| address.port());
+    Ok((port, server.run()))
+}
+
+pub(crate) fn cannot_listen(host: &str, port: u16, error: &std::io::Error) -> Error {
+    let is_used = error.kind() == std::io::ErrorKind::AddrInUse;
+    let reason = if is_used { "another program is using this port".into() } else { error.to_string() };
+    Error::Config(format!("can't listen on {host}:{port}: {reason}"))
 }
 
 /// Take no more requests as soon as the process is asked to end. Those that are being answered
@@ -71,6 +92,9 @@ pub(crate) fn bind(
 async fn stop_when_asked(app: App, server: ServerHandle) {
     let is_patient = asked_to_end().await == Asked::Politely;
     log::info!("Stopping");
+    if is_patient {
+        close_door(&server).await;
+    }
     app.end();
     if is_patient {
         // Ctrl-C, or being asked once more, ends the waiting.
@@ -80,6 +104,13 @@ async fn stop_when_asked(app: App, server: ServerHandle) {
         }
     }
     server.stop(false).await;
+}
+
+/// Take no more connections, and leave the threads a moment for those that are there already. They
+/// would be dropped when the server stops.
+pub(crate) async fn close_door(server: &ServerHandle) {
+    server.pause().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
 }
 
 #[derive(Debug, PartialEq)]

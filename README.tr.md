@@ -43,11 +43,12 @@ cd blog
 noolara generate scaffold Post title:string! body:rich_text cover:attachment
 noolara generate authentication
 noolara db:prepare
-noolara server                  # http://localhost:3000/posts
+noolara dev                     # http://localhost:3000/posts
 ```
 
-Artık insanların kaydolup resimli yazılar yazabildiği sayfalar var. `noolara test` bunlarla
-birlikte gelen testleri çalıştırır, `noolara routes` bütün adresleri listeler.
+Artık insanların kaydolup resimli yazılar yazabildiği sayfalar var. Kodu değiştirdiğinizde
+`noolara dev` programı yeniden derleyip yenisini başlatır. `noolara test` bunlarla birlikte gelen
+testleri çalıştırır, `noolara routes` bütün adresleri listeler.
 
 Kodun belgelerinde çatının her bölümü için bir kılavuz bulunur (İngilizce). Okumak için uygulamanın
 içinde şunu çalıştırın:
@@ -86,7 +87,8 @@ bulacağınızı kendi README'si anlatır.
 
 Rails'i biliyorsanız, şunlar farklıdır:
 
-- Kod derlenir; bu yüzden onu değiştirince sunucuyu yeniden başlatın. Şablonlar, stiller, betikler ve
+- Kod derlenir. Bir dosya değiştiğinde bunu `noolara dev` kendiliğinden yapar: istekler o sırada yeni
+  programı bekler, derleyicinin bulduğu hataları tarayıcı gösterir. Şablonlar, stiller, betikler ve
   çeviriler ise geliştirme ortamında her istekte yeniden okunur.
 - İlişkiler sizden habersiz yüklenmez. Bir ilişkiyi kullanan sayfa, sorguda hangi `includes`'in
   eksik olduğunu söyler; böylece "N+1" oluşmaz.
@@ -387,7 +389,7 @@ Crate'in özellikleri `Cargo.toml` içinde seçilir:
 
 | | |
 |---|---|
-| Uygulama | `server` `routes` `about` `generate` `destroy` `stats` `notes` `time:zones` `cache:clear` `tmp:clear` `help` |
+| Uygulama | `server` `dev` `routes` `about` `generate` `destroy` `stats` `notes` `time:zones` `cache:clear` `tmp:clear` `help` |
 | Veritabanı | `db:prepare` `db:migrate` `db:migrate:status` `db:migrate:up` `db:migrate:down` `db:migrate:redo` `db:migrate:reset` `db:rollback` `db:forward` `db:schema:dump` `db:schema:load` `db:version` `db:abort_if_pending_migrations` `db:create` `db:drop` `db:setup` `db:reset` `db:seed` `db:seed:replant` `db:truncate_all` `db:fixtures:load` `db:encryption:init` `dbconsole` |
 | İşler, e-postalar, dosyalar | `jobs:work` `jobs:stats` `jobs:failed` `jobs:retry` `jobs:discard` `jobs:clear` `mailbox:receive` `storage:purge_unattached` |
 | Gizli bilgiler | `credentials:edit` `credentials:show` `credentials:fetch` `secret` |

@@ -8,6 +8,7 @@ use crate::error::{Error, Result};
 use crate::record::Db;
 use crate::record::db::{Dialect, redact_url};
 use crate::routing::{describe, describe_expanded};
+use crate::server::{Place, serve_at, serve_on};
 use crate::support::time::{now, zones};
 use crate::support::underscore;
 use std::path::Path;
@@ -19,9 +20,12 @@ pub(super) async fn server(app: App, args: Args) -> Result<()> {
             log::warn!("{} pending migration(s); run `cargo run -- db:migrate`", pending.len());
         }
     }
+    if let Some(socket) = super::dev::lent_socket()? {
+        return serve_at(app, Place::Lent(socket)).await;
+    }
     let settings = &app.config().server;
     let port = args.number("--port")?.unwrap_or(settings.port);
-    crate::server::serve_on(app.clone(), args.option("--binding").unwrap_or(&settings.host), port).await
+    serve_on(app.clone(), args.option("--binding").unwrap_or(&settings.host), port).await
 }
 
 pub(super) async fn routes(app: App, args: Args) -> Result<()> {

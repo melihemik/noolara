@@ -2338,6 +2338,7 @@ dependencies = [
 name = "noolara"
 version = "0.3.0"
 dependencies = [
+ "actix-http",
  "actix-server",
  "actix-web",
  "actix-ws",

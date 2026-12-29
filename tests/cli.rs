@@ -5,9 +5,12 @@ mod support;
 use noolara::app::Files;
 use noolara::prelude::*;
 use noolara::record::Dialect;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 mod m20260101000001_create_posts {
     use noolara::prelude::*;
@@ -642,4 +645,163 @@ fn a_program_alone() {
     let (is_ok, text) = run("about", &[("CONFIG_PATH", "nowhere.toml")]);
     assert!(!is_ok && text.contains("CONFIG_PATH: there is no file nowhere.toml"), "{text}");
     ok("db:drop -e development");
+}
+
+/// Building a program takes long, so for these tests this one only does as if. The one in
+/// `generated.rs` is real.
+#[cfg(unix)]
+const CARGO: &str = r#"#!/bin/sh
+case "$1" in
+    build) sleep 0.5; cat "$BUILD/messages"; exit "$(cat "$BUILD/status")" ;;
+    run) exec "$PROGRAM" program --exact --nocapture ;;
+esac
+"#;
+
+/// `noolara dev`, which works on the application of a site.
+#[cfg(unix)]
+struct Workshop {
+    port: u16,
+    tool: Child,
+    /// What it and its servers have to say.
+    lines: mpsc::Receiver<String>,
+}
+
+#[cfg(unix)]
+impl Workshop {
+    fn new(site: &Site) -> Workshop {
+        use std::os::unix::fs::PermissionsExt;
+        site.write("Cargo.toml", "[package]\nname = \"blog\"\n");
+        site.write("bin/cargo", CARGO);
+        std::fs::set_permissions(site.path("bin/cargo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut tool = Self::tool(site, port).spawn().unwrap();
+        let (sender, lines) = mpsc::channel();
+        let output = BufReader::new(tool.stderr.take().unwrap());
+        std::thread::spawn(move || output.lines().map_while(|line| sender.send(line.ok()?).ok()).for_each(drop));
+        Workshop { port, tool, lines }
+    }
+
+    fn tool(site: &Site, port: u16) -> Command {
+        let mut tool = site.command(&["server"]);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_noolara"));
+        for (name, value) in tool.current_dir(site.dir.path()).get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        let path = std::env::var("PATH").unwrap();
+        command.env("PATH", format!("{}:{path}", site.path("bin").display())).env("PROGRAM", std::env::current_exe().unwrap());
+        command.env("BUILD", site.path("build")).args(["dev", "--port", &port.to_string()]).current_dir(site.path("src/models"));
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        command
+    }
+
+    /// A file is written, and cargo is going to say this about it.
+    fn change(site: &Site, file: &str, content: &str, messages: &str, status: u8) {
+        site.write("build/messages", messages);
+        site.write("build/status", &status.to_string());
+        site.write(file, content);
+    }
+
+    /// Wait until somebody says this.
+    fn hear(&self, words: &str) {
+        let end = Instant::now() + Duration::from_secs(20);
+        let mut heard = String::new();
+        while let Ok(line) = self.lines.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            if line.contains(words) {
+                return;
+            }
+            heard.push_str(&format!("{line}\n"));
+        }
+        panic!("nobody has said {words:?}:\n{heard}");
+    }
+
+    fn connect(&self) -> TcpStream {
+        let connection = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        connection.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        connection
+    }
+
+    /// Like browsers, this asks again if there is somebody else to ask.
+    fn ask(&self, request: &str) -> String {
+        loop {
+            let answer = ask(self.connect(), request);
+            if !answer.starts_with("HTTP/1.1 307 ") {
+                return answer;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn ask(mut connection: TcpStream, request: &str) -> String {
+    write!(connection, "{request} HTTP/1.1\r\nhost: localhost\r\naccept: text/html\r\nconnection: close\r\n\r\n").unwrap();
+    let mut answer = String::new();
+    connection.read_to_string(&mut answer).unwrap();
+    answer
+}
+
+#[cfg(unix)]
+impl Drop for Workshop {
+    fn drop(&mut self) {
+        // Its server ends with it.
+        let _ = Command::new("sh").args(["-c", &format!("kill {}", self.tool.id())]).status();
+        let _ = self.tool.wait();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn developing() {
+    let site = Site::new("developing");
+    site.ok("db:prepare");
+    Workshop::change(&site, "src/main.rs", "", "", 0);
+    let workshop = Workshop::new(&site);
+    workshop.hear("Listening on http://127.0.0.1:");
+    let answer = workshop.ask("GET /posts");
+    assert!(answer.starts_with("HTTP/1.1 200 ") && answer.ends_with("\r\n\r\nposts"), "{answer}");
+
+    let taken = Workshop::tool(&site, workshop.port).output().unwrap();
+    let error = String::from_utf8(taken.stderr).unwrap();
+    assert!(!taken.status.success() && error.contains("another program is using this port"), "{error}");
+
+    // Browsers keep a connection for the next request.
+    let mut kept = workshop.connect();
+    write!(kept, "HEAD /posts HTTP/1.1\r\nhost: localhost\r\n\r\n").unwrap();
+    assert!(kept.read(&mut [0; 4096]).unwrap() > 0);
+    let mistake =
+        r#"{"reason":"compiler-message","message":{"level":"error","message":"no `x`","rendered":"\u001b[1merror\u001b[0m: no `x`\n"}}"#;
+    Workshop::change(&site, "src/models/post.rs", "x", mistake, 101);
+    workshop.hear("=> src/models/post.rs has changed");
+    workshop.hear("Stopping");
+    assert_eq!(kept.read(&mut [0; 4096]).unwrap(), 0, "that request must not get here");
+    // It has to wait until cargo is ready.
+    let answer = workshop.ask("GET /posts");
+    assert!(answer.starts_with("HTTP/1.1 500 ") && answer.contains("<span class=\"bold\">error</span>: no `x`</pre>"), "{answer}");
+    workshop.hear("error: no `x`");
+    assert!(!workshop.ask("POST /posts").contains("<script>"));
+
+    // The page waits for this.
+    let connection = workshop.connect();
+    let waiting = std::thread::spawn(move || ask(connection, "GET /noolara/dev/wait"));
+    std::thread::sleep(Duration::from_millis(100));
+    Workshop::change(&site, "src/models/post.rs", "y", "", 0);
+    assert!(waiting.join().unwrap().starts_with("HTTP/1.1 204 "));
+    let answer = workshop.ask("GET /posts");
+    assert!(answer.ends_with("posts"), "nobody is turned away meanwhile: {answer}");
+    // A new program starts with the settings that are there now.
+    Workshop::change(&site, "config/environments/development.toml", "app_name = [", "", 0);
+    for _ in 0..2 {
+        workshop.hear("=> The application has ended by itself (exit status: ");
+        assert!(workshop.ask("GET /posts").contains("<button>Try it again</button>"));
+        assert!(workshop.ask("POST /noolara/dev/retry").starts_with("HTTP/1.1 204 "));
+    }
+    Workshop::change(&site, "config/environments/development.toml", "app_name = \"Blog\"", "", 0);
+    workshop.hear("=> config/environments/development.toml has changed");
+    assert!(workshop.ask("GET /posts").ends_with("posts"));
+
+    let port = workshop.port;
+    drop(workshop);
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "all of them have ended");
 }

@@ -4,7 +4,7 @@ An application made with [noolara](https://github.com/melihemik/noolara).
 
 ```sh
 cargo run -- db:prepare     # create the database and its tables
-cargo run                   # start the server: http://localhost:3000
+cargo run -- dev            # start the server, and again when the code changes: http://localhost:3000
 cargo test                  # run the tests
 ```
 

@@ -197,6 +197,9 @@ SQLite, PostgreSQL and MySQL. What applications have to change is [at the end](#
   `commentable:references{post.photo}`. All models that are involved get their associations.
 - `noolara` works in all directories of an application and runs its commands, also those that it adds
   with `Application::task`. `help COMMAND` explains them; what is mistyped is an error.
+- **New:** `noolara dev` starts the server, and builds and starts it again whenever the code or the
+  settings change. Requests wait for the new program meanwhile. What the compiler doesn't like is
+  shown in the browser, and the page is there again as soon as it's right.
 - New: `dbconsole`, `stats`, `notes`, `routes -c`, `time:zones`, `tmp:clear`, `credentials:fetch`.
 - Commands that destroy data refuse to do so in production.
 - Settings can come from the encrypted credentials and from variables

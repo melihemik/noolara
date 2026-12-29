@@ -5,7 +5,7 @@ The example application of [noolara](../..): several people write, others read a
 ```sh
 cd examples/blog
 cargo run -- db:prepare     # the database, with two authors and some posts
-cargo run                   # http://localhost:3000
+cargo run -- dev            # http://localhost:3000, started again when the code changes
 cargo test                  # requests, jobs, mails
 cargo test --test system    # people with a browser; SHOW_BROWSER=1 shows it
 ```

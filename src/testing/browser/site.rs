@@ -3,7 +3,7 @@
 use crate::app::App;
 use crate::error::{Error, Result};
 use crate::monitoring::{Event, Subscriber};
-use crate::server;
+use crate::server::{self, Place};
 use crate::support::lock;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,7 +85,7 @@ fn serve(app: App, ready: &mpsc::Sender<Result<u16>>, is_ending: oneshot::Receiv
     let (in_use, is_unused) = mpsc::channel();
     runtime.block_on(async move {
         let on_start = move || IN_SERVER.set(Some(in_use.clone()));
-        let (port, server) = server::bind(&app, "127.0.0.1", 0, 1, on_start)?;
+        let (port, server) = server::bind(&app, Place::Address("127.0.0.1", 0), 1, on_start)?;
         app.jobs().start_in_server();
         app.cable().start_in_server();
         let _ = ready.send(Ok(port));

@@ -43,11 +43,12 @@ cd blog
 noolara generate scaffold Post title:string! body:rich_text cover:attachment
 noolara generate authentication
 noolara db:prepare
-noolara server                  # http://localhost:3000/posts
+noolara dev                     # http://localhost:3000/posts
 ```
 
-Now there are pages where people sign up, and write posts with pictures in them. `noolara test`
-runs the tests that came with it, and `noolara routes` lists all addresses.
+Now there are pages where people sign up, and write posts with pictures in them. When you change the
+code, `noolara dev` builds the program again and starts the new one. `noolara test` runs the tests that
+came with it, and `noolara routes` lists all addresses.
 
 The documentation of the code has a guide for each part of the framework. To read it, run this in
 the application:
@@ -86,7 +87,8 @@ tells where to find what.
 
 If you know Rails, this is different:
 
-- The code has to be compiled, so restart the server after you have changed it. Templates, styles,
+- The code has to be compiled. `noolara dev` does that whenever a file has changed: requests wait for
+  the new program meanwhile, and the browser shows what the compiler doesn't like. Templates, styles,
   scripts and translations are read again for every request in development.
 - Associations are never loaded behind your back. A page that uses one says which `includes` is
   missing in the query, so there is no "N+1".
@@ -388,7 +390,7 @@ The features of the crate are chosen in `Cargo.toml`:
 
 | | |
 |---|---|
-| Application | `server` `routes` `about` `generate` `destroy` `stats` `notes` `time:zones` `cache:clear` `tmp:clear` `help` |
+| Application | `server` `dev` `routes` `about` `generate` `destroy` `stats` `notes` `time:zones` `cache:clear` `tmp:clear` `help` |
 | Database | `db:prepare` `db:migrate` `db:migrate:status` `db:migrate:up` `db:migrate:down` `db:migrate:redo` `db:migrate:reset` `db:rollback` `db:forward` `db:schema:dump` `db:schema:load` `db:version` `db:abort_if_pending_migrations` `db:create` `db:drop` `db:setup` `db:reset` `db:seed` `db:seed:replant` `db:truncate_all` `db:fixtures:load` `db:encryption:init` `dbconsole` |
 | Jobs, mails, files | `jobs:work` `jobs:stats` `jobs:failed` `jobs:retry` `jobs:discard` `jobs:clear` `mailbox:receive` `storage:purge_unattached` |
 | Secrets | `credentials:edit` `credentials:show` `credentials:fetch` `secret` |
